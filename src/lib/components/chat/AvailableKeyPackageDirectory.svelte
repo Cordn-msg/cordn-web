@@ -2,6 +2,7 @@
 	import { SvelteSet } from 'svelte/reactivity';
 	import VirtualKeyPackageList from '$lib/components/chat/VirtualKeyPackageList.svelte';
 	import { matchesKeyPackageSearch } from '$lib/components/chat/keyPackageSearch';
+	import { mergeKeyPackagesPerPubkey } from '$lib/components/chat/keyPackageDirectory';
 	import { Input } from '$lib/components/ui/input';
 	import { Spinner } from '$lib/components/ui/spinner';
 	import * as Collapsible from '$lib/components/ui/collapsible';
@@ -29,7 +30,7 @@
 		startingRef?: string;
 		/** Include the active account's own packages (shown with a "You" badge). */
 		includeSelf?: boolean;
-		/** Show the "Showing N key packages" count line. */
+		/** Show the "N people · M key packages · M yours" count line. */
 		showCount?: boolean;
 		/** Show the collapsible coordinator filter pills. */
 		showCoordinatorFilter?: boolean;
@@ -118,6 +119,11 @@
 		)
 	);
 
+	// Grouping is the last derived step: coordinator-filter, search and scope
+	// filters stay package-level, so a person whose only hit on a coordinator
+	// is the replicated last-resort still shows — once, as one row.
+	const personRows = $derived(mergeKeyPackagesPerPubkey(filteredKeyPackages));
+
 	// ponytail: coordinators are derived from the actual data so the filter
 	// only lists coordinators that currently expose key packages.
 	const coordinatorFilterOptions = $derived.by(() => {
@@ -137,8 +143,8 @@
 	const visibleKeyPackagePubkeys = $derived.by(() => {
 		const ids = new SvelteSet(visibleKeyPackageIds);
 		const pubkeys = new SvelteSet<string>();
-		for (const entry of filteredKeyPackages) {
-			if (ids.has(entry.kp_ref)) pubkeys.add(entry.pk);
+		for (const row of personRows) {
+			if (ids.has(row.pubkey)) pubkeys.add(row.representative.pk);
 		}
 		return [...pubkeys];
 	});
@@ -154,26 +160,34 @@
 	const ownFilteredKeyPackageCount = $derived(
 		filteredKeyPackages.filter((entry) => normalizePubKey(entry.pk) === activePubkey).length
 	);
+	// Count line: leads with the person unit the rows now show, keeps the
+	// package counts the old line carried ("Showing N key packages · M yours").
+	const countLine = $derived(
+		`${personRows.length} ${personRows.length === 1 ? 'person' : 'people'} · ${filteredKeyPackages.length} key package${filteredKeyPackages.length === 1 ? '' : 's'}`
+	);
 	const showCoordinatorBorder = $derived(showCoordinatorFilter && coordinatorFilter === 'all');
 
 	const items = $derived(
-		filteredKeyPackages.map((entry) => {
-			const isOwn = normalizePubKey(entry.pk) === activePubkey;
-			const isStarting = startingRef === entry.kp_ref;
+		personRows.map((row) => {
+			const isOwn = row.pubkey === activePubkey;
+			// Highlight on any of the person's packages matching the starting
+			// ref — robust to which entry ended up the representative.
+			const isStarting = row.entries.some((entry) => entry.kp_ref === startingRef);
 			const coordinatorColor = getCoordinatorColor(
-				getChatCoordinator(entry.coordinatorKey) ?? {
-					pubkey: entry.coordinatorKey,
+				getChatCoordinator(row.representative.coordinatorKey) ?? {
+					pubkey: row.representative.coordinatorKey,
 					color: undefined
 				}
 			);
+			const packageLabel = `${row.packageCount} package${row.packageCount === 1 ? '' : 's'}`;
 			return {
-				id: entry.kp_ref,
-				entry,
-				pubkey: entry.pk,
-				badge: isOwn ? 'You' : undefined,
+				id: row.pubkey,
+				entry: row.representative,
+				pubkey: row.representative.pk,
+				badge: isOwn ? `You · ${packageLabel}` : packageLabel,
 				actionLabel: isOwn ? undefined : isStarting ? `${actionLabel}…` : actionLabel,
 				actionDisabled: isStarting,
-				onAction: isOwn ? undefined : () => onStartChat(entry),
+				onAction: isOwn ? undefined : () => onStartChat(row.representative),
 				className: showCoordinatorBorder ? 'border-l-4 bg-muted/20' : 'bg-muted/20',
 				style: showCoordinatorBorder ? `border-left-color: ${coordinatorColor};` : undefined
 			};
@@ -202,9 +216,7 @@
 			<div class="flex flex-wrap items-center justify-between gap-2">
 				{#if showCount}
 					<p class="text-xs text-muted-foreground">
-						Showing {filteredKeyPackages.length} key package{filteredKeyPackages.length === 1
-							? ''
-							: 's'}
+						{countLine}
 						{#if includeSelf && ownFilteredKeyPackageCount > 0}
 							<span class="ml-1">· {ownFilteredKeyPackageCount} yours</span>
 						{/if}
@@ -266,7 +278,7 @@
 			<div class="flex justify-center py-8">
 				<Spinner class="size-6" />
 			</div>
-		{:else if filteredKeyPackages.length > 0}
+		{:else if personRows.length > 0}
 			<VirtualKeyPackageList
 				{items}
 				{maxHeightClass}
