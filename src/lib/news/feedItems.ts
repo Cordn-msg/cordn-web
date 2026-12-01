@@ -720,6 +720,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'A chat that fell behind can find its way back',
 		body: '- ✨ When this device misses a group change, newer messages stop opening and sending pauses. The chat now says so, and **Repair this chat** checks the group history to catch this device up. It only switches to the repaired state when the whole missed stretch can be followed; otherwise it changes nothing and offers to ask a group admin.\n- ✨ Already current but missing earlier messages? **Recover messages** replays the saved states to restore what can still be read, without changing the current group state.\n- 🔄 Your messages stay in place through either path, and a repaired device shares its fresh state with your other linked devices so they settle on the same history.\n- 🐛 A device that is behind can no longer publish its stale state as the group’s shared copy, which could pull your other devices into the same dead end.'
+	},
+	{
+		id: 'cordn-news-2026-12-01-directory-per-person',
+		createdAt: Date.UTC(2026, 11, 1),
+		version: 1,
+		title: 'One row per person in the directory',
+		body: '- 🔄 The directory of people you can message (Start chat, group invites) now shows one row per person instead of one per key package, with a small count of the packages behind it. A normal package plus its replicated last-resort backup, or packages spread across several coordinators, no longer make someone appear three times — starting a chat or inviting still picks the right package for you.'
 	}
 ];
 
