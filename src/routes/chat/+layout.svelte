@@ -41,7 +41,6 @@
 	} from '$lib/services/chatKeyPackages.svelte';
 	import {
 		autoAcceptJoinRequestWelcomesAction,
-		loadAvailableKeyPackagesAction,
 		loadWelcomeNotificationsAction,
 		loadJoinRequestsAction
 	} from '$lib/services/chatUiActions.svelte';
@@ -206,7 +205,6 @@
 		if (!pubkey || startupSyncedFor === pubkey) return;
 		startupSyncedFor = pubkey;
 		void untrack(async () => {
-			await loadAvailableKeyPackagesAction();
 			if (shouldReconcilePublishedKeyPackages(pubkey)) {
 				await reconcileKeyPackages();
 			}
