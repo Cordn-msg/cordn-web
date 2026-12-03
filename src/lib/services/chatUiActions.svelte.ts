@@ -8,7 +8,6 @@ import {
 	ensureGroupsLoaded,
 	getChatGroup,
 	inviteChatGroupMember,
-	listCoordinatorAvailableKeyPackages,
 	recoverPoisonedChatGroup,
 	repairChatGroup,
 	runChatGroupCatchUpCheck,
@@ -17,8 +16,7 @@ import {
 	updateChatGroupMetadata,
 	type ChatGroupCatchUpResult,
 	type ChatGroupRepairResult,
-	type ChatGroupInviteTarget,
-	type CoordinatorAvailableKeyPackage
+	type ChatGroupInviteTarget
 } from '$lib/services/chatGroups.svelte';
 import { removeChatGroupPresence } from '$lib/services/chatGroupPresence.svelte';
 import { removeChatGroupPin } from '$lib/services/chatGroupPins.svelte';
@@ -78,16 +76,12 @@ import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
 
 export const chatHeaderActionsStore = $state<{
 	inviteOpen: boolean;
-	inviteLoading: boolean;
 	inviteSubmitting: boolean;
 	error: string;
-	availableKeyPackages: CoordinatorAvailableKeyPackage[];
 }>({
 	inviteOpen: false,
-	inviteLoading: false,
 	inviteSubmitting: false,
-	error: '',
-	availableKeyPackages: []
+	error: ''
 });
 
 export const chatGroupInfoActionsStore = $state<{
@@ -123,21 +117,6 @@ export const chatGroupInfoActionsStore = $state<{
 	error: ''
 });
 
-export async function refreshInviteKeyPackagesAction(groupId?: string) {
-	if (!groupId) return;
-	chatHeaderActionsStore.inviteLoading = true;
-	chatHeaderActionsStore.error = '';
-	try {
-		chatHeaderActionsStore.availableKeyPackages =
-			await listCoordinatorAvailableKeyPackages(groupId);
-	} catch (error) {
-		chatHeaderActionsStore.error =
-			error instanceof Error ? error.message : 'Failed to load available key packages';
-	} finally {
-		chatHeaderActionsStore.inviteLoading = false;
-	}
-}
-
 export async function inviteGroupMemberAction(
 	groupId: string | undefined,
 	target: ChatGroupInviteTarget
@@ -147,7 +126,6 @@ export async function inviteGroupMemberAction(
 	chatHeaderActionsStore.error = '';
 	try {
 		await inviteChatGroupMember({ groupId, ...target });
-		await refreshInviteKeyPackagesAction(groupId);
 		chatHeaderActionsStore.inviteOpen = false;
 		return true;
 	} catch (error) {
@@ -236,13 +214,6 @@ export const chatComposerActionsStore = $state<{ error: string }>({
 	error: ''
 });
 
-export async function loadAvailableKeyPackagesAction() {
-	requireActiveAccount('You must be logged in to inspect coordinators');
-	// Direct fan-out: warms every per-coordinator cache entry (the observers'
-	// data source) without a throwaway aggregate cache entry.
-	await fetchCoordinatorAvailableKeyPackages();
-}
-
 export async function refreshAvailableKeyPackagesAction(coordinatorKey?: string) {
 	const account = requireActiveAccount('You must be logged in to inspect coordinators');
 	if (coordinatorKey?.trim()) {
@@ -257,8 +228,12 @@ export async function refreshAvailableKeyPackagesAction(coordinatorKey?: string)
 		});
 		return;
 	}
-	// Aggregate refresh = forced fan-out over every per-coordinator cache entry.
-	await fetchCoordinatorAvailableKeyPackages(undefined, { force: true });
+	// Aggregate refresh = forced fan-out over every per-coordinator self-scoped
+	// cache entry; unscoped rows are not what the config page observes.
+	await fetchCoordinatorAvailableKeyPackages(undefined, {
+		force: true,
+		search: [account.pubkey]
+	});
 }
 
 /** Shared send wrapper: waits for any in-flight chat rebuild OUTSIDE the

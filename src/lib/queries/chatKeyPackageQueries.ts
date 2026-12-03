@@ -1,17 +1,36 @@
 import { browser } from '$app/environment';
 import { untrack } from 'svelte';
 import type { QueryFunctionContext } from '@tanstack/svelte-query';
+import { normalizePubkeyReference } from '@cordn/core';
 import { queryClient } from '$lib/query-client';
-import type { AvailableKeyPackage } from '$lib/contracts';
+import type {
+	AvailableKeyPackage,
+	ListAvailableKeyPackagesInput,
+	ListAvailableKeyPackagesOutput
+} from '$lib/contracts';
 import { chatQueryKeys } from '$lib/queries/chatQueryKeys';
 import { listKnownCoordinatorKeys } from '$lib/services/chatCoordinators.svelte';
 import { throwIfCoordinatorInReadBackoff } from '$lib/services/coordinatorHealth.svelte';
+import { collectCoordinatorPages } from '$lib/services/coordinatorPagination';
 import { requireActiveAccount, withCoordinatorClient } from '$lib/services/chatRuntime';
 import { normalizePubKey } from '$lib/utils';
 
+type KeyPackageReadOptions = {
+	signal?: AbortSignal;
+	force?: boolean;
+	search?: readonly string[];
+	/** Read one bounded page instead of draining every continuation. */
+	limit?: number;
+};
+
+function canonicalSearch(search?: readonly string[]): string[] | undefined {
+	if (!search) return undefined;
+	return [...new Set(search.map(normalizePubkeyReference))].sort();
+}
+
 async function fetchSingleCoordinatorAvailableKeyPackages(
 	coordinatorKey: string,
-	options: { signal?: AbortSignal; force?: boolean } = {}
+	options: KeyPackageReadOptions = {}
 ): Promise<AvailableKeyPackage[]> {
 	// untrack: see welcomeNotificationsQueryOptions — the account/backoff/
 	// coordinator reads before the first await must not become deps of the
@@ -20,13 +39,34 @@ async function fetchSingleCoordinatorAvailableKeyPackages(
 		const account = requireActiveAccount('You must be logged in to list coordinator key packages');
 		// Passive polls respect outage backoff; an explicit refresh may probe now.
 		if (!options.force) throwIfCoordinatorInReadBackoff(coordinatorKey);
-		const result = await withCoordinatorClient(
+		const search = canonicalSearch(options.search);
+		if (search?.length === 0) return [];
+		const request = search ? { search } : {};
+		const keyPackages = await withCoordinatorClient(
 			account,
 			normalizePubKey(coordinatorKey),
-			(client) => client.ListAvailableKeyPackages({}),
+			(client) =>
+				options.limit === undefined
+					? collectCoordinatorPages<
+							ListAvailableKeyPackagesInput,
+							ListAvailableKeyPackagesOutput,
+							AvailableKeyPackage
+						>(
+							request,
+							(input) => client.ListAvailableKeyPackages(input),
+							(result) => result.keyPackages,
+							'kp_list'
+						)
+					: client
+							.ListAvailableKeyPackages({ ...request, limit: options.limit })
+							.then((result) => result.keyPackages),
 			{ signal: options.signal }
 		);
-		return result.keyPackages.sort((a, b) => b.at - a.at);
+		// Pre-search coordinators ignore the unknown argument and return everyone.
+		const wanted = search ? new Set(search) : undefined;
+		return keyPackages
+			.filter((entry) => !wanted || wanted.has(normalizePubkeyReference(entry.pk)))
+			.sort((a, b) => b.at - a.at);
 	});
 }
 
@@ -34,11 +74,16 @@ export type AvailableKeyPackageWithCoordinator = AvailableKeyPackage & { coordin
 
 export async function fetchCoordinatorAvailableKeyPackages(
 	coordinatorKey?: string,
-	options: { force?: boolean; signal?: AbortSignal } = {}
+	options: KeyPackageReadOptions = {}
 ): Promise<AvailableKeyPackageWithCoordinator[]> {
 	const account = requireActiveAccount('You must be logged in to list coordinator key packages');
+	const search = canonicalSearch(options.search);
+	if (search?.length === 0) return [];
 	if (coordinatorKey?.trim()) {
-		const entries = await fetchSingleCoordinatorAvailableKeyPackages(coordinatorKey, options);
+		const entries = await fetchSingleCoordinatorAvailableKeyPackages(coordinatorKey, {
+			...options,
+			search
+		});
 		return entries.map((entry) => ({ ...entry, coordinatorKey }));
 	}
 
@@ -49,7 +94,7 @@ export async function fetchCoordinatorAvailableKeyPackages(
 	const results = await Promise.allSettled(
 		coordinatorKeys.map((key) =>
 			queryClient.fetchQuery({
-				queryKey: chatQueryKeys.availableKeyPackages(account.pubkey, key),
+				queryKey: chatQueryKeys.availableKeyPackages(account.pubkey, key, search, options.limit),
 				// Tagged inside the queryFn, not after it: this key is what the
 				// per-coordinator observers read, so the cache must hold the tagged
 				// rows — an untagged row crashes the directory on `entry.coordinatorKey`.
@@ -57,7 +102,9 @@ export async function fetchCoordinatorAvailableKeyPackages(
 					(
 						await fetchSingleCoordinatorAvailableKeyPackages(key, {
 							signal,
-							force: options.force
+							force: options.force,
+							search,
+							limit: options.limit
 						})
 					).map((entry) => ({ ...entry, coordinatorKey: key })),
 				staleTime: options.force ? 0 : 30 * 1000
@@ -81,11 +128,17 @@ export async function fetchCoordinatorAvailableKeyPackages(
 // per-coordinator observer; without one this is the imperative fan-out used
 // by startup/refresh (its result merges all legs). Disabled until an account
 // is present.
-export function availableKeyPackagesQueryOptions(stablePubkey: string, coordinatorKey?: string) {
+export function availableKeyPackagesQueryOptions(
+	stablePubkey: string,
+	coordinatorKey?: string,
+	search?: readonly string[],
+	limit?: number
+) {
 	const hasStablePubkey = Boolean(stablePubkey?.trim());
+	const canonical = canonicalSearch(search);
 	return {
 		queryKey: hasStablePubkey
-			? chatQueryKeys.availableKeyPackages(stablePubkey, coordinatorKey)
+			? chatQueryKeys.availableKeyPackages(stablePubkey, coordinatorKey, canonical, limit)
 			: ([
 					...chatQueryKeys.all,
 					'available-key-packages',
@@ -93,8 +146,8 @@ export function availableKeyPackagesQueryOptions(stablePubkey: string, coordinat
 					coordinatorKey ?? 'any'
 				] as const),
 		queryFn: ({ signal }: QueryFunctionContext) =>
-			fetchCoordinatorAvailableKeyPackages(coordinatorKey, { signal }),
-		enabled: browser && hasStablePubkey,
+			fetchCoordinatorAvailableKeyPackages(coordinatorKey, { signal, search: canonical, limit }),
+		enabled: browser && hasStablePubkey && canonical?.length !== 0,
 		staleTime: 60 * 1000,
 		refetchInterval: 5 * 60 * 1000,
 		refetchIntervalInBackground: false,

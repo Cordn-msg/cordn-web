@@ -17,7 +17,7 @@ const withCoordinatorClientRetryMock = vi.fn(
 const requireActiveAccountMock = vi.fn(() => ({ pubkey: 'aa'.repeat(32) }));
 const fetchQueryMock = vi.fn();
 const invalidateQueriesMock = vi.fn().mockResolvedValue(undefined);
-const getQueryDataMock = vi.fn();
+
 const listStoredKeyPackagesMock = vi.fn().mockResolvedValue([]);
 const markCoordinatorUsedMock = vi.fn();
 const listKnownCoordinatorKeysMock = vi.fn((): string[] => []);
@@ -70,8 +70,7 @@ vi.mock('$lib/services/chatWelcomeNotifications.svelte', () => ({
 vi.mock('$lib/query-client', () => ({
 	queryClient: {
 		fetchQuery: fetchQueryMock,
-		invalidateQueries: invalidateQueriesMock,
-		getQueryData: getQueryDataMock
+		invalidateQueries: invalidateQueriesMock
 	}
 }));
 
@@ -104,6 +103,11 @@ vi.mock('$lib/services/chatStorage', () => ({
 const OWNER = 'aa'.repeat(32);
 const COORD_A = 'bb'.repeat(32);
 const COORD_B = 'cc'.repeat(32);
+
+/** The key ends with the method then an optional search scope; the coordinator precedes them. */
+function coordinatorKeyFromQueryKey(queryKey: readonly string[]): string {
+	return queryKey[queryKey.lastIndexOf('available-key-packages') - 1] ?? '';
+}
 
 function makeRecord(
 	ref: string,
@@ -139,7 +143,7 @@ describe('purgeCoordinatorKeyPackages()', () => {
 		// reconcile() re-derives publishedCoordinatorKeys from coordinator truth:
 		// report kp-shared still available on COORD_B so it survives the sweep.
 		fetchQueryMock.mockImplementation((opts: { queryKey: string[] }) => {
-			const coordinatorKey = opts.queryKey[opts.queryKey.length - 2];
+			const coordinatorKey = coordinatorKeyFromQueryKey(opts.queryKey);
 			return coordinatorKey === COORD_B
 				? Promise.resolve([{ pk: OWNER, kp_ref: 'kp-shared' }])
 				: Promise.resolve([]);
@@ -191,7 +195,6 @@ describe('removeChatKeyPackage()', () => {
 				operation({ RemoveKeyPackages: vi.fn().mockResolvedValue({}) } as unknown as T)
 		);
 		invalidateQueriesMock.mockClear();
-		getQueryDataMock.mockReset();
 	});
 
 	test('is idempotent when the coordinator no longer has the key package', async () => {
@@ -209,19 +212,15 @@ describe('removeChatKeyPackage()', () => {
 		expect(invalidateQueriesMock).toHaveBeenCalled();
 	});
 
-	test('skips the RPC for coordinators whose cached list already lacks the ref', async () => {
+	test('attempts every coordinator even when a cached list looks empty', async () => {
 		const { chatKeyPackagesStore, removeChatKeyPackage } = await import('./chatKeyPackages.svelte');
 		chatKeyPackagesStore.keyPackages = [makeRecord('kp-a', [COORD_A, COORD_B])];
-		getQueryDataMock.mockImplementation((queryKey: readonly string[]) => {
-			const coordinatorKey = queryKey[queryKey.length - 2];
-			// COORD_A queried and kp-a absent; COORD_B never queried.
-			return coordinatorKey === COORD_A ? [{ kp_ref: 'kp-other' }] : undefined;
-		});
 
 		await removeChatKeyPackage('kp-a');
 
-		// COORD_A skipped via cache; only COORD_B gets the RPC.
-		expect(withCoordinatorClientMock).toHaveBeenCalledTimes(1);
+		// A cached listing may be scoped differently or stale; never let it skip
+		// the coordinator delete.
+		expect(withCoordinatorClientMock).toHaveBeenCalledTimes(2);
 		expect(chatKeyPackagesStore.keyPackages).toHaveLength(0);
 	});
 });
@@ -270,7 +269,7 @@ describe('reconcilePublishedKeyPackagesForActiveAccount()', () => {
 
 		// COORD_A unreachable, COORD_B healthy and holding kp-b.
 		fetchQueryMock.mockImplementation((opts: { queryKey: string[] }) => {
-			const coordinatorKey = opts.queryKey[opts.queryKey.length - 2];
+			const coordinatorKey = coordinatorKeyFromQueryKey(opts.queryKey);
 			return coordinatorKey === COORD_A
 				? Promise.reject(new Error('coordinator offline'))
 				: Promise.resolve([{ pk: OWNER, kp_ref: 'kp-b' }]);
@@ -582,7 +581,7 @@ describe('repairLastResortAlignment() (spec §11.5 resolution order)', () => {
 			})
 		];
 		fetchQueryMock.mockImplementation((opts: { queryKey: string[] }) => {
-			const coordinatorKey = opts.queryKey[opts.queryKey.length - 2];
+			const coordinatorKey = coordinatorKeyFromQueryKey(opts.queryKey);
 			return Promise.resolve(
 				coordinatorKey === COORD_A
 					? [{ pk: OWNER, kp_ref: 'kp-foreign', last_resort: true, at: 1 }]
@@ -614,7 +613,7 @@ describe('repairLastResortAlignment() (spec §11.5 resolution order)', () => {
 			makeRecord('kp-old', [], { isLastResort: true, createdAt: 100, keyPackageBase64: 'kp-old' })
 		];
 		fetchQueryMock.mockImplementation((opts: { queryKey: string[] }) => {
-			const coordinatorKey = opts.queryKey[opts.queryKey.length - 2];
+			const coordinatorKey = coordinatorKeyFromQueryKey(opts.queryKey);
 			return Promise.resolve(
 				coordinatorKey === COORD_A
 					? [{ pk: OWNER, kp_ref: 'kp-old', last_resort: true, at: 1 }]
@@ -645,7 +644,7 @@ describe('repairLastResortAlignment() (spec §11.5 resolution order)', () => {
 			})
 		];
 		fetchQueryMock.mockImplementation((opts: { queryKey: string[] }) => {
-			const coordinatorKey = opts.queryKey[opts.queryKey.length - 2];
+			const coordinatorKey = coordinatorKeyFromQueryKey(opts.queryKey);
 			return Promise.resolve(
 				coordinatorKey === COORD_A
 					? [{ pk: OWNER, kp_ref: 'kp-pick', last_resort: true, at: 1 }]
@@ -799,7 +798,7 @@ describe('maintainReachability()', () => {
 
 	function serve(entriesByCoordinator: Record<string, unknown[] | undefined>) {
 		fetchQueryMock.mockImplementation((opts: { queryKey: string[] }) => {
-			const coordinatorKey = opts.queryKey[opts.queryKey.length - 2];
+			const coordinatorKey = coordinatorKeyFromQueryKey(opts.queryKey);
 			const entries = entriesByCoordinator[coordinatorKey];
 			return entries === undefined
 				? Promise.reject(new Error('coordinator unreachable'))

@@ -1,6 +1,11 @@
 import { browser } from '$app/environment';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import type { JoinRequest } from '$lib/contracts';
+import type {
+	FetchManyPendingJoinRequestsInput,
+	FetchManyPendingJoinRequestsOutput,
+	JoinRequest,
+	JoinRequestWithGroup
+} from '$lib/contracts';
 import {
 	ensureGroupsLoaded,
 	inviteChatGroupMember,
@@ -16,6 +21,11 @@ import {
 } from '$lib/services/chatRuntime';
 import { throwIfCoordinatorInReadBackoff } from '$lib/services/coordinatorHealth.svelte';
 import { manager } from '$lib/services/accountManager.svelte';
+import {
+	chunkCoordinatorAcks,
+	chunkCoordinatorGroups,
+	collectCoordinatorPages
+} from '$lib/services/coordinatorPagination';
 import { normalizePubKey, safeNormalizePubKey } from '$lib/utils';
 import type { IAccount } from 'applesauce-accounts';
 
@@ -184,16 +194,44 @@ async function fetchAndMergeCoordinatorJoinRequests(
 				(entry.status === 'accepted' || entry.status === 'dismissed')
 		)
 		.map((entry) => ({ gid: entry.groupId, pk: entry.requesterStablePubkey, at: entry.at }));
-	const result = await withCoordinatorClientRetry(
+	const requests = await withCoordinatorClientRetry(
 		account,
 		coordinatorKey,
-		(client) =>
-			client.FetchManyPendingJoinRequests(consumed.length > 0 ? { groups, consumed } : { groups }),
+		async (client) => {
+			// Multi-group requests reject more than MAX_COORDINATOR_GROUPS_PER_REQUEST,
+			// and an ack is only valid for a group in its own request.
+			const requests: JoinRequestWithGroup[] = [];
+			for (const groupBatch of chunkCoordinatorGroups(groups)) {
+				const batchGids = new Set(groupBatch.map((group) => group.gid));
+				const ackBatches = chunkCoordinatorAcks(consumed.filter((ack) => batchGids.has(ack.gid)));
+				for (const batch of ackBatches.slice(0, -1)) {
+					await client.FetchManyPendingJoinRequests({
+						groups: groupBatch,
+						consumed: batch,
+						limit: 1
+					});
+				}
+				const firstAcks = ackBatches.at(-1);
+				requests.push(
+					...(await collectCoordinatorPages<
+						FetchManyPendingJoinRequestsInput,
+						FetchManyPendingJoinRequestsOutput,
+						JoinRequestWithGroup
+					>(
+						firstAcks ? { groups: groupBatch, consumed: firstAcks } : { groups: groupBatch },
+						(input) => client.FetchManyPendingJoinRequests(input),
+						(result) => result.requests,
+						'join_request_take_many'
+					))
+				);
+			}
+			return requests;
+		},
 		{ signal: options.signal }
 	);
 	assertCoordinatorOperationActive(account, options.signal);
 	const requestsByGroup = new SvelteMap<string, JoinRequest[]>();
-	for (const request of result.requests) {
+	for (const request of requests) {
 		const list = requestsByGroup.get(request.gid) ?? [];
 		list.push({ pk: request.pk, kp_ref: request.kp_ref, at: request.at });
 		requestsByGroup.set(request.gid, list);

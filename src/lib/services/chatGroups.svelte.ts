@@ -103,7 +103,6 @@ import {
 	type ChatStorage,
 	type StoredChatGroupData
 } from '$lib/storage/chatStorage';
-import { fetchCoordinatorAvailableKeyPackages } from '$lib/queries/chatKeyPackageQueries';
 import { queryClient } from '$lib/query-client';
 import { chatQueryKeys } from '$lib/queries/chatQueryKeys';
 import { isGroupActivelyWatched, isGroupFeedLive } from '$lib/services/chatGroupWatchStatus.svelte';
@@ -1844,31 +1843,6 @@ export async function acceptChatWelcome(input: { welcomeId: string }): Promise<S
 	onGroupStateAdvance(group.id);
 
 	return group;
-}
-
-export async function listCoordinatorAvailableKeyPackages(
-	groupId: string
-): Promise<CoordinatorAvailableKeyPackage[]> {
-	const account = requireActiveAccount('You must be logged in to list coordinator key packages');
-	const group = getChatGroup(groupId);
-	if (!group) {
-		throw new Error('Group not found');
-	}
-
-	const result = await queryClient.fetchQuery({
-		queryKey: chatQueryKeys.availableKeyPackages(account.pubkey, group.coordinatorKey),
-		queryFn: () => fetchCoordinatorAvailableKeyPackages(group.coordinatorKey),
-		staleTime: 30 * 1000
-	});
-	return result
-		.filter((entry) => normalizePubKey(entry.pk) !== normalizePubKey(account.pubkey))
-		.map((entry) => ({
-			stablePubkey: normalizePubKey(entry.pk),
-			keyPackageRef: entry.kp_ref,
-			isLastResort: entry.last_resort,
-			publishedAt: entry.at
-		}))
-		.sort((a, b) => b.publishedAt - a.publishedAt);
 }
 
 export interface ChatGroupInviteFailure {

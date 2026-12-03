@@ -1,3 +1,4 @@
+import { normalizePubkeyReference } from '@cordn/core';
 import { normalizePubKey } from '$lib/utils';
 
 const allCoordinators = 'all-coordinators';
@@ -23,8 +24,21 @@ export const chatQueryKeys = {
 			...chatQueryKeys.coordinators(stablePubkey),
 			normalizeQueryCoordinatorKey(coordinatorKey)
 		] as const,
-	availableKeyPackages: (stablePubkey: string, coordinatorKey?: string) =>
-		[...chatQueryKeys.coordinator(stablePubkey, coordinatorKey), 'available-key-packages'] as const,
+	availableKeyPackages: (
+		stablePubkey: string,
+		coordinatorKey?: string,
+		search?: readonly string[],
+		limit?: number
+	) =>
+		[
+			...chatQueryKeys.coordinator(stablePubkey, coordinatorKey),
+			'available-key-packages',
+			...(search ? [[...search].map(normalizePubkeyReference).sort()] : []),
+			...(limit === undefined ? [] : [limit])
+		] as const,
+	/** Explicit Brainstorm name search; cached per account so repeats do not re-ask the relay. */
+	peopleSearch: (stablePubkey: string, query: string) =>
+		[...chatQueryKeys.account(stablePubkey), 'people-search', query.trim().toLowerCase()] as const,
 	welcomeNotifications: (stablePubkey: string, coordinatorKey?: string) =>
 		[...chatQueryKeys.coordinator(stablePubkey, coordinatorKey), 'welcome-notifications'] as const,
 	joinRequests: (stablePubkey: string, coordinatorKey?: string) =>

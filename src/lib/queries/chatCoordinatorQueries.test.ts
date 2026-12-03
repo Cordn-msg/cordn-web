@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { QueryObserver } from '@tanstack/svelte-query';
 
-const { getActive, welcomeRead, joinRead, keyPackageRead } = vi.hoisted(() => ({
+const { getActive, welcomeRead, joinRead, keyPackageRead, listGroups } = vi.hoisted(() => ({
 	getActive: vi.fn(),
 	welcomeRead: vi.fn(),
 	joinRead: vi.fn(),
-	keyPackageRead: vi.fn()
+	keyPackageRead: vi.fn(),
+	listGroups: vi.fn()
 }));
 vi.mock('$app/environment', () => ({ browser: true, dev: false }));
 vi.mock('$lib/services/accountManager.svelte', () => ({ manager: { getActive } }));
@@ -16,7 +17,7 @@ vi.mock('$lib/services/chatCoordinators.svelte', () => ({
 }));
 vi.mock('$lib/services/chatGroups.svelte', () => ({
 	ensureGroupsLoaded: async () => {},
-	listChatGroups: () => [{ id: 'group', coordinatorKey: 'bb'.repeat(32) }],
+	listChatGroups: listGroups,
 	listChatGroupMembers: () => [],
 	inviteChatGroupMember: vi.fn(),
 	removeChatGroupMember: vi.fn()
@@ -64,6 +65,7 @@ import { chatQueryKeys } from './chatQueryKeys';
 import { welcomeNotificationsQueryOptions } from './chatWelcomeQueries';
 import { joinRequestsQueryOptions } from './chatJoinRequestQueries';
 import { fetchCoordinatorAvailableKeyPackages } from './chatKeyPackageQueries';
+import { fetchJoinRequestsForAdminGroups } from '$lib/services/chatJoinRequests.svelte';
 import { chatWelcomeNotificationsStore } from '$lib/services/chatWelcomeNotifications.svelte';
 import { chatJoinRequestsStore } from '$lib/services/chatJoinRequests.svelte';
 import {
@@ -103,6 +105,7 @@ beforeEach(() => {
 	getActive.mockReturnValue(ACCOUNT);
 	welcomeRead.mockResolvedValue({ welcomes: [] });
 	joinRead.mockResolvedValue({ requests: [] });
+	listGroups.mockReturnValue([{ id: 'group', coordinatorKey: 'bb'.repeat(32) }]);
 	keyPackageRead.mockResolvedValue({
 		keyPackages: [{ kp_ref: 'kp', pk: 'ee'.repeat(32), at: 1 }]
 	});
@@ -206,6 +209,120 @@ describe('coordinator query recovery', () => {
 		pending.resolve({ welcomes: [] });
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		expect(chatWelcomeNotificationsStore.entries.map((entry) => entry.kpRef)).toEqual(['new']);
+	});
+
+	test('welcome pagination drains every page before the authoritative merge', async () => {
+		chatWelcomeNotificationsStore.entries = [{ ...oldWelcome, status: 'accepted' }];
+		welcomeRead.mockImplementation(
+			async (input: { cursor?: string; limit?: number; consumed?: unknown[] }) =>
+				input?.cursor
+					? { welcomes: [{ kp_ref: 'second', at: 2, welcome_64: 'second' }] }
+					: {
+							welcomes: [{ kp_ref: 'first', at: 1, welcome_64: 'first' }],
+							next: { cursor: 'welcome-cursor', limit: input.limit ?? 100 }
+						}
+		);
+
+		const result = await queryClient.fetchQuery(
+			welcomeNotificationsQueryOptions(OWNER, COORDINATOR)
+		);
+
+		expect(result.map((welcome) => welcome.kpRef)).toEqual(['second', 'first']);
+		expect(welcomeRead).toHaveBeenCalledTimes(2);
+		// Acks ride the first request only; the continuation is echoed verbatim.
+		expect(welcomeRead.mock.calls[0][0]).toMatchObject({
+			consumed: [{ kp_ref: 'old', at: 1 }]
+		});
+		expect(welcomeRead.mock.calls[1][0]).toMatchObject({
+			cursor: 'welcome-cursor',
+			limit: expect.any(Number)
+		});
+		expect(welcomeRead.mock.calls[1][0].consumed).toBeUndefined();
+		expect(chatWelcomeNotificationsStore.entries.map((entry) => entry.kpRef).sort()).toEqual([
+			'first',
+			'second'
+		]);
+	});
+
+	test('join-request pagination merges both pages after all requests land', async () => {
+		joinRead.mockImplementation(async (input: { groups: { gid: string; cursor?: string }[] }) =>
+			input.groups[0]?.cursor
+				? {
+						requests: [{ pk: 'cc'.repeat(32), kp_ref: 'j2', at: 1, gid: 'group' }]
+					}
+				: {
+						requests: [{ pk: 'cc'.repeat(32), kp_ref: 'j1', at: 2, gid: 'group' }],
+						next: {
+							groups: [{ gid: 'group', cursor: 'join-cursor' }],
+							limit: input.groups.length
+						}
+					}
+		);
+
+		await queryClient.fetchQuery(joinRequestsQueryOptions(OWNER, COORDINATOR));
+
+		expect(joinRead).toHaveBeenCalledTimes(2);
+		expect(joinRead.mock.calls[1][0].groups).toEqual([{ gid: 'group', cursor: 'join-cursor' }]);
+		expect(chatJoinRequestsStore.entries.map((entry) => entry.kpRef).sort()).toEqual(['j1', 'j2']);
+	});
+
+	test('join-request acks ride only the group batch they belong to', async () => {
+		const groups = Array.from({ length: 501 }, (_, index) => ({
+			id: `group-${index}`,
+			coordinatorKey: COORDINATOR
+		}));
+		listGroups.mockReturnValue(groups);
+		chatJoinRequestsStore.entries = [
+			{
+				id: 'ack',
+				coordinatorKey: COORDINATOR,
+				groupId: 'group-500',
+				requesterStablePubkey: 'cc'.repeat(32),
+				kpRef: 'kp',
+				at: 1,
+				fetchedAt: 1,
+				status: 'accepted'
+			}
+		];
+
+		await fetchJoinRequestsForAdminGroups(COORDINATOR);
+
+		expect(joinRead).toHaveBeenCalledTimes(2);
+		// The ack is valid only in a request that names its group, so it cannot
+		// ride the first 500-group batch.
+		expect(joinRead.mock.calls[0][0].groups).toHaveLength(500);
+		expect(joinRead.mock.calls[0][0].consumed).toBeUndefined();
+		expect(joinRead.mock.calls[1][0]).toMatchObject({
+			groups: [{ gid: 'group-500' }],
+			consumed: [{ gid: 'group-500', pk: 'cc'.repeat(32), at: 1 }]
+		});
+	});
+
+	test('a bounded read returns one page without following the continuation', async () => {
+		keyPackageRead.mockResolvedValue({
+			keyPackages: [{ pk: OWNER, kp_ref: 'first', at: 1 }],
+			next: { cursor: 'page-two', limit: 100 }
+		});
+
+		const entries = await fetchCoordinatorAvailableKeyPackages(COORDINATOR, { limit: 100 });
+
+		expect(keyPackageRead).toHaveBeenCalledTimes(1);
+		expect(keyPackageRead).toHaveBeenCalledWith({ limit: 100 });
+		expect(entries.map((entry) => entry.kp_ref)).toEqual(['first']);
+	});
+
+	test('a search filter still narrows a coordinator that ignores it', async () => {
+		keyPackageRead.mockResolvedValue({
+			keyPackages: [
+				{ pk: OWNER, kp_ref: 'mine', at: 1 },
+				{ pk: 'dd'.repeat(32), kp_ref: 'someone-else', at: 2 }
+			]
+		});
+
+		const entries = await fetchCoordinatorAvailableKeyPackages(COORDINATOR, { search: [OWNER] });
+
+		expect(keyPackageRead).toHaveBeenCalledWith({ search: [OWNER], limit: 100 });
+		expect(entries.map((entry) => entry.kp_ref)).toEqual(['mine']);
 	});
 
 	test('responses from the old account do not merge into the new account store', async () => {
