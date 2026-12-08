@@ -3,7 +3,7 @@ import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure
 import type { NostrEvent } from 'nostr-tools/pure';
 import {
 	PEOPLE_SEARCH_OBSERVER,
-	isSecretKeyQuery,
+	isKeyLikeQuery,
 	peopleFromEvents,
 	peopleSearchQuery
 } from './peopleSearch';
@@ -19,9 +19,11 @@ function profile(createdAt: number, name: string): NostrEvent {
 }
 
 describe('people search', () => {
-	it('refuses a secret key as a query', () => {
-		expect(isSecretKeyQuery(`  nsec1${'a'.repeat(58)}`)).toBe(true);
-		expect(isSecretKeyQuery('alice')).toBe(false);
+	it('refuses key material as a query', () => {
+		expect(isKeyLikeQuery(`  nsec1${'a'.repeat(58)}`)).toBe(true);
+		expect(isKeyLikeQuery(`  ncryptsec1${'a'.repeat(58)}`)).toBe(true);
+		expect(isKeyLikeQuery('A'.repeat(64))).toBe(true);
+		expect(isKeyLikeQuery('alice')).toBe(false);
 	});
 
 	it('asks through the house observer', () => {

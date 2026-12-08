@@ -15,9 +15,18 @@ export const MIN_PEOPLE_SEARCH_LENGTH = 2;
 
 export type PeopleSearchHit = { pubkey: string; event: NostrEvent };
 
-/** An nsec is never a query: it must not reach a relay or a log line. */
-export function isSecretKeyQuery(query: string): boolean {
-	return query.trim().toLowerCase().startsWith('nsec1');
+/**
+ * Key material is never a query: an nsec, an encrypted nsec, or a bare 64-hex
+ * string (a secret key and a pubkey are indistinguishable) must not reach a
+ * relay or a log line.
+ */
+export function isKeyLikeQuery(query: string): boolean {
+	const normalized = query.trim().toLowerCase();
+	return (
+		normalized.startsWith('nsec1') ||
+		normalized.startsWith('ncryptsec1') ||
+		/^[0-9a-f]{64}$/.test(normalized)
+	);
 }
 
 /** The query a relay search is asked with: the words, ranked through the observer. */

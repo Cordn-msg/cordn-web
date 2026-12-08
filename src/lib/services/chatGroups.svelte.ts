@@ -179,13 +179,6 @@ export interface StoredChatGroup {
 	};
 }
 
-export interface CoordinatorAvailableKeyPackage {
-	stablePubkey: string;
-	keyPackageRef: string;
-	isLastResort: boolean;
-	publishedAt: number;
-}
-
 const groupOperationChains = new SvelteMap<string, Promise<unknown>>();
 const pendingEpochOperations = createGroupPendingEpochStore();
 

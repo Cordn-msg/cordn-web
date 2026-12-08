@@ -12,7 +12,7 @@ import {
 	MIN_PEOPLE_SEARCH_LENGTH,
 	PEOPLE_SEARCH_LIMIT,
 	PEOPLE_SEARCH_RELAYS,
-	isSecretKeyQuery,
+	isKeyLikeQuery,
 	peopleFromEvents,
 	peopleSearchQuery,
 	type PeopleSearchHit
@@ -99,8 +99,8 @@ async function searchPeopleCached(
 ): Promise<PeopleSearchResult> {
 	const q = query.trim();
 	if (q.length < MIN_PEOPLE_SEARCH_LENGTH) return { hits: [], error: '' };
-	if (isSecretKeyQuery(q)) {
-		return { hits: [], error: 'A secret key is never a search: nothing was sent.' };
+	if (isKeyLikeQuery(q)) {
+		return { hits: [], error: 'A key is never a search: nothing was sent.' };
 	}
 
 	const queryKey = chatQueryKeys.peopleSearch(stablePubkey, q);
@@ -126,11 +126,6 @@ async function searchPeopleCached(
  */
 async function searchPeople(query: string): Promise<PeopleSearchResult> {
 	const q = query.trim();
-	if (q.length < MIN_PEOPLE_SEARCH_LENGTH) return { hits: [], error: '' };
-	if (isSecretKeyQuery(q)) {
-		return { hits: [], error: 'A secret key is never a search: nothing was sent.' };
-	}
-
 	const events: NostrEvent[] = [];
 	let error = '';
 	await new Promise<void>((resolve) => {

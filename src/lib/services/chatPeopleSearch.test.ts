@@ -23,6 +23,8 @@ vi.mock('$lib/query-client', async () => {
 });
 
 import { queryClient } from '$lib/query-client';
+import { availableKeyPackagesQueryOptions } from '$lib/queries/chatKeyPackageQueries';
+import { chatQueryKeys } from '$lib/queries/chatQueryKeys';
 import { searchReachablePeople } from './chatPeopleSearch';
 
 const OWNER = 'aa'.repeat(32);
@@ -53,6 +55,7 @@ describe('cached people discovery', () => {
 		queryClient.clear();
 		request.mockReset();
 		add.mockReset();
+		vi.mocked(availableKeyPackagesQueryOptions).mockReset();
 	});
 
 	test('reuses a successful relay answer within the freshness window', async () => {
@@ -98,14 +101,55 @@ describe('cached people discovery', () => {
 		expect(request).toHaveBeenCalledTimes(2);
 	});
 
-	test('never sends a secret key as a search', async () => {
+	test('checks every coordinator independently and reports only the failed leg', async () => {
+		replyWith(profile);
+		const healthy = 'bb'.repeat(32);
+		const dead = 'cc'.repeat(32);
+		vi.mocked(availableKeyPackagesQueryOptions).mockImplementation((_stable, coordinatorKey) => ({
+			queryKey: chatQueryKeys.availableKeyPackages(OWNER, coordinatorKey),
+			queryFn: async () => {
+				if (coordinatorKey === dead) throw new Error('coordinator offline');
+				return [
+					{
+						pk: profile.pubkey,
+						kp_ref: 'kp',
+						last_resort: false,
+						at: 1,
+						coordinatorKey: coordinatorKey ?? ''
+					}
+				];
+			},
+			enabled: true,
+			staleTime: 60_000,
+			refetchInterval: 0,
+			refetchIntervalInBackground: false,
+			refetchOnMount: false,
+			retryOnMount: false
+		}));
+		const onHits = vi.fn();
+
+		const result = await searchReachablePeople({
+			query: 'alice',
+			stablePubkey: OWNER,
+			coordinatorKeys: [healthy, dead],
+			onHits
+		});
+
+		expect(result.failures).toEqual([dead]);
+		expect(result.checkedCount).toBe(2);
+		expect(onHits).toHaveBeenCalledWith([
+			{ pk: profile.pubkey, kp_ref: 'kp', last_resort: false, at: 1, coordinatorKey: healthy }
+		]);
+	});
+
+	test('never sends key material as a search', async () => {
 		const result = await searchReachablePeople({
 			query: `nsec1${'a'.repeat(58)}`,
 			stablePubkey: OWNER,
 			coordinatorKeys: []
 		});
 
-		expect(result.searchError).toContain('secret key');
+		expect(result.searchError).toContain('key is never a search');
 		expect(request).not.toHaveBeenCalled();
 	});
 });

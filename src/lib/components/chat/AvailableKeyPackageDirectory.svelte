@@ -191,7 +191,10 @@
 			if (request !== networkRequest) return;
 			networkFailures = result.failures;
 			networkCheckedCount = result.checkedCount;
-			networkError = result.searchError || result.coordinatorError;
+			// A partial coordinator failure is the amber note, not a red error.
+			const allCoordinatorsFailed =
+				result.checkedCount > 0 && result.failures.length === result.checkedCount;
+			networkError = result.searchError || (allCoordinatorsFailed ? result.coordinatorError : '');
 			// No candidates plus a relay failure proves nothing either way; every
 			// other outcome is a completed check (possibly with coordinator gaps).
 			if (result.candidates > 0 || !result.searchError) networkRanFor = query;
