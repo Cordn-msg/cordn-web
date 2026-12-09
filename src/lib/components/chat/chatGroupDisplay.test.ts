@@ -166,6 +166,22 @@ describe('getChatMessagePreviewText', () => {
 		).toBe('🎤 Voice message');
 	});
 
+	it('never lets a duration hint override the MIME type', () => {
+		expect(
+			getChatMessagePreviewText(
+				message({ tags: [imetaTag('video/mp4', 'clip.mp4', ['duration 1234'])] })
+			)
+		).toBe('🎥 Video');
+		expect(
+			getChatMessagePreviewText(
+				message({ tags: [imetaTag('image/jpeg', 'photo.jpg', ['duration 1234'])] })
+			)
+		).toBe('📷 Photo');
+		expect(getChatMessagePreviewText(message({ tags: [imetaTag('audio/mpeg', 'song.mp3')] }))).toBe(
+			'📎 song.mp3'
+		);
+	});
+
 	it('renders system sentences with name tokens the card pipeline resolves', () => {
 		const content = JSON.stringify({ systemKind: 'member-added', committer: ALICE, target: BOB });
 		const preview = getChatMessagePreviewText(message({ kind: SYSTEM_MESSAGE_KIND, content }));
