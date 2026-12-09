@@ -79,7 +79,11 @@
 	const coordinatorKeys = $derived.by(() => [...new Set(listKnownCoordinatorKeys())]);
 	const availableKeyPackagesQueries = createQueries(() => ({
 		queries: coordinatorKeys.map((key) =>
-			availableKeyPackagesQueryOptions($activeAccount?.pubkey ?? '', key)
+			availableKeyPackagesQueryOptions(
+				$activeAccount?.pubkey ?? '',
+				key,
+				$activeAccount ? [$activeAccount.pubkey] : []
+			)
 		)
 	}));
 	const remoteKeyPackageEntries = $derived(
@@ -133,16 +137,18 @@
 			.map((group) => group.joinedWithKeyPackageRef)
 			.filter((ref): ref is string => Boolean(ref))
 	);
-	// Refs per coordinator from the shared remote read (unfiltered — includes
-	// other identities' KPs, so a coordinator that has none of ours still
-	// counts as queried). A coordinator absent from this map was never fetched,
-	// and its local publish markers stay authoritative.
+	// Refs per coordinator from the self-scoped read. A successful empty answer
+	// still proves absence, so it must create an empty set; a coordinator with
+	// no data was never fetched, and its local publish markers stay authoritative.
 	const remoteKeyPackageRefsByCoordinator = $derived.by(() => {
 		const map = new Map<string, Set<string>>();
-		for (const entry of remoteKeyPackageEntries) {
-			let refs = map.get(entry.coordinatorKey);
-			if (!refs) map.set(entry.coordinatorKey, (refs = new Set()));
-			refs.add(entry.kp_ref);
+		for (let index = 0; index < availableKeyPackagesQueries.length; index += 1) {
+			const query = availableKeyPackagesQueries[index];
+			if (query.data === undefined || query.isError) continue;
+			map.set(
+				normalizePubKey(coordinatorKeys[index]),
+				new Set(query.data.map((entry) => entry.kp_ref))
+			);
 		}
 		return map;
 	});

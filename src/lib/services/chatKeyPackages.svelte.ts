@@ -429,8 +429,9 @@ export async function detectForeignKeyPackage(coordinatorKey: string): Promise<b
 	const normalizedCoordinator = normalizePubKey(coordinatorKey);
 	await ensureKeyPackagesLoaded();
 	const available = await queryClient.fetchQuery({
-		queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, normalizedCoordinator),
-		queryFn: () => fetchCoordinatorAvailableKeyPackages(normalizedCoordinator),
+		queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, normalizedCoordinator, [ownerPubkey]),
+		queryFn: () =>
+			fetchCoordinatorAvailableKeyPackages(normalizedCoordinator, { search: [ownerPubkey] }),
 		staleTime: 30 * 1000
 	});
 	// Read after the query: an auto-publish may finish while it is in flight, and
@@ -487,8 +488,9 @@ export async function ensureLastResortPublished(
 
 	// 2. Ask the coordinator what is actually published for this identity.
 	const available = await queryClient.fetchQuery({
-		queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, normalizedCoordinator),
-		queryFn: () => fetchCoordinatorAvailableKeyPackages(normalizedCoordinator),
+		queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, normalizedCoordinator, [ownerPubkey]),
+		queryFn: () =>
+			fetchCoordinatorAvailableKeyPackages(normalizedCoordinator, { search: [ownerPubkey] }),
 		staleTime: 30 * 1000
 	});
 	const coordinatorLastResort = available
@@ -601,13 +603,9 @@ export async function removeChatKeyPackage(
 			: dedupeStrings(record?.publishedCoordinatorKeys ?? []);
 
 		for (const coordinatorKey of coordinatorKeys) {
-			// Fast path: the shared available-key-packages query already says this
-			// ref is gone from this coordinator (consumed / quota-evicted / data
-			// loss), so skip the RPC that would only answer "not found".
-			const cached = queryClient.getQueryData<{ kp_ref: string }[]>(
-				chatQueryKeys.availableKeyPackages(account.pubkey, coordinatorKey)
-			);
-			if (cached && !cached.some((entry) => entry.kp_ref === keyPackageRef)) continue;
+			// Never skip on a cached listing: its scope can differ from the view
+			// that asked for removal, and a stale miss would leave a live package
+			// behind while local state forgets it.
 			try {
 				await withCoordinatorClient(account, coordinatorKey, (client) =>
 					client.RemoveKeyPackages({ kp_refs: [keyPackageRef] })
@@ -694,8 +692,9 @@ export async function reconcilePublishedKeyPackagesForActiveAccount() {
 		coordinatorKeys.map(async (coordinatorKey) => {
 			try {
 				const result = await queryClient.fetchQuery({
-					queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, coordinatorKey),
-					queryFn: () => fetchCoordinatorAvailableKeyPackages(coordinatorKey),
+					queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, coordinatorKey, [ownerPubkey]),
+					queryFn: () =>
+						fetchCoordinatorAvailableKeyPackages(coordinatorKey, { search: [ownerPubkey] }),
 					staleTime: 30 * 1000
 				});
 				return { coordinatorKey, result, error: undefined as unknown };
@@ -1055,8 +1054,11 @@ export async function repairLastResortAlignment(): Promise<void> {
 			).map(async (coordinatorKey) => {
 				try {
 					const available = await queryClient.fetchQuery({
-						queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, coordinatorKey),
-						queryFn: () => fetchCoordinatorAvailableKeyPackages(coordinatorKey),
+						queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, coordinatorKey, [
+							ownerPubkey
+						]),
+						queryFn: () =>
+							fetchCoordinatorAvailableKeyPackages(coordinatorKey, { search: [ownerPubkey] }),
 						staleTime: 30 * 1000
 					});
 					const served = available
@@ -1230,8 +1232,9 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 		coordinatorKeys.map(async (coordinatorKey) => {
 			try {
 				const entries = await queryClient.fetchQuery({
-					queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, coordinatorKey),
-					queryFn: () => fetchCoordinatorAvailableKeyPackages(coordinatorKey),
+					queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, coordinatorKey, [ownerPubkey]),
+					queryFn: () =>
+						fetchCoordinatorAvailableKeyPackages(coordinatorKey, { search: [ownerPubkey] }),
 					staleTime: 30 * 1000
 				});
 				return {

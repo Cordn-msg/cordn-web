@@ -136,8 +136,16 @@
 	// and the listing fetches the moment an account exists. This replaces the
 	// old per-visit throwaway client that sat outside all of that machinery.
 	const keyPackagesQuery = createQuery(() => ({
-		...availableKeyPackagesQueryOptions($activeAccount?.pubkey ?? '', selectedCoordinatorKey),
-		enabled: Boolean($activeAccount) && Boolean(selectedCoordinatorKey) && !isSelf
+		...availableKeyPackagesQueryOptions(
+			$activeAccount?.pubkey ?? '',
+			selectedCoordinatorKey,
+			profilePubkey ? [profilePubkey] : []
+		),
+		enabled:
+			Boolean($activeAccount) &&
+			Boolean(selectedCoordinatorKey) &&
+			Boolean(profilePubkey) &&
+			!isSelf
 	}));
 	const availableKeyPackages = $derived(keyPackagesQuery.data ?? []);
 	const loadingAvailableKeyPackages = $derived(keyPackagesQuery.isPending);
@@ -153,12 +161,17 @@
 	// result lands under the same query key, so the card re-renders from it.
 	async function retryKeyPackages() {
 		const account = $activeAccount;
-		if (!account || !selectedCoordinatorKey) return;
+		if (!account || !selectedCoordinatorKey || !profilePubkey) return;
 		await queryClient
 			.fetchQuery({
-				queryKey: chatQueryKeys.availableKeyPackages(account.pubkey, selectedCoordinatorKey),
+				queryKey: chatQueryKeys.availableKeyPackages(account.pubkey, selectedCoordinatorKey, [
+					profilePubkey
+				]),
 				queryFn: () =>
-					fetchCoordinatorAvailableKeyPackages(selectedCoordinatorKey, { force: true }),
+					fetchCoordinatorAvailableKeyPackages(selectedCoordinatorKey, {
+						force: true,
+						search: [profilePubkey]
+					}),
 				staleTime: 0
 			})
 			.catch(() => undefined);

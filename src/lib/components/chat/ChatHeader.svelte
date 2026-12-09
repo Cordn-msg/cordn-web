@@ -20,7 +20,6 @@
 		chatHeaderActionsStore,
 		checkChatGroupMessagesAction,
 		inviteGroupMemberAction,
-		refreshInviteKeyPackagesAction,
 		repairChatGroupAction
 	} from '$lib/services/chatUiActions.svelte';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
@@ -58,11 +57,6 @@
 		/** The person the title is named after (1:1 peer), for the petname mark. */
 		titlePubkey?: string;
 	} = $props();
-
-	async function refreshAvailableKeyPackages() {
-		if (!$activeAccount) return;
-		await refreshInviteKeyPackagesAction(groupId);
-	}
 
 	let invitingRef = $state('');
 
@@ -137,12 +131,6 @@
 	async function navigateToInfo() {
 		await goto(infoHref);
 	}
-
-	$effect(() => {
-		if (chatHeaderActionsStore.inviteOpen) {
-			void refreshAvailableKeyPackages();
-		}
-	});
 </script>
 
 <header

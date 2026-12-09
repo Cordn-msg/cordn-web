@@ -5,6 +5,9 @@
 	import { metadataRelays } from '$lib/services/relay-pool';
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
+	import { Spinner } from '$lib/components/ui/spinner';
+	import { MIN_PEOPLE_SEARCH_LENGTH } from '$lib/chat/peopleSearch';
+	import Search from '@lucide/svelte/icons/search';
 	import X from '@lucide/svelte/icons/x';
 
 	type SelectOption = {
@@ -21,7 +24,11 @@
 		helperText = '',
 		options = [],
 		selectedPubkeys = $bindable([]),
-		showRawPubkey = false
+		search = $bindable(''),
+		showRawPubkey = false,
+		onSearchNetwork,
+		networkSearching = false,
+		networkSearchDisabled = false
 	}: {
 		label: string;
 		placeholder?: string;
@@ -29,10 +36,13 @@
 		helperText?: string;
 		options?: SelectOption[];
 		selectedPubkeys?: string[];
+		search?: string;
 		showRawPubkey?: boolean;
+		/** Explicit network lookup using the same text as the local filter. */
+		onSearchNetwork?: (query: string) => void | Promise<void>;
+		networkSearching?: boolean;
+		networkSearchDisabled?: boolean;
 	} = $props();
-
-	let search = $state('');
 
 	// Load profile metadata for the option pubkeys so search matches names, not
 	// just pubkeys/refs. Fetch only while a search is active (mirrors
@@ -111,7 +121,28 @@
 		</div>
 	{/if}
 
-	<Input bind:value={search} {placeholder} />
+	<div class="flex flex-wrap items-center gap-2">
+		<Input bind:value={search} {placeholder} class="min-w-0 flex-1" />
+		{#if onSearchNetwork}
+			<Button
+				type="button"
+				variant="outline"
+				size="sm"
+				class="shrink-0 gap-1.5"
+				disabled={networkSearchDisabled ||
+					networkSearching ||
+					search.trim().length < MIN_PEOPLE_SEARCH_LENGTH}
+				onclick={() => onSearchNetwork(search)}
+			>
+				{#if networkSearching}
+					<Spinner class="size-4" />
+				{:else}
+					<Search class="size-4" />
+				{/if}
+				Search network
+			</Button>
+		{/if}
+	</div>
 
 	<div class="max-h-72 space-y-2 overflow-y-auto">
 		{#if filteredOptions.length === 0}

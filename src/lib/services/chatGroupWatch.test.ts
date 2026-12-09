@@ -1,17 +1,28 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-const { rebuild, probe, signing, native, setFocused, appListener, groups, client, unwatched } =
-	vi.hoisted(() => ({
-		rebuild: vi.fn(),
-		probe: vi.fn(async () => {}),
-		signing: vi.fn(),
-		native: vi.fn(),
-		setFocused: vi.fn(),
-		groups: vi.fn(),
-		client: { current: undefined as unknown },
-		unwatched: vi.fn(),
-		appListener: { current: undefined as ((state: { isActive: boolean }) => void) | undefined }
-	}));
+const {
+	rebuild,
+	probe,
+	signing,
+	native,
+	setFocused,
+	appListener,
+	groups,
+	client,
+	unwatched,
+	ingested
+} = vi.hoisted(() => ({
+	rebuild: vi.fn(),
+	probe: vi.fn(async () => {}),
+	signing: vi.fn(),
+	native: vi.fn(),
+	setFocused: vi.fn(),
+	groups: vi.fn(),
+	client: { current: undefined as unknown },
+	unwatched: vi.fn(),
+	ingested: vi.fn(async (_groupId: string, _messages: { cursor: number }[]) => ({ group: {} })),
+	appListener: { current: undefined as ((state: { isActive: boolean }) => void) | undefined }
+}));
 // Each test calls vi.resetModules() and re-imports this heavy module by design
 // (module-level state under test), so the import cost is legitimately per-test.
 // Raise the budget instead of warming the cache.
@@ -35,6 +46,7 @@ vi.mock('$lib/services/accountManager.svelte', () => ({
 vi.mock('$lib/services/chatGroups.svelte', () => ({
 	listChatGroups: groups,
 	getChatGroup: (id: string) => groups().find((group: { id: string }) => group.id === id),
+	ingestIncomingChatGroupMessages: ingested,
 	isChatGroupRemoved: () => false,
 	isChatGroupPoisoned: () => false,
 	getChatGroupGid: () => 'group'
@@ -134,6 +146,38 @@ describe('foreground recovery triggers', () => {
 		rejectBacklog(new Error('Connection closed'));
 		await vi.waitFor(() => expect(fresh.SubscribeManyGroupMessages).toHaveBeenCalledTimes(1));
 		expect(unwatched).toHaveBeenCalledWith('group');
+	});
+
+	test('a paginated backlog consumes both pages before subscribing', async () => {
+		groups.mockReturnValue([{ id: 'group', coordinatorKey: 'bb'.repeat(32), fetchCursor: 1 }]);
+		const fetchMany = vi
+			.fn()
+			.mockResolvedValueOnce({
+				messages: [{ gid: 'group', cursor: 2, at: 1, msg_64: 'm1' }],
+				next: { groups: [{ gid: 'group', after: 2 }], limit: 100 }
+			})
+			.mockResolvedValueOnce({
+				messages: [{ gid: 'group', cursor: 3, at: 2, msg_64: 'm2' }]
+			});
+		const subscribe = vi.fn(() => new Promise<never>(() => {}));
+		client.current = { FetchManyGroupMessages: fetchMany, SubscribeManyGroupMessages: subscribe };
+
+		await start();
+
+		await vi.waitFor(() => expect(subscribe).toHaveBeenCalledTimes(1));
+		expect(fetchMany).toHaveBeenNthCalledWith(
+			1,
+			{ groups: [{ gid: 'group', after: 1 }], limit: 100 },
+			expect.anything()
+		);
+		expect(fetchMany.mock.calls[1][0]).toEqual({
+			groups: [{ gid: 'group', after: 2 }],
+			limit: 100
+		});
+		expect(ingested.mock.calls.map(([, messages]) => messages.map((m) => m.cursor))).toEqual([
+			[2],
+			[3]
+		]);
 	});
 
 	test('stopping a group without a watch leaves registered watches intact', async () => {

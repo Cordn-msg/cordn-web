@@ -720,6 +720,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'A chat that fell behind can find its way back',
 		body: '- ✨ When this device misses a group change, newer messages stop opening and sending pauses. The chat now says so, and **Repair this chat** checks the group history to catch this device up. It only switches to the repaired state when the whole missed stretch can be followed; otherwise it changes nothing and offers to ask a group admin.\n- ✨ Already current but missing earlier messages? **Recover messages** replays the saved states to restore what can still be read, without changing the current group state.\n- 🔄 Your messages stay in place through either path, and a repaired device shares its fresh state with your other linked devices so they settle on the same history.\n- 🐛 A device that is behind can no longer publish its stale state as the group’s shared copy, which could pull your other devices into the same dead end.'
+	},
+	{
+		id: 'cordn-news-2026-12-09-find-people',
+		createdAt: Date.UTC(2026, 11, 9),
+		version: 1,
+		title: 'Find people by name, without loading the whole directory',
+		body: '- ✨ Starting a chat or creating a group now has a **Search network** button: type a name, and Cordn asks Brainstorm who matches, then checks each result against your coordinator before showing anyone you can reach. You no longer need to page through a directory first to find someone.\n- 🔄 The directory opens with a single page from each coordinator instead of downloading every key package. It loads faster, uses less memory, and one slow coordinator still never holds up the others.\n- 🔄 Large rosters keep working: invitations, join requests and group catch-up now follow every page the coordinator returns, and groups are asked for in batches, so an account with hundreds of chats no longer cuts the list short.\n- 🔄 The key-package settings page now refreshes only your own packages, so a “published” marker clears once that coordinator no longer has the package.\n- 🔄 The network search runs only when you press it, tells you which relay sees the words, and reuses an answer for a minute. It never sends a key — if you paste one, Cordn stops before any request leaves the app.'
 	}
 ];
 

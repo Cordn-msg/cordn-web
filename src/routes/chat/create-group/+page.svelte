@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
@@ -6,7 +7,10 @@
 	import ChatMobileSidebarButton from '$lib/components/chat/ChatMobileSidebarButton.svelte';
 	import ChatPubkeyMultiSelect from '$lib/components/chat/ChatPubkeyMultiSelect.svelte';
 	import { createQuery } from '@tanstack/svelte-query';
-	import { availableKeyPackagesQueryOptions } from '$lib/queries/chatKeyPackageQueries';
+	import {
+		availableKeyPackagesQueryOptions,
+		type AvailableKeyPackageWithCoordinator
+	} from '$lib/queries/chatKeyPackageQueries';
 	import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
 	import * as Collapsible from '$lib/components/ui/collapsible';
 	import * as InputGroup from '$lib/components/ui/input-group';
@@ -23,7 +27,15 @@
 	} from '$lib/services/chatCoordinators.svelte';
 	import { listChatKeyPackages } from '$lib/services/chatKeyPackages.svelte';
 	import { createChatGroup, inviteChatGroupMembers } from '$lib/services/chatGroups.svelte';
-	import { safeNormalizePubKey } from '$lib/utils';
+	import { errorMessage, safeNormalizePubKey } from '$lib/utils';
+	import { MIN_PEOPLE_SEARCH_LENGTH, PEOPLE_SEARCH_RELAYS } from '$lib/chat/peopleSearch';
+	import {
+		mergeMemberOptions,
+		retainSelectedMemberOptions,
+		type GroupMemberOption
+	} from '$lib/chat/groupMemberSelection';
+	import { searchReachablePeople } from '$lib/services/chatPeopleSearch';
+	import { DEFAULT_COORDINATOR_PAGE_LIMIT } from '$lib/services/coordinatorPagination';
 	import { toast } from 'svelte-sonner';
 	import AccountLoginDialog from '$lib/components/AccountLoginDialog.svelte';
 	import ChevronDown from '@lucide/svelte/icons/chevron-down';
@@ -51,6 +63,14 @@
 	let advancedOpen = $state(false);
 	let loading = $state(false);
 	let error = $state('');
+	let peopleSearch = $state('');
+	let peopleSearching = $state(false);
+	let peopleSearchError = $state('');
+	let peopleSearchHits = $state<AvailableKeyPackageWithCoordinator[]>([]);
+	let peopleSearchRanFor = $state('');
+	let peopleSearchRequest = 0;
+	let selectedMemberOptions = $state<Record<string, GroupMemberOption>>({});
+	const peopleSearchHosts = PEOPLE_SEARCH_RELAYS.map((relay) => new URL(relay).host).join(', ');
 	const coordinators = $derived.by(() => listChatCoordinators());
 	// Match the selected pubkey against stored coordinators so the field can show
 	// the friendly label + color dot (like the sidebar) instead of the raw hex.
@@ -76,14 +96,21 @@
 	// Query cache — same source as the Start-chat directory and the ChatHeader
 	// invite dropdown (AGENTS.md). Tightening `enabled` to require a valid
 	// single coordinator prevents falling through to “fetch all coordinators”.
+	// One bounded page per coordinator, same as the directory; the network search
+	// below finds people outside that page by name.
 	const coordinatorKeyPackagesQuery = createQuery(() => {
 		const coordinatorKey = querySafeCoordinatorKey;
-		const base = availableKeyPackagesQueryOptions($activeAccount?.pubkey ?? '', coordinatorKey);
+		const base = availableKeyPackagesQueryOptions(
+			$activeAccount?.pubkey ?? '',
+			coordinatorKey,
+			undefined,
+			DEFAULT_COORDINATOR_PAGE_LIMIT
+		);
 		return { ...base, enabled: base.enabled && coordinatorKey !== undefined };
 	});
-	const coordinatorMemberOptions = $derived.by(() => {
+	const baseCoordinatorMemberOptions = $derived.by((): GroupMemberOption[] => {
 		if (!querySafeCoordinatorKey) return [];
-		const entries = (coordinatorKeyPackagesQuery.data ?? [])
+		const entries = [...(coordinatorKeyPackagesQuery.data ?? []), ...peopleSearchHits]
 			.filter((entry) => entry.pk !== $activeAccount?.pubkey)
 			.map((entry) => ({
 				pubkey: entry.pk,
@@ -92,6 +119,70 @@
 
 		return Array.from(new Map(entries.map((entry) => [entry.pubkey, entry])).values());
 	});
+	// Selections survive a new search even when its results no longer include them.
+	const coordinatorMemberOptions = $derived(
+		mergeMemberOptions(baseCoordinatorMemberOptions, selectedMemberOptions)
+	);
+	$effect(() => {
+		const retained = untrack(() => selectedMemberOptions);
+		selectedMemberOptions = retainSelectedMemberOptions(
+			baseCoordinatorMemberOptions,
+			selectedMemberPubkeys,
+			retained
+		);
+	});
+	// A changed query invalidates its results and status, but never the selections.
+	$effect(() => {
+		void peopleSearch;
+		peopleSearchRequest += 1;
+		peopleSearchHits = [];
+		peopleSearchError = '';
+		peopleSearchRanFor = '';
+		peopleSearching = false;
+	});
+	// A coordinator or account change invalidates hits, selections and the search.
+	$effect(() => {
+		void querySafeCoordinatorKey;
+		void $activeAccount?.pubkey;
+		peopleSearch = '';
+		peopleSearchRequest += 1;
+		peopleSearchHits = [];
+		peopleSearchError = '';
+		peopleSearchRanFor = '';
+		peopleSearching = false;
+		selectedMemberOptions = {};
+		selectedMemberPubkeys = [];
+		selectedAdminPubkeys = [];
+	});
+
+	async function searchMembersOnNetwork(query: string) {
+		const coordinatorKey = querySafeCoordinatorKey;
+		if (!coordinatorKey || query.trim().length < MIN_PEOPLE_SEARCH_LENGTH || peopleSearching)
+			return;
+		const request = (peopleSearchRequest += 1);
+		peopleSearching = true;
+		peopleSearchError = '';
+		peopleSearchHits = [];
+		peopleSearchRanFor = '';
+		try {
+			const result = await searchReachablePeople({
+				query,
+				stablePubkey: $activeAccount?.pubkey ?? '',
+				coordinatorKeys: [coordinatorKey],
+				onHits: (entries) => {
+					if (request !== peopleSearchRequest) return;
+					peopleSearchHits = [...peopleSearchHits, ...entries];
+				}
+			});
+			if (request !== peopleSearchRequest) return;
+			peopleSearchError = result.searchError || result.coordinatorError;
+			if (result.candidates > 0 || !result.searchError) peopleSearchRanFor = query.trim();
+		} catch (searchError) {
+			if (request === peopleSearchRequest) peopleSearchError = errorMessage(searchError);
+		} finally {
+			if (request === peopleSearchRequest) peopleSearching = false;
+		}
+	}
 	const loadingCoordinatorMembers = $derived(
 		querySafeCoordinatorKey !== undefined &&
 			coordinatorKeyPackagesQuery.isFetching &&
@@ -247,17 +338,30 @@
 
 					<div class="space-y-5">
 						<ChatPubkeyMultiSelect
+							bind:search={peopleSearch}
 							label="Members"
-							helperText="Only people reachable on the hosting coordinator are listed."
+							helperText="Only people reachable on the hosting coordinator are listed. Search the network to find people beyond the latest loaded page."
 							placeholder="Search available members…"
 							emptyLabel={coordinatorKey.trim()
 								? loadingCoordinatorMembers
 									? 'Loading available members…'
-									: 'No one else is reachable on this coordinator yet.'
+									: peopleSearching
+										? 'Searching the network…'
+										: 'No matching people loaded. Try Search network.'
 								: 'Select a coordinator to see available members.'}
 							options={coordinatorMemberOptions}
 							bind:selectedPubkeys={selectedMemberPubkeys}
+							onSearchNetwork={searchMembersOnNetwork}
+							networkSearching={peopleSearching}
+							networkSearchDisabled={!querySafeCoordinatorKey}
 						/>
+						{#if peopleSearchError}
+							<p class="text-sm text-destructive">{peopleSearchError}</p>
+						{:else if peopleSearchRanFor && peopleSearchHits.length === 0}
+							<p class="text-xs text-muted-foreground">
+								No one found on {peopleSearchHosts} is reachable on this coordinator.
+							</p>
+						{/if}
 
 						<ChatPubkeyMultiSelect
 							label="Admins"
