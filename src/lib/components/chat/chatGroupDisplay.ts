@@ -121,9 +121,12 @@ export function formatChatNotificationLine(
 }
 
 function getMediaPreviewLabel(media: MediaReference): string {
-	if (media.durationMs !== undefined) return '🎤 Voice message';
+	// MIME owns the media type: `duration` is valid metadata for video and audio.
 	if (media.mime.startsWith('image/')) return '📷 Photo';
 	if (media.mime.startsWith('video/')) return '🎥 Video';
+	if (media.mime.startsWith('audio/') && media.durationMs !== undefined) {
+		return '🎤 Voice message';
+	}
 	return `📎 ${media.filename}`;
 }
 

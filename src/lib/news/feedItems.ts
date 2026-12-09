@@ -727,6 +727,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'Find people by name, without loading the whole directory',
 		body: '- ✨ Starting a chat or creating a group now has a **Search network** button: type a name, and Cordn asks Brainstorm who matches, then checks each result against your coordinator before showing anyone you can reach. You no longer need to page through a directory first to find someone.\n- 🔄 The directory opens with a single page from each coordinator instead of downloading every key package. It loads faster, uses less memory, and one slow coordinator still never holds up the others.\n- 🔄 Large rosters keep working: invitations, join requests and group catch-up now follow every page the coordinator returns, and groups are asked for in batches, so an account with hundreds of chats no longer cuts the list short.\n- 🔄 The key-package settings page now refreshes only your own packages, so a “published” marker clears once that coordinator no longer has the package.\n- 🔄 The network search runs only when you press it, tells you which relay sees the words, and reuses an answer for a minute. It never sends a key — if you paste one, Cordn stops before any request leaves the app.'
+	},
+	{
+		id: 'cordn-news-2026-12-09-video-previews',
+		createdAt: Date.UTC(2026, 11, 9),
+		version: 1,
+		title: 'Videos stop posing as voice messages',
+		body: '- 🐛 A video shared from another app — or any video that carries its length in its metadata — sometimes showed up as “🎤 Voice message” in a chat list and in a notification, while playing fine when opened. Photos and videos are now labelled by what they actually are, and only audio gets the voice-message label.'
 	}
 ];
 
