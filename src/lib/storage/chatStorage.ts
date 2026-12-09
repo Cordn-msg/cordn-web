@@ -66,6 +66,9 @@ export interface StoredChatGroupRecord {
 	/** Earliest cursor whose sealed payload never opened here. Durable on
 	 *  purpose: the 50-issue cap must not lose the recovery frontier. */
 	firstUnopenedCursor?: number;
+	/** Healed floor: unopenable evidence at or below it was resolved by the
+	 *  reader, so a re-offered old cursor must not re-raise it. */
+	healedCursor?: number;
 	/** Retained per-epoch payload keys (epoch → base64 key): a lagging sender
 	 *  seals under an epoch we already left; ts-mls keeps the matching inner
 	 *  receiver material for 4 epochs. */

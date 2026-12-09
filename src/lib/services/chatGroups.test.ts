@@ -2077,3 +2077,70 @@ describe('repairChatGroup()', () => {
 		expect(after.staleMark).toEqual({ cursor: 10, unopenableCount: 2 });
 	});
 });
+
+describe('healChatGroupUnopened()', () => {
+	beforeEach(() => {
+		unrecoveredDropHorizonMock.mockReturnValue(undefined);
+	});
+
+	function seedGroup(extra: Partial<StoredChatGroup>) {
+		return {
+			id: 'heal',
+			status: 'active' as const,
+			coordinatorKey: 'cc'.repeat(32),
+			createdAt: 1,
+			stateBase64: 'AA==',
+			lastCursor: 25,
+			fetchCursor: 20,
+			messages: [],
+			syncIssues: [
+				{ cursor: 10, createdAt: 1, detail: 'Sealed payload decrypt failed: invalid tag' }
+			],
+			snapshots: [],
+			joinEpoch: 0n,
+			firstUnopenedCursor: 10,
+			staleMark: { cursor: 10, unopenableCount: 3 },
+			...extra
+		} as StoredChatGroup;
+	}
+
+	test('retires the evidence and moves the mark to the current cursor', async () => {
+		const { chatGroupsStore, healChatGroupUnopened, getChatGroupUnopened } =
+			await import('./chatGroups.svelte');
+		chatGroupsStore.groups = [seedGroup({ lineCursor: 18 })];
+
+		expect(getChatGroupUnopened('heal').verdict).toBe('foreign-keys');
+		expect(healChatGroupUnopened('heal')).toBe(true);
+
+		const after = chatGroupsStore.groups.find((group) => group.id === 'heal')!;
+		// fetchCursor, not lastCursor: a payload still held for retry sits above it.
+		expect(after.healedCursor).toBe(20);
+		expect(after.syncIssues).toEqual([]);
+		expect(after.staleMark).toBeUndefined();
+		expect(after.firstUnopenedCursor).toBeUndefined();
+		expect(getChatGroupUnopened('heal').verdict).toBeUndefined();
+	});
+
+	test('refuses a device that may be behind', async () => {
+		const { chatGroupsStore, healChatGroupUnopened } = await import('./chatGroups.svelte');
+		chatGroupsStore.groups = [seedGroup({})];
+
+		expect(healChatGroupUnopened('heal')).toBe(false);
+		const after = chatGroupsStore.groups.find((group) => group.id === 'heal')!;
+		expect(after.healedCursor).toBeUndefined();
+		expect(after.firstUnopenedCursor).toBe(10);
+		expect(after.staleMark).toEqual({ cursor: 10, unopenableCount: 3 });
+	});
+
+	test('refuses while a sibling Commit this device cannot apply is pending', async () => {
+		const { chatGroupsStore, healChatGroupUnopened } = await import('./chatGroups.svelte');
+		chatGroupsStore.groups = [
+			seedGroup({ lineCursor: 18, skippedSiblingCommit: { epoch: '4', cursor: 12 } })
+		];
+
+		expect(healChatGroupUnopened('heal')).toBe(false);
+		expect(
+			chatGroupsStore.groups.find((group) => group.id === 'heal')!.healedCursor
+		).toBeUndefined();
+	});
+});

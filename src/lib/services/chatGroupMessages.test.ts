@@ -69,7 +69,8 @@ vi.mock('$lib/services/multiDevice.svelte', async (importOriginal) => {
 import {
 	ingestChatGroupMessages,
 	nextUnopenedCursor,
-	unrecoveredDropHorizon
+	unrecoveredDropHorizon,
+	type GroupMessageIngestionTarget
 } from './chatGroupMessages.svelte';
 
 describe('nextUnopenedCursor()', () => {
@@ -670,5 +671,59 @@ describe('unrecoveredDropHorizon', () => {
 				messages: [{ cursor: 7 }]
 			})
 		).toBeUndefined();
+	});
+});
+
+describe('healed floor (resolved unopenable evidence)', () => {
+	function makeGroup(healedCursor?: number): GroupMessageIngestionTarget {
+		return {
+			state: {
+				groupContext: { epoch: 5n },
+				ratchetTree: [],
+				groupMetadata: { name: 'demo', adminPubkeys: [] }
+			} as never,
+			metadata: { name: 'demo' },
+			lastCursor: 0,
+			fetchCursor: 0,
+			messages: [],
+			syncIssues: [],
+			healedCursor
+		};
+	}
+
+	const message = (cursor: number) => ({
+		cursor,
+		createdAt: 100 + cursor,
+		opaqueMessageBase64: 'sealed'
+	});
+
+	beforeEach(() => {
+		vi.mocked(decryptGroupPayloadBase64).mockReset();
+		vi.mocked(decryptGroupPayloadBase64).mockRejectedValue(new Error('invalid tag'));
+		isGroupDocumentPullUnresolvedMock.mockReturnValue(false);
+	});
+
+	test('an old unopenable cursor below the mark records nothing and never holds the stream', async () => {
+		const group = makeGroup(9);
+		const result = await ingestChatGroupMessages({
+			group,
+			messages: [message(7), message(8)],
+			mdActive: true
+		});
+
+		expect(result.issues).toEqual([]);
+		expect(group.syncIssues).toEqual([]);
+		expect(group.staleMark).toBeUndefined();
+		expect(group.firstUnopenedCursor).toBeUndefined();
+		expect(group.fetchCursor).toBe(8);
+	});
+
+	test('a failure above the mark re-raises the evidence', async () => {
+		const group = makeGroup(9);
+		await ingestChatGroupMessages({ group, messages: [message(7), message(11)], mdActive: false });
+
+		expect(group.firstUnopenedCursor).toBe(11);
+		expect(group.staleMark).toEqual({ cursor: 11, unopenableCount: 1 });
+		expect(group.syncIssues.map((issue) => issue.cursor)).toEqual([11]);
 	});
 });
