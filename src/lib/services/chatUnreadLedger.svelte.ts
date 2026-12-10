@@ -12,6 +12,7 @@
  */
 import {
 	MESSAGE_LEDGER_BACKFILL_CURSOR,
+	MESSAGE_LEDGER_VERSION,
 	getChatStorage,
 	type ChatStorage,
 	type StoredMessageLedgerRow
@@ -91,8 +92,8 @@ export function pruneMessageLedgers(keepGroupIds: Set<string>): void {
 	if (changed) ledgerEpoch += 1;
 }
 
-/** Fill the in-memory ledgers from storage for each group, running the
- *  one-time backfill first where the sentinel row is missing. Never throws:
+/** Fill the in-memory ledgers from storage for each group, deriving first
+ *  where the sentinel row is missing or was written under older rules. Never throws:
  *  a ledger failure degrades unread counts to window scope, it must not break
  *  group loading. Sequential per group — the backfill streams full histories. */
 export async function refreshMessageLedgersForGroups(
@@ -121,7 +122,12 @@ async function refreshMessageLedger(
 	me: string | undefined
 ): Promise<void> {
 	const rows = await storage.listMessageLedgerRows(groupId);
-	if (!rows.some((row) => row.cursor === MESSAGE_LEDGER_BACKFILL_CURSOR)) {
+	const sentinel = rows.find((row) => row.cursor === MESSAGE_LEDGER_BACKFILL_CURSOR);
+	// Backfill a group that never had one; re-derive a group whose rows came
+	// from older rules — replacing them, so rows a newer rule no longer writes
+	// (e.g. another client's silent kinds) stop counting.
+	const stale = sentinel !== undefined && sentinel.version !== MESSAGE_LEDGER_VERSION;
+	if (!sentinel || stale) {
 		const derived: StoredMessageLedgerRow[] = [];
 		let after = -Infinity;
 		for (;;) {
@@ -134,8 +140,17 @@ async function refreshMessageLedger(
 			after = page[page.length - 1].cursor;
 			if (page.length < BACKFILL_PAGE_SIZE) break;
 		}
-		derived.push({ groupId, cursor: MESSAGE_LEDGER_BACKFILL_CURSOR });
-		await storage.putMessageLedgerRows(derived);
+		derived.push({
+			groupId,
+			cursor: MESSAGE_LEDGER_BACKFILL_CURSOR,
+			version: MESSAGE_LEDGER_VERSION
+		});
+		if (stale) {
+			await storage.replaceMessageLedgerRows(groupId, derived);
+			rows.length = 0;
+		} else {
+			await storage.putMessageLedgerRows(derived);
+		}
 		rows.push(...derived);
 	}
 	const countableCursors = new Set<number>();
