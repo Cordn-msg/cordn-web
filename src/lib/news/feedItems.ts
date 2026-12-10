@@ -734,6 +734,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'Videos stop posing as voice messages',
 		body: '- 🐛 A video shared from another app — or any video that carries its length in its metadata — sometimes showed up as “🎤 Voice message” in a chat list and in a notification, while playing fine when opened. Photos and videos are now labelled by what they actually are, and only audio gets the voice-message label.'
+	},
+	{
+		id: 'cordn-news-2026-12-10-quiet-control-events',
+		createdAt: Date.UTC(2026, 11, 10),
+		version: 1,
+		title: 'Other apps’ housekeeping no longer clutters your chats',
+		body: '- 🐛 Chats shared with other Cordn apps used to show those apps’ housekeeping as messages: coordinator lists, repair requests and call-presence pings appeared as lines of text, and a call added an empty row every 25 seconds per device. Cordn now shows only the kinds of messages it understands; anything else is kept but never drawn.\n- 🐛 Those events also no longer count as unread, become a chat’s preview, raise a notification or move a chat up the list — and unread counts that already included them are corrected.\n- 🐛 Search no longer returns them either, so a result always has a message to open.'
 	}
 ];
 
