@@ -748,6 +748,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'Other apps’ housekeeping no longer clutters your chats',
 		body: '- 🐛 Chats shared with other Cordn apps used to show those apps’ housekeeping as messages: coordinator lists, repair requests and call-presence pings appeared as lines of text, and a call added an empty row every 25 seconds per device. Cordn now shows only the kinds of messages it understands; anything else is kept but never drawn.\n- 🐛 Those events also no longer count as unread, become a chat’s preview, raise a notification or move a chat up the list — and unread counts that already included them are corrected.\n- 🐛 Search no longer returns them either, so a result always has a message to open.'
+	},
+	{
+		id: 'cordn-news-2026-12-10-directory-per-person',
+		createdAt: Date.UTC(2026, 11, 10),
+		version: 1,
+		title: 'One row per person in the directory',
+		body: '- 🔄 The directory of people you can message (Start chat, group invites) now shows one row per person instead of one per key package, with a small count of the packages behind it. A normal package plus its replicated last-resort backup, or packages spread across several coordinators, no longer make someone appear three times — starting a chat or inviting still picks the right package for you.'
 	}
 ];
 
