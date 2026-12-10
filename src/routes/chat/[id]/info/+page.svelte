@@ -18,15 +18,12 @@
 	import { activeAccount } from '$lib/services/accountManager.svelte';
 	import { isGroupAdmin } from '$lib/services/chatAdminPolicy';
 	import { getNewestHealthySnapshot } from '$lib/services/chatGroupSnapshots';
-	import { unrecoveredDropHorizon } from '$lib/services/chatGroupMessages.svelte';
-	import {
-		chatGroupUnopenedCursor,
-		classifyChatGroupUnopened
-	} from '$lib/services/chatGroupRecovery';
 	import {
 		clearChatGroupSyncIssues,
 		decodeStoredGroupState,
 		getChatGroup,
+		getChatGroupUnopened,
+		healChatGroupUnopened,
 		isChatGroupPoisoned,
 		isChatGroupRemoved,
 		listChatGroupMembers,
@@ -76,24 +73,9 @@
 	});
 	const isRemoved = $derived.by(() => isChatGroupRemoved(group));
 	const isPoisoned = $derived.by(() => isChatGroupPoisoned(group));
-	const unopenedCursor = $derived.by(() => {
-		if (!group) return undefined;
-		return chatGroupUnopenedCursor({
-			firstUnopenedCursor: group.firstUnopenedCursor,
-			dropHorizon: unrecoveredDropHorizon(group),
-			staleMarkCursor: group.staleMark?.cursor
-		});
-	});
-	const unopenedVerdict = $derived.by(() =>
-		classifyChatGroupUnopened({
-			poisoned: isPoisoned,
-			firstUnopenedCursor: unopenedCursor,
-			durableFrontier: group?.firstUnopenedCursor,
-			adoptedCursor: group?.appliedDocument?.cursor,
-			stateBehind: group?.staleMark !== undefined || group?.skippedSiblingCommit !== undefined,
-			lineCursor: group?.lineCursor
-		})
-	);
+	const unopened = $derived.by(() => (group ? getChatGroupUnopened(group.id) : undefined));
+	const unopenedCursor = $derived(unopened?.cursor);
+	const unopenedVerdict = $derived(unopened?.verdict);
 	// Only this group's own check: the route is reused when the id changes.
 	const catchUpResult = $derived(
 		chatGroupInfoActionsStore.catchUpGroupId === group?.id
@@ -384,20 +366,34 @@
 					</div>
 				{/if}
 
-				{#if !isRemoved && !isPoisoned && unopenedVerdict && unopenedCursor !== undefined}
+				{#if !isRemoved && !isPoisoned && unopenedVerdict === 'foreign-keys' && unopenedCursor !== undefined}
+					<div class="rounded-2xl border border-border px-4 py-4 text-sm">
+						<p class="font-semibold">Some older messages could not be opened here</p>
+						<p class="mt-1 text-xs text-muted-foreground">
+							Messages up to cursor {unopenedCursor} were sealed with keys this device does not hold.
+							The group has moved on and everything this device can read is up to date. Marking this as
+							resolved stops reporting it; a new failure shows up again on its own.
+						</p>
+						<div class="mt-3">
+							<Button
+								type="button"
+								variant="outline"
+								size="sm"
+								onclick={() => healChatGroupUnopened(group.id)}
+							>
+								Mark as resolved
+							</Button>
+						</div>
+					</div>
+				{:else if !isRemoved && !isPoisoned && unopenedVerdict && unopenedCursor !== undefined}
 					<div class="rounded-2xl border border-amber-500/30 bg-amber-500/5 px-4 py-4 text-sm">
 						<p class="font-semibold">
-							{unopenedVerdict === 'foreign-keys'
-								? 'Some messages use different group keys'
-								: unopenedVerdict === 'catch-up'
-									? 'Some earlier messages are still missing'
-									: 'This device may have missed a group change'}
+							{unopenedVerdict === 'catch-up'
+								? 'Some earlier messages are still missing'
+								: 'This device may have missed a group change'}
 						</p>
 						<p class="mt-1 text-xs text-muted-foreground">
-							{#if unopenedVerdict === 'foreign-keys'}
-								Messages from cursor {unopenedCursor} were sealed with keys this device does not hold.
-								Another member's app may be out of step; everything this device can read stays available.
-							{:else if unopenedVerdict === 'catch-up'}
+							{#if unopenedVerdict === 'catch-up'}
 								This device has the current group state. Check its saved states to recover earlier
 								messages without changing that state.
 							{:else}
