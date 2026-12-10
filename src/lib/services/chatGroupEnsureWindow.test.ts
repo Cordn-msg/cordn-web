@@ -36,10 +36,11 @@ function group(id: string, cursors: number[]): StoredChatGroup {
 }
 
 async function seed(id: string, cursors: number[], pageCursors: number[]) {
-	const { chatGroupsStore, ensureChatGroupWindow } = await import('./chatGroups.svelte');
+	const { chatGroupsStore, ensureChatGroupWindow, loadChatGroupMessagesById } =
+		await import('./chatGroups.svelte');
 	chatGroupsStore.groups = [group(id, cursors)];
 	getGroupMessagesPage.mockResolvedValue(rows(pageCursors));
-	return { chatGroupsStore, ensureChatGroupWindow };
+	return { chatGroupsStore, ensureChatGroupWindow, loadChatGroupMessagesById };
 }
 
 describe('ensureChatGroupWindow', () => {
@@ -84,5 +85,33 @@ describe('ensureChatGroupWindow', () => {
 		await ensureChatGroupWindow('g4');
 
 		expect(getGroupMessagesPage.mock.calls.length).toBe(reads + 1);
+	});
+});
+
+describe('loadChatGroupMessagesById', () => {
+	it('pulls a message the window lacks into it, once', async () => {
+		const { chatGroupsStore, loadChatGroupMessagesById } = await seed('g5', [1, 2], [1, 2, 3]);
+
+		await loadChatGroupMessagesById('g5', ['ev-3']);
+
+		expect(chatGroupsStore.groups[0].messages.map((message) => message.cursor)).toEqual([1, 2, 3]);
+
+		// The id is remembered: asking again (a quote still unresolved on screen)
+		// must not scan storage again.
+		const reads = getGroupMessagesPage.mock.calls.length;
+		await loadChatGroupMessagesById('g5', ['ev-3']);
+		expect(getGroupMessagesPage.mock.calls.length).toBe(reads);
+	});
+
+	it('leaves the window untouched for an id storage does not have, and does not rescan', async () => {
+		const { chatGroupsStore, loadChatGroupMessagesById } = await seed('g6', [1, 2], [1, 2]);
+		const groups = chatGroupsStore.groups;
+
+		await loadChatGroupMessagesById('g6', ['ev-404']);
+
+		expect(chatGroupsStore.groups).toBe(groups);
+		const reads = getGroupMessagesPage.mock.calls.length;
+		await loadChatGroupMessagesById('g6', ['ev-404']);
+		expect(getGroupMessagesPage.mock.calls.length).toBe(reads);
 	});
 });
