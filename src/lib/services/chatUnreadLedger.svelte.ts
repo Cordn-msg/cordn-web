@@ -16,7 +16,7 @@ import {
 	type ChatStorage,
 	type StoredMessageLedgerRow
 } from '$lib/storage/chatStorage';
-import { SYSTEM_MESSAGE_KIND, isStreamHiddenKind } from '$lib/chat/kinds';
+import { SYSTEM_MESSAGE_KIND, isShownMessage, isStreamHiddenKind } from '$lib/chat/kinds';
 import { chatMessageReferencesPubkey } from '$lib/services/chatMentions';
 import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
 import { samePubKey } from '$lib/utils';
@@ -44,7 +44,8 @@ function currentLedgerEpoch(): number {
  * countable = non-system and not our own (samePubKey against `me`); referencing
  * = `p`-tag to `me` from someone else, with hidden aggregates (poll votes,
  * annotations) pointing at their `e`-tag target because their own rows never
- * render. `me` is the group's owner account at write time.
+ * render. Silent messages (`isShownMessage`) get no row at all. `me` is the
+ * group's owner account at write time.
  */
 export function buildMessageLedgerRows(
 	groupId: string,
@@ -53,6 +54,7 @@ export function buildMessageLedgerRows(
 ): StoredMessageLedgerRow[] {
 	const rows: StoredMessageLedgerRow[] = [];
 	for (const message of messages) {
+		if (!isShownMessage(message)) continue;
 		const countable =
 			message.kind !== SYSTEM_MESSAGE_KIND && !(me && samePubKey(message.sender, me));
 		let refTargetId: string | undefined;

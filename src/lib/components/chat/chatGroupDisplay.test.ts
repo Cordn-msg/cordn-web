@@ -5,6 +5,7 @@ import {
 	formatChatNotificationBody,
 	formatChatNotificationLine,
 	getChatGroupTitlePersonPubkey,
+	getGroupActivityAt,
 	getChatMessagePreviewText
 } from '$lib/components/chat/chatGroupDisplay';
 import { clearChatPetname, setChatPetname } from '$lib/services/chatPetnames.svelte';
@@ -22,7 +23,7 @@ function message(overrides: Partial<StoredChatMessage>): StoredChatMessage {
 		direction: 'inbound',
 		sender: ALICE,
 		id: 'evt1',
-		kind: 1,
+		kind: 9,
 		tags: [],
 		content: '',
 		...overrides
@@ -209,5 +210,31 @@ describe('getChatMessagePreviewText', () => {
 
 	it('passes plain text through and collapses whitespace', () => {
 		expect(getChatMessagePreviewText(message({ content: 'hi\n  there ' }))).toBe('hi there');
+	});
+});
+
+describe('getGroupActivityAt', () => {
+	it('ignores trailing unknown kinds', () => {
+		const group = {
+			createdAt: 10,
+			messages: [
+				message({ cursor: 1, createdAt: 100, kind: 9 }),
+				message({ cursor: 2, createdAt: 200, kind: 1014 })
+			]
+		} as StoredChatGroup;
+		expect(getGroupActivityAt(group)).toBe(100);
+		group.messages.push(message({ cursor: 3, createdAt: 300, kind: 1014, tags: [['alt', 'x']] }));
+		expect(getGroupActivityAt(group)).toBe(300);
+	});
+});
+
+describe('getChatMessagePreviewText for unknown kinds', () => {
+	it('shows the NIP-31 alt summary, never the raw content', () => {
+		expect(
+			getChatMessagePreviewText(
+				message({ kind: 30023, content: '# raw', tags: [['alt', 'Long-form article']] })
+			)
+		).toBe('Long-form article');
+		expect(getChatMessagePreviewText(message({ kind: 1014, content: '{"x":1}' }))).toBe('');
 	});
 });

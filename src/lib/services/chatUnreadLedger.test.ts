@@ -63,6 +63,19 @@ describe('buildMessageLedgerRows', () => {
 			{ groupId: 'g', cursor: 6, countable: true, refTargetId: undefined }
 		]);
 	});
+
+	test('unknown kinds get no row, even when they reference us', () => {
+		const rows = buildMessageLedgerRows(
+			'g',
+			[
+				makeMessage(1, { kind: 1014, content: '' }), // Staircase call presence
+				makeMessage(2, { kind: 1012, tags: [['p', ME]] }),
+				makeMessage(3)
+			],
+			ME
+		);
+		expect(rows).toEqual([{ groupId: 'g', cursor: 3, countable: true, refTargetId: undefined }]);
+	});
 });
 
 describe('refreshMessageLedgersForGroups', () => {

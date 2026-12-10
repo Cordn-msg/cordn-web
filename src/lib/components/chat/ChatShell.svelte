@@ -54,7 +54,12 @@
 	import { emojiDisplayTags, packEmojiByName } from '$lib/services/chatEmojiPacks.svelte';
 	import type { ChatReactionEmojiView } from './chat.types';
 	import { buildReplyQuote, unavailableReplyQuote } from '$lib/chat/replyQuote';
-	import { ChatKinds, SYSTEM_MESSAGE_KIND, isStreamHiddenKind } from '$lib/chat/kinds';
+	import {
+		ChatKinds,
+		SYSTEM_MESSAGE_KIND,
+		isShownMessage,
+		isStreamHiddenKind
+	} from '$lib/chat/kinds';
 	import {
 		createPollMessageTags,
 		describePollVote,
@@ -466,7 +471,7 @@
 		const confirmedMessages = storedMessages
 			.filter((message) => {
 				if (message.kind === ChatKinds.Reaction) return reactionMarkers;
-				if (isStreamHiddenKind(message.kind)) return false;
+				if (isStreamHiddenKind(message.kind) || !isShownMessage(message)) return false;
 				if (message.kind === ChatKinds.Call)
 					// Malformed announcements have no card; keep them so the row can say so.
 					return (
@@ -1386,7 +1391,8 @@
 					(message) =>
 						message.cursor > lastReadCursor &&
 						message.kind !== SYSTEM_MESSAGE_KIND &&
-						!isStreamHiddenKind(message.kind)
+						!isStreamHiddenKind(message.kind) &&
+						isShownMessage(message)
 				);
 				const windowFloor = storedMessages[0]?.cursor ?? Infinity;
 				snapshotFocusCursor = firstUnread

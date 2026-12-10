@@ -38,6 +38,30 @@ export const ChatKinds = {
 	CalendarRsvp: 31925
 } as const;
 
+/** Every kind this client understands: its own kinds plus the synthetic
+ *  system kind. See `isShownMessage`. */
+const KNOWN_KINDS = new Set<number>([SYSTEM_MESSAGE_KIND, ...Object.values(ChatKinds)]);
+
+export function isKnownKind(kind: number): boolean {
+	return KNOWN_KINDS.has(kind);
+}
+
+/** NIP-31 `alt` summary, trimmed; `undefined` when absent or blank. */
+export function getAltText(tags: readonly string[][] | undefined): string | undefined {
+	const alt = tags?.find((tag) => tag[0] === 'alt')?.[1]?.trim();
+	return alt || undefined;
+}
+
+/** Only known kinds are shown, plus unknown kinds that carry a NIP-31 `alt`
+ *  summary (rendered as that text). Anything else (another client's control
+ *  traffic, e.g. Staircase's 1012-1014) is stored but silent: never a stream
+ *  row, never unread, never a mention, a preview or a notification, and it
+ *  never moves its group's activity time. A new kind gets a real view by
+ *  joining `ChatKinds`, with a renderer in `registry.ts`. */
+export function isShownMessage(message: { kind: number; tags?: readonly string[][] }): boolean {
+	return KNOWN_KINDS.has(message.kind) || getAltText(message.tags) !== undefined;
+}
+
 /** Annotation kinds never render as a row — they mutate a primary message
  *  (reactions, edits, deletes) and are folded into its view model. */
 const ANNOTATION_KINDS = new Set<number>([
@@ -55,9 +79,10 @@ export function isSystemKind(kind: number): boolean {
 	return kind === SYSTEM_MESSAGE_KIND;
 }
 
-/** Kinds that never render as a stream row: annotation kinds plus
+/** Known kinds that never render as a stream row: annotation kinds plus
  *  kind-specific sparse aggregates (poll responses, calendar RSVPs) that only
- *  feed their owning kind's renderer via a self-query. */
+ *  feed their owning kind's renderer via a self-query. Unlike silent messages
+ *  they still count as activity. */
 export function isStreamHiddenKind(kind: number): boolean {
 	return (
 		isAnnotationKind(kind) || kind === ChatKinds.PollResponse || kind === ChatKinds.CalendarRsvp

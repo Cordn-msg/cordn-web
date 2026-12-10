@@ -49,9 +49,11 @@ export const inlineBodies: Record<number, InlineBody> = {
 };
 ```
 
-New kind = one file + one line in the map. Unknown inline kinds fall back to
-`defaultInlineBody` (currently `TextInline`); unknown rich kinds fall back to
-`DefaultRich`.
+New kind = one file + one line in the map. Only known kinds (`ChatKinds`) are
+shown: an unknown kind is stored but silent (no row, unread, preview or
+notification) unless it carries a NIP-31 `alt` tag, which `defaultInlineBody`
+(`AltInline`) renders as its row (`isShownMessage` in `kinds.ts`). Unknown rich
+kinds fall back to `DefaultRich`.
 
 ## Inline context — two sources
 
@@ -161,7 +163,8 @@ src/lib/chat/
   ChatInlineBody.svelte     compact dispatcher
   ChatRichBody.svelte       rich dispatcher
   inline/
-    TextInline.svelte        kind 9/1111 body; also the default fallback
+    TextInline.svelte        kind 9/1111 body
+    AltInline.svelte         unknown kinds' NIP-31 alt text (the default fallback)
     LongFormInline.svelte   (added when the kind lands)
   rich/
     DefaultRich.svelte      evolved message-info dialog (the fallback)

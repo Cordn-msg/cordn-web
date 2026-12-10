@@ -19,7 +19,7 @@ import {
 	getUnreadChatGroupMessageCount,
 	getUnreadChatGroupReferenceCount
 } from '$lib/services/chatGroupPresence.svelte';
-import { SYSTEM_MESSAGE_KIND } from '$lib/chat/kinds';
+import { SYSTEM_MESSAGE_KIND, isShownMessage } from '$lib/chat/kinds';
 import { getNotificationPreviewsEnabled } from '$lib/services/chatNotificationSettings';
 import { getChatGroupMuteCutoff, isChatGroupMuted } from '$lib/services/chatGroupMutes.svelte';
 import {
@@ -263,6 +263,7 @@ export async function notifyForUnreadChatMessages() {
 		// notification cannot stack messages.
 		const eligible = nextMessages.filter((message) => {
 			if (message.kind === SYSTEM_MESSAGE_KIND) return false;
+			if (!isShownMessage(message)) return false;
 			if (message.direction !== 'inbound') return false;
 			// Never notify for content the user already read — the profile-hint lookup below
 			// is async, so an open + read can complete before this post goes out.
