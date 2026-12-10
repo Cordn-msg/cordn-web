@@ -755,6 +755,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'One row per person in the directory',
 		body: '- 🔄 The directory of people you can message (Start chat, group invites) now shows one row per person instead of one per key package, with a small count of the packages behind it. A normal package plus its replicated last-resort backup, or packages spread across several coordinators, no longer make someone appear three times — starting a chat or inviting still picks the right package for you.'
+	},
+	{
+		id: 'cordn-news-2026-12-10-dependency-refresh',
+		createdAt: Date.UTC(2026, 11, 10),
+		version: 1,
+		title: 'A refresh under the hood, and device sync that recovers on its own',
+		body: '- 🔄 The app’s underlying libraries were refreshed: the Nostr stack that carries your chats moved to its newest major version, the Android signer bridge was replaced with its successor, and a broad round of smaller updates went in with them.\n- 🐛 Linked devices no longer go quiet for the rest of a session when every relay they use fails: the feed that keeps your devices in step now reopens by itself after a short wait.\n- 🔄 One-off lookups — searching for people, discovering emoji packs, and catching a device up — answer as soon as the first relay does, like before, instead of waiting for every relay to fall silent.\n- 🐛 A memory-exhaustion flaw in a networking library the app depends on is closed.'
 	}
 ];
 
