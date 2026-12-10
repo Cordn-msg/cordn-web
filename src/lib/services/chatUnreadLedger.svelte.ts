@@ -124,8 +124,9 @@ async function refreshMessageLedger(
 	const rows = await storage.listMessageLedgerRows(groupId);
 	const sentinel = rows.find((row) => row.cursor === MESSAGE_LEDGER_BACKFILL_CURSOR);
 	// Backfill a group that never had one; re-derive a group whose rows came
-	// from older rules — replacing them, so rows a newer rule no longer writes
-	// (e.g. another client's silent kinds) stop counting.
+	// from older rules, dropping the rows the current rules no longer write
+	// (e.g. another client's silent kinds). Only rows listed before the scan
+	// are dropped, so a row written while it ran survives.
 	const stale = sentinel !== undefined && sentinel.version !== MESSAGE_LEDGER_VERSION;
 	if (!sentinel || stale) {
 		const derived: StoredMessageLedgerRow[] = [];
@@ -146,11 +147,14 @@ async function refreshMessageLedger(
 			version: MESSAGE_LEDGER_VERSION
 		});
 		if (stale) {
-			await storage.replaceMessageLedgerRows(groupId, derived);
+			const derivedCursors = new Set(derived.map((row) => row.cursor));
+			await storage.deleteMessageLedgerRows(
+				groupId,
+				rows.filter((row) => !derivedCursors.has(row.cursor)).map((row) => row.cursor)
+			);
 			rows.length = 0;
-		} else {
-			await storage.putMessageLedgerRows(derived);
 		}
+		await storage.putMessageLedgerRows(derived);
 		rows.push(...derived);
 	}
 	const countableCursors = new Set<number>();

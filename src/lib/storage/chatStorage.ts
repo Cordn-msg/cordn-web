@@ -247,9 +247,9 @@ export interface ChatStorage {
 	 *  including the backfill sentinel row. */
 	listMessageLedgerRows(groupId: string): Promise<StoredMessageLedgerRow[]>;
 	putMessageLedgerRows(rows: StoredMessageLedgerRow[]): Promise<void>;
-	/** Drop every row of a group and write `rows` in their place — the re-derive
-	 *  path, where stale rows must not survive. */
-	replaceMessageLedgerRows(groupId: string, rows: StoredMessageLedgerRow[]): Promise<void>;
+	/** Drop these rows of a group — the re-derive path, where rows an older
+	 *  rule wrote must not survive. */
+	deleteMessageLedgerRows(groupId: string, cursors: number[]): Promise<void>;
 	putGroup(group: StoredChatGroupData): Promise<void>;
 	deleteGroup(groupId: string): Promise<void>;
 	deleteGroupsByOwner(ownerPubkey: string): Promise<void>;
@@ -485,9 +485,10 @@ class MemoryChatStorage implements ChatStorage {
 		}
 	}
 
-	async replaceMessageLedgerRows(groupId: string, rows: StoredMessageLedgerRow[]): Promise<void> {
-		this.messageLedgerRows.delete(groupId);
-		await this.putMessageLedgerRows(rows);
+	async deleteMessageLedgerRows(groupId: string, cursors: number[]): Promise<void> {
+		const byCursor = this.messageLedgerRows.get(groupId);
+		if (!byCursor) return;
+		for (const cursor of cursors) byCursor.delete(cursor);
 	}
 
 	async putGroup(group: StoredChatGroupData): Promise<void> {
@@ -897,25 +898,16 @@ class IndexedDbChatStorage implements ChatStorage {
 		});
 	}
 
-	async replaceMessageLedgerRows(groupId: string, rows: StoredMessageLedgerRow[]): Promise<void> {
+	async deleteMessageLedgerRows(groupId: string, cursors: number[]): Promise<void> {
+		if (cursors.length === 0) return;
 		const db = this.requireDatabase();
 		await new Promise<void>((resolve, reject) => {
 			const transaction = db.transaction([MESSAGE_LEDGER_STORE], 'readwrite');
 			const store = transaction.objectStore(MESSAGE_LEDGER_STORE);
-			const index = store.index('groupId');
 			transaction.onerror = () =>
 				reject(transaction.error ?? new Error('IndexedDB transaction failed'));
 			transaction.oncomplete = () => resolve();
-			const deleting = index.openKeyCursor(IDBKeyRange.only(groupId));
-			deleting.onsuccess = () => {
-				const cursor = deleting.result;
-				if (!cursor) {
-					for (const row of rows) store.put({ ...row });
-					return;
-				}
-				store.delete(cursor.primaryKey);
-				cursor.continue();
-			};
+			for (const cursor of cursors) store.delete([groupId, cursor]);
 		});
 	}
 

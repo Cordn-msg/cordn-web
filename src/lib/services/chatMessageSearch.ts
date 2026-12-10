@@ -214,10 +214,11 @@ async function scanGroupHistory(
 				continue;
 			}
 			if (deletedIds.has(message.id)) continue;
-			const searchable = editMap.get(message.id) ?? message;
 			// Silent kinds never reach a result, and nothing pends on them: a
-			// reaction to one has no row to jump to.
-			if (!isShownMessage(searchable)) continue;
+			// reaction to one has no row to jump to. Checked on the target row,
+			// like the sync pass's filter, so an edit of one stays silent too.
+			if (!isShownMessage(message)) continue;
+			const searchable = editMap.get(message.id) ?? message;
 
 			const reactionReference = getMessageReactionReference(
 				searchable.kind,
