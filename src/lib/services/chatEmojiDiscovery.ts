@@ -6,7 +6,12 @@ import {
 	isEmojiRelayUrl,
 	type EmojiPack
 } from '$lib/chat/emoji';
-import { commonRelays, metadataRelays, relayPool } from '$lib/services/relay-pool';
+import {
+	commonRelays,
+	metadataRelays,
+	relayPool,
+	requestCompletion
+} from '$lib/services/relay-pool';
 
 const STORAGE_KEY = 'cordn.emojiDiscoveryRelays';
 const REQUEST_TIMEOUT_MS = 8_000;
@@ -66,7 +71,7 @@ export async function searchEmojiPacks(relays: string[]): Promise<EmojiPack[]> {
 			.request(
 				selected,
 				{ kinds: [EMOJI_SET_KIND], limit: 100 },
-				{ reconnect: 1, timeout: REQUEST_TIMEOUT_MS }
+				{ reconnect: 1, timeout: REQUEST_TIMEOUT_MS, complete: requestCompletion }
 			)
 			.subscribe({
 				next: (event) => events.set(event.id, event),

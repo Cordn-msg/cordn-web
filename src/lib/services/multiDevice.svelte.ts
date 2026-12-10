@@ -22,7 +22,7 @@ import { nip19 } from 'nostr-tools';
 import type { NostrEvent } from 'nostr-tools';
 
 import { manager } from '$lib/services/accountManager.svelte';
-import { relayPool } from '$lib/services/relay-pool';
+import { relayPool, requestCompletion } from '$lib/services/relay-pool';
 import { eventStore } from '$lib/services/eventStore';
 import { mapEventsToStore } from 'applesauce-core/observable';
 import { nip44 } from 'applesauce-core/helpers/encryption';
@@ -2057,6 +2057,8 @@ function toGroupSnapshot(group: StoredChatGroup): GroupSnapshot {
 
 let tipSubscription: { unsubscribe: () => void } | null = null;
 let tipPollTimer: ReturnType<typeof setInterval> | null = null;
+/** Backoff before reopening the tip feed after every relay failed it. */
+const TIP_FEED_RETRY_MS = 10_000;
 
 // §10.6: one-shot cold-start reconcile promise. Holds while the tip is fetched
 // + applied before the delivery stream opens; resolves immediately when MD is
@@ -2152,14 +2154,26 @@ function startTipSubscription(): void {
 				console.warn('[multi-device] tip reconcile failed', error);
 			});
 		});
-	const feed = relayPool
+	const feed$ = relayPool
 		.subscription(
 			config.relays,
 			{ kinds: [MULTI_DEVICE_TIP_KIND], authors: [config.ephemeralPubkey], '#d': [config.dTag] },
 			{ reconnect: Infinity, resubscribe: true }
 		)
-		.pipe(mapEventsToStore(eventStore))
-		.subscribe();
+		.pipe(mapEventsToStore(eventStore));
+	// applesauce v7 errors a group subscription once every relay has failed, so an
+	// outage would otherwise leave the tip feed dead for the rest of the session.
+	let feedSub: { unsubscribe: () => void } | null = null;
+	let feedRetryTimer: ReturnType<typeof setTimeout> | null = null;
+	const openFeed = () => {
+		feedSub = feed$.subscribe({
+			error: (error) => {
+				dbg('tip feed failed, reopening', { error: errorMessage(error) });
+				feedRetryTimer = setTimeout(openFeed, TIP_FEED_RETRY_MS);
+			}
+		});
+	};
+	openFeed();
 	// A half-open socket can look healthy while delivering nothing. One cheap REQ a
 	// minute also kicks stranded publishes and the pure-local owed-publish audit.
 	tipPollTimer = setInterval(() => {
@@ -2180,7 +2194,8 @@ function startTipSubscription(): void {
 	tipSubscription = {
 		unsubscribe() {
 			model.unsubscribe();
-			feed.unsubscribe();
+			if (feedRetryTimer !== null) clearTimeout(feedRetryTimer);
+			feedSub?.unsubscribe();
 		}
 	};
 }
@@ -3672,7 +3687,7 @@ async function fetchLatestTipEvent(
 					authors: [config.ephemeralPubkey],
 					'#d': [config.dTag]
 				},
-				{ reconnect: 1, timeout: timeoutMs }
+				{ reconnect: 1, timeout: timeoutMs, complete: requestCompletion }
 			)
 			.subscribe({
 				next: (event) => {

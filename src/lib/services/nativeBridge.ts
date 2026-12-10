@@ -21,7 +21,7 @@ import {
 	applyNotificationPreviewsSetting,
 	getNotificationPreviewsEnabled
 } from '$lib/services/chatNotificationSettings';
-import type { AppInfo } from 'nostr-signer-capacitor-plugin';
+import type { AppInfo } from 'capacitor-plugin-nostr-signer';
 import { manager } from '$lib/services/accountManager.svelte';
 import { getChatCoordinator } from '$lib/services/chatCoordinators.svelte';
 import { getChatGroupMuteCutoff } from '$lib/services/chatGroupMutes.svelte';

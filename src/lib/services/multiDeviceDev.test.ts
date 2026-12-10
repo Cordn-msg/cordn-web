@@ -3,7 +3,10 @@ import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure';
 import type { NostrEvent } from 'nostr-tools';
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
-vi.mock('$lib/services/relay-pool', () => ({ relayPool: { request } }));
+vi.mock('$lib/services/relay-pool', () => ({
+	relayPool: { request },
+	requestCompletion: (source: unknown) => source
+}));
 vi.mock('$lib/services/multiDevice.svelte', () => ({ MULTI_DEVICE_TIP_KIND: 30078 }));
 vi.mock('$lib/services/multiDevice', () => ({
 	isNewerTipEvent: (candidate: NostrEvent, current: NostrEvent) =>

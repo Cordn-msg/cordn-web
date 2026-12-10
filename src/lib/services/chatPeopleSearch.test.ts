@@ -5,7 +5,10 @@ import type { NostrEvent } from 'nostr-tools/pure';
 const { request, add } = vi.hoisted(() => ({ request: vi.fn(), add: vi.fn() }));
 
 vi.mock('$app/environment', () => ({ browser: true }));
-vi.mock('$lib/services/relay-pool', () => ({ relayPool: { request } }));
+vi.mock('$lib/services/relay-pool', () => ({
+	relayPool: { request },
+	requestCompletion: (source: unknown) => source
+}));
 vi.mock('$lib/services/eventStore', () => ({ eventStore: { add } }));
 vi.mock('$lib/services/chatCoordinators.svelte', () => ({
 	getCoordinatorLabel: (key: string) => key

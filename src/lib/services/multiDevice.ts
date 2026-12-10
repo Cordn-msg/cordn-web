@@ -192,11 +192,7 @@ export interface GroupSnapshot {
 
 /** Per-group outcome of reconciliation (spec §8, §10). */
 export type ReconcileOutcome =
-	| 'seeded'
-	| 'fast-forwarded'
-	| 'fork-resolved'
-	| 'converged'
-	| 'skipped';
+	'seeded' | 'fast-forwarded' | 'fork-resolved' | 'converged' | 'skipped';
 
 /** The adopted group-document identity for a live group (spec §10 rank input). */
 export interface AppliedDocument {

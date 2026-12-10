@@ -209,8 +209,8 @@ function startVerification(
 				}
 			},
 			error: () => {
-				// Ignore relay errors; other relays may still deliver the receipt
-				// before the listen window elapses.
+				// applesauce v7 errors only once every relay has failed, so nothing is
+				// left to deliver from; the listen window below decides the outcome.
 			}
 		});
 

@@ -1,11 +1,11 @@
 diff --git a/android/build.gradle b/android/build.gradle
-index 3d7c358e182af78b73dfc72493f0b71515059bd0..2ac7e6817acf26ba770f825388a3db79916c6b0e 100644
+index 6695415bd7892e35bab390ab9dcb83dac265c21c..fbb6f2922f025225312b41c27e9135177d55f383 100644
 --- a/android/build.gradle
 +++ b/android/build.gradle
-@@ -31,7 +31,7 @@ android {
+@@ -34,7 +34,7 @@ android {
      buildTypes {
          release {
-             minifyEnabled false
+             minifyEnabled = false
 -            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
 +            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
          }

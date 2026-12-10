@@ -1,7 +1,15 @@
-import { RelayPool } from 'applesauce-relay';
+import { RelayGroup, RelayPool } from 'applesauce-relay';
 
 // Create a single relay pool instance for the entire application
 export const relayPool = new RelayPool();
+
+/**
+ * Completion rule for the app's one-off `relayPool.request()` calls. applesauce
+ * v7 waits until the relays go quiet (up to a 15s cap) before completing, which
+ * our short per-request timeouts would turn into timeouts instead of answers;
+ * this is v6's rule — 5s after the first EOSE.
+ */
+export const requestCompletion = RelayGroup.completeAfterFirstRelay(5_000);
 
 export const defaultRelays = [
 	'wss://relay.contextvm.org',

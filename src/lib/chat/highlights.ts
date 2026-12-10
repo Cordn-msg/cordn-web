@@ -34,9 +34,7 @@ export interface ChatHighlightTextSource {
 }
 
 export type ChatHighlightSource =
-	| ChatHighlightNostrSource
-	| ChatHighlightLinkSource
-	| ChatHighlightTextSource;
+	ChatHighlightNostrSource | ChatHighlightLinkSource | ChatHighlightTextSource;
 
 export interface ChatHighlightContextParts {
 	before: string;

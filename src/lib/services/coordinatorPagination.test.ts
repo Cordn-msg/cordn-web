@@ -11,9 +11,8 @@ type Output = { items: number[]; next?: Input };
 
 describe('coordinator pagination', () => {
 	test('echoes continuations and collects a complete snapshot', async () => {
-		const invoke = vi.fn(
-			async (input: Input): Promise<Output> =>
-				input.cursor ? { items: [3, 4] } : { items: [1, 2], next: { cursor: 'opaque', limit: 2 } }
+		const invoke = vi.fn(async (input: Input): Promise<Output> =>
+			input.cursor ? { items: [3, 4] } : { items: [1, 2], next: { cursor: 'opaque', limit: 2 } }
 		);
 
 		await expect(

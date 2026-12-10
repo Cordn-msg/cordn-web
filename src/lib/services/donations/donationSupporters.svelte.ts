@@ -174,8 +174,8 @@ export function loadSupporters(lnAddress: string, recipientPubkey: string) {
 				.pipe(mapEventsToStore(eventStore))
 				.subscribe({
 					error: () => {
-						// Ignore individual relay errors; the pool may still deliver
-						// receipts from other relays.
+						// applesauce v7 errors only once every relay has failed; the cached
+						// timeline above keeps rendering what was already stored.
 					}
 				});
 		} catch (error) {

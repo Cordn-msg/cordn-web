@@ -15,7 +15,7 @@
  */
 import type { NostrEvent } from 'nostr-tools';
 import { verifyEvent } from 'nostr-tools/pure';
-import { relayPool } from '$lib/services/relay-pool';
+import { relayPool, requestCompletion } from '$lib/services/relay-pool';
 import { hasBlob } from '$lib/services/chatBlossomClient';
 import {
 	MULTI_DEVICE_TIP_KIND,
@@ -77,7 +77,7 @@ async function fetchLatestTipFromRelay(
 					authors: [config.ephemeralPubkey],
 					'#d': [config.dTag]
 				},
-				{ reconnect: 1, timeout: 5000 }
+				{ reconnect: 1, timeout: 5000, complete: requestCompletion }
 			)
 			.subscribe({
 				next: (event) => {

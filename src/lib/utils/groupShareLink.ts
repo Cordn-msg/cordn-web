@@ -342,8 +342,7 @@ function looksLikeBareAppHostUrl(value: string): boolean {
  *  - `external`: an absolute http(s) URL that is not ours and carries no group ref.
  */
 export type ParsedShareTarget =
-	| { kind: 'internal'; path: string }
-	| { kind: 'external'; url: string };
+	{ kind: 'internal'; path: string } | { kind: 'external'; url: string };
 
 /**
  * Parse a pasted/typed string into a navigation target for the join/share flow.

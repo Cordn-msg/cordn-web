@@ -38,13 +38,7 @@ export type CollectResult =
 	| { item: EmojiCollectionItem }
 	| {
 			error:
-				| 'signed-out'
-				| 'exists'
-				| 'full'
-				| 'unreadable'
-				| 'unsupported'
-				| 'too-large'
-				| 'storage';
+				'signed-out' | 'exists' | 'full' | 'unreadable' | 'unsupported' | 'too-large' | 'storage';
 			detail?: string;
 	  };
 

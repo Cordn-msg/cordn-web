@@ -1,6 +1,6 @@
 import type { NostrEvent } from 'nostr-tools/pure';
 import { eventStore } from '$lib/services/eventStore';
-import { relayPool } from '$lib/services/relay-pool';
+import { relayPool, requestCompletion } from '$lib/services/relay-pool';
 import {
 	availableKeyPackagesQueryOptions,
 	type AvailableKeyPackageWithCoordinator
@@ -144,7 +144,7 @@ async function searchPeople(query: string): Promise<PeopleSearchResult> {
 			.request(
 				PEOPLE_SEARCH_RELAYS,
 				{ kinds: [0], search: peopleSearchQuery(q), limit: PEOPLE_SEARCH_LIMIT },
-				{ reconnect: 1, timeout: REQUEST_TIMEOUT_MS }
+				{ reconnect: 1, timeout: REQUEST_TIMEOUT_MS, complete: requestCompletion }
 			)
 			.subscribe({
 				next: (event) => {

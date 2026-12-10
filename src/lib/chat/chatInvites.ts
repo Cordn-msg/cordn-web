@@ -22,9 +22,7 @@ import {
  */
 
 export type ChatInviteTarget =
-	| { type: 'chat' }
-	| { type: 'info' }
-	| { type: 'message'; eventId: string };
+	{ type: 'chat' } | { type: 'info' } | { type: 'message'; eventId: string };
 
 export type ChatInvite =
 	| {

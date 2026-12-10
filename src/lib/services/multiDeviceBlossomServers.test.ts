@@ -47,6 +47,7 @@ vi.mock('$lib/services/accountManager.svelte', () => ({
 }));
 vi.mock('$lib/services/relay-pool', () => ({
 	commonRelays: [],
+	requestCompletion: (source: unknown) => source,
 	relayPool: {
 		request: () => ({
 			subscribe: (observer: { next: (e: unknown) => void; complete: () => void }) => {
