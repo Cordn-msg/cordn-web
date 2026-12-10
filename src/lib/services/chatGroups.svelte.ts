@@ -46,7 +46,12 @@ import {
 	type StoredChatSyncIssue
 } from '$lib/services/chatGroupMessages.svelte';
 import { noteStateFingerprint } from '$lib/services/multiDevice';
-import { chatGroupUnopenedCursor, deriveLineCursor } from '$lib/services/chatGroupRecovery';
+import {
+	chatGroupUnopenedCursor,
+	classifyChatGroupUnopened,
+	deriveLineCursor,
+	type ChatGroupUnopenedVerdict
+} from '$lib/services/chatGroupRecovery';
 import { encryptGroupPayloadBase64 } from '$lib/services/chatGroupPayloadCrypto';
 import { deriveMediaKey, hasEncryptedMediaTag } from '$lib/services/chatMediaCrypto';
 import { dropStaleEmojiMediaTags, EMOJI_MEDIA_TAG } from '$lib/chat/emoji';
@@ -103,7 +108,6 @@ import {
 	type ChatStorage,
 	type StoredChatGroupData
 } from '$lib/storage/chatStorage';
-import { fetchCoordinatorAvailableKeyPackages } from '$lib/queries/chatKeyPackageQueries';
 import { queryClient } from '$lib/query-client';
 import { chatQueryKeys } from '$lib/queries/chatQueryKeys';
 import { isGroupActivelyWatched, isGroupFeedLive } from '$lib/services/chatGroupWatchStatus.svelte';
@@ -167,6 +171,9 @@ export interface StoredChatGroup {
 	/** Earliest cursor whose sealed payload never opened here (durable beyond
 	 *  the 50-issue cap). */
 	firstUnopenedCursor?: number;
+	/** Healed floor: unopenable evidence at or below it was resolved by the
+	 *  reader, so a re-offered old cursor must not re-raise it. */
+	healedCursor?: number;
 	/** Retained per-epoch payload keys (epoch → base64 key): a lagging sender
 	 *  seals under an epoch we already left (report-05 disappearing messages). */
 	formerPayloadKeys?: Record<string, string>;
@@ -178,13 +185,6 @@ export interface StoredChatGroup {
 		fingerprint: string;
 		by: 'coordinator-order' | 'third-party' | 'rank';
 	};
-}
-
-export interface CoordinatorAvailableKeyPackage {
-	stablePubkey: string;
-	keyPackageRef: string;
-	isLastResort: boolean;
-	publishedAt: number;
 }
 
 const groupOperationChains = new SvelteMap<string, Promise<unknown>>();
@@ -420,6 +420,73 @@ export async function loadChatGroupMessagesAround(
 	);
 }
 
+/** Per group: the event ids already looked up in storage (found or not) and
+ *  the rows that were found, so a lookup never scans twice for the same id and
+ *  a row the window later evicts can be merged back without a read. */
+const durableIdLookups = new Map<
+	string,
+	{ asked: Set<string>; found: Map<string, StoredChatMessage> }
+>();
+const durableIdLookupsInFlight = new Map<string, Promise<void>>();
+
+/** Pull messages the window does not hold into it by event id — the durable
+ *  fallback behind a quote whose parent, or a permalink whose message, is
+ *  older than the loaded window (docs/long-history.md). Callers pass only the
+ *  ids the window lacks; whatever storage has joins the window, so every
+ *  reader (quote, jump target, annotations) resolves it unchanged.
+ *
+ *  shortcut: storage has no index on `id`, so a lookup scans the group's
+ *  history newest-first until it has found every id asked for — an id that
+ *  isn't there costs the whole history, once per group per session. Add an
+ *  `id` index to the message store if that scan ever shows up in a trace. */
+export async function loadChatGroupMessagesById(
+	groupId: string,
+	ids: readonly string[]
+): Promise<void> {
+	if (ids.length === 0) return;
+	// One scan at a time per group: a second caller waits instead of repeating it.
+	const previous = durableIdLookupsInFlight.get(groupId) ?? Promise.resolve();
+	const run = previous.then(() => lookupChatGroupMessagesById(groupId, ids));
+	durableIdLookupsInFlight.set(
+		groupId,
+		run.catch(() => {})
+	);
+	await run;
+}
+
+async function lookupChatGroupMessagesById(groupId: string, ids: readonly string[]): Promise<void> {
+	const group = getChatGroup(groupId);
+	if (!group) return;
+	const memo = durableIdLookups.get(groupId) ?? { asked: new Set(), found: new Map() };
+	durableIdLookups.set(groupId, memo);
+
+	const wanted = ids.filter((id) => !memo.asked.has(id));
+	if (wanted.length > 0) {
+		const storage = await getChatStorage();
+		const remaining = new Set(wanted);
+		let before: number | undefined;
+		while (remaining.size > 0) {
+			const page = await storage.getGroupMessagesPage(groupId, {
+				before,
+				limit: HISTORY_PAGE_ROWS
+			});
+			if (page.length === 0) break;
+			before = page[0].cursor;
+			for (const message of page) {
+				if (remaining.delete(message.id)) memo.found.set(message.id, message);
+			}
+			if (page.length < HISTORY_PAGE_ROWS) break;
+		}
+		for (const id of wanted) memo.asked.add(id);
+	}
+
+	const rows = ids
+		.map((id) => memo.found.get(id))
+		.filter((message): message is StoredChatMessage => message !== undefined);
+	if (rows.length === 0) return;
+	updateGroupMessagesWindow(groupId, await withLegacyEmojiMediaKey(group, rows));
+}
+
 function toStoredGroupData(group: StoredChatGroup): StoredChatGroupData {
 	// $state.snapshot at the storage boundary: the reactive store hands over
 	// proxies nested in these fields (branch, skippedSiblingCommit, ...), and a
@@ -445,6 +512,7 @@ function toStoredGroupData(group: StoredChatGroup): StoredChatGroupData {
 		staleMark: group.staleMark,
 		lineCursor: group.lineCursor,
 		firstUnopenedCursor: group.firstUnopenedCursor,
+		healedCursor: group.healedCursor,
 		formerPayloadKeys: group.formerPayloadKeys,
 		commitPoint: group.commitPoint,
 		forkDecision: group.forkDecision,
@@ -540,6 +608,7 @@ function fromStoredGroupData(group: StoredChatGroupData): StoredChatGroup {
 		staleMark: group.staleMark,
 		lineCursor: derivedLineCursor,
 		firstUnopenedCursor: group.firstUnopenedCursor,
+		healedCursor: group.healedCursor,
 		formerPayloadKeys: group.formerPayloadKeys,
 		commitPoint: group.commitPoint,
 		forkDecision: group.forkDecision
@@ -592,6 +661,10 @@ async function loadGroups(ownerPubkey?: string) {
 	// Group ids can be shared across accounts; a stale signature would let
 	// ensureChatGroupWindow skip a read this owner still needs.
 	ensuredWindowSignatures.clear();
+	// Same reason for the by-id memo: rows found for another owner must not be
+	// merged into this one's window.
+	durableIdLookups.clear();
+	durableIdLookupsInFlight.clear();
 	const storage = await getChatStorage();
 	const normalizedOwner = ownerPubkey ? normalizePubKey(ownerPubkey) : undefined;
 
@@ -1846,31 +1919,6 @@ export async function acceptChatWelcome(input: { welcomeId: string }): Promise<S
 	return group;
 }
 
-export async function listCoordinatorAvailableKeyPackages(
-	groupId: string
-): Promise<CoordinatorAvailableKeyPackage[]> {
-	const account = requireActiveAccount('You must be logged in to list coordinator key packages');
-	const group = getChatGroup(groupId);
-	if (!group) {
-		throw new Error('Group not found');
-	}
-
-	const result = await queryClient.fetchQuery({
-		queryKey: chatQueryKeys.availableKeyPackages(account.pubkey, group.coordinatorKey),
-		queryFn: () => fetchCoordinatorAvailableKeyPackages(group.coordinatorKey),
-		staleTime: 30 * 1000
-	});
-	return result
-		.filter((entry) => normalizePubKey(entry.pk) !== normalizePubKey(account.pubkey))
-		.map((entry) => ({
-			stablePubkey: normalizePubKey(entry.pk),
-			keyPackageRef: entry.kp_ref,
-			isLastResort: entry.last_resort,
-			publishedAt: entry.at
-		}))
-		.sort((a, b) => b.publishedAt - a.publishedAt);
-}
-
 export interface ChatGroupInviteFailure {
 	identifier: string;
 	error: string;
@@ -2421,6 +2469,64 @@ export function clearChatGroupSyncIssues(groupId: string): void {
 	const group = getChatGroup(groupId);
 	if (!group || group.syncIssues.length === 0) return;
 	replaceGroup(groupId, { ...group, syncIssues: [] });
+}
+
+/** What this device could not open, and what that evidence means — the single
+ *  source for the header, the info page and the heal gate. */
+export function getChatGroupUnopened(groupId: string): {
+	cursor: number | undefined;
+	verdict: ChatGroupUnopenedVerdict | undefined;
+} {
+	const group = getChatGroup(groupId);
+	if (!group) return { cursor: undefined, verdict: undefined };
+	const cursor = chatGroupUnopenedCursor({
+		firstUnopenedCursor: group.firstUnopenedCursor,
+		dropHorizon: unrecoveredDropHorizon(group),
+		staleMarkCursor: group.staleMark?.cursor
+	});
+	return {
+		cursor,
+		verdict: classifyChatGroupUnopened({
+			poisoned: isChatGroupPoisoned(group),
+			firstUnopenedCursor: cursor,
+			durableFrontier: group.firstUnopenedCursor,
+			adoptedCursor: group.appliedDocument?.cursor,
+			stateBehind: group.staleMark !== undefined || group.skippedSiblingCommit !== undefined,
+			lineCursor: group.lineCursor
+		})
+	};
+}
+
+/**
+ * Heal stranded history: move the mark to the current cursor and retire the
+ * evidence for good, so a failure that happens again from here on re-raises it
+ * on its own.
+ *
+ * Only for `foreign-keys` — another member's message opened at this epoch, so
+ * the group moved on and only the old payloads are stranded. Healing clears the
+ * evidence the send and document-publish gates read, so a device that may be
+ * behind (`behind`, `catch-up`, `poisoned`, or one still waiting on a sibling
+ * Commit) must repair, never heal.
+ */
+export function healChatGroupUnopened(groupId: string): boolean {
+	const group = getChatGroup(groupId);
+	if (
+		!group ||
+		group.skippedSiblingCommit !== undefined ||
+		getChatGroupUnopened(groupId).verdict !== 'foreign-keys'
+	) {
+		return false;
+	}
+	replaceGroup(groupId, {
+		...group,
+		// fetchCursor, never lastCursor: fetchCursor is clamped below a payload
+		// still held for retry after a group-document fast-forward, lastCursor is not.
+		healedCursor: Math.max(group.healedCursor ?? 0, group.fetchCursor),
+		syncIssues: [],
+		staleMark: undefined,
+		firstUnopenedCursor: undefined
+	});
+	return true;
 }
 
 async function applyIncomingChatGroupMessages(

@@ -43,7 +43,8 @@ function makeMessage(
 }
 
 // m1: original · m2: edit of m1 · m3: reaction target · m4: reaction on m3 ·
-// m5: later deleted · m6: the delete event.
+// m5: later deleted · m6: the delete event · m7: another client's silent
+// control event · m8: an unknown kind carrying a NIP-31 summary.
 const rows: StoredChatMessage[] = [
 	makeMessage(1, { sender: ALICE, content: 'hello brave world' }),
 	makeMessage(2, {
@@ -71,6 +72,16 @@ const rows: StoredChatMessage[] = [
 			['k', '9']
 		],
 		content: ''
+	}),
+	makeMessage(7, {
+		kind: 1012,
+		tags: [['strand', 'g']],
+		content: 'This chat is on 2 coordinators'
+	}),
+	makeMessage(8, {
+		kind: 30023,
+		tags: [['alt', 'Shared a custom widget']],
+		content: '{"widget":"secret json"}'
 	})
 ];
 
@@ -80,8 +91,8 @@ async function seedFixture() {
 		coordinatorKey: 'aa'.repeat(32),
 		createdAt: 1,
 		stateBase64: '',
-		lastCursor: 6,
-		fetchCursor: 6,
+		lastCursor: 8,
+		fetchCursor: 8,
 		messages: rows,
 		syncIssues: [],
 		snapshots: [],
@@ -94,8 +105,8 @@ async function seedFixture() {
 		id: 'g',
 		coordinatorKey: 'aa'.repeat(32),
 		createdAt: 1,
-		lastCursor: 6,
-		fetchCursor: 6,
+		lastCursor: 8,
+		fetchCursor: 8,
 		stateBytes: new Uint8Array([1]),
 		messages: rows,
 		syncIssues: []
@@ -128,6 +139,21 @@ describe('searchChatMessagesDeep', () => {
 		for (const query of ['brave', 'goodbye', 'target', '👍', 'hello', 'world', 'nothing']) {
 			expect(await runDeep(query)).toEqual(searchChatMessages(query));
 		}
+	});
+
+	test('never returns silent kinds, and searches an unknown kind by its alt text', async () => {
+		await seedFixture();
+
+		// Another client's control event is stored but silent: no result, in
+		// either pass.
+		expect(await runDeep('coordinators')).toEqual([]);
+		expect(searchChatMessages('coordinators')).toEqual([]);
+
+		// An unknown kind is searchable by its summary, never by its content.
+		expect((await runDeep('widget')).map((r) => r.messageKey)).toEqual(['m8:8']);
+		expect((await runDeep('widget'))[0].snippet).toContain('Shared a custom widget');
+		expect(searchChatMessages('widget')).toEqual(await runDeep('widget'));
+		expect(await runDeep('secret json')).toEqual([]);
 	});
 
 	test('cancellation resolves cleanly', async () => {

@@ -68,7 +68,11 @@
 	// this coordinator?" — stale local publish markers must not pass for it.
 	const shareReachQueries = createQueries(() => ({
 		queries: shareOptionData.map((option) =>
-			availableKeyPackagesQueryOptions($activeAccount?.pubkey ?? '', option.coordinatorKey)
+			availableKeyPackagesQueryOptions(
+				$activeAccount?.pubkey ?? '',
+				option.coordinatorKey,
+				$activeAccount ? [$activeAccount.pubkey] : []
+			)
 		)
 	}));
 	// The same direct action as the chat-home reachability callout: publish a

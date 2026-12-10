@@ -4,14 +4,10 @@
 	import { onMount, tick, untrack } from 'svelte';
 	import KeyPackageCard from '$lib/components/chat/KeyPackageCard.svelte';
 	import type { AvailableKeyPackage } from '$lib/contracts';
-	import type { CoordinatorAvailableKeyPackage } from '$lib/services/chatGroups.svelte';
 	import type { StoredKeyPackageRecord } from '$lib/services/chatKeyPackages.svelte';
 	import { areStringArraysEqual } from '$lib/utils';
 
-	type KeyPackageEntry =
-		| StoredKeyPackageRecord
-		| AvailableKeyPackage
-		| CoordinatorAvailableKeyPackage;
+	type KeyPackageEntry = StoredKeyPackageRecord | AvailableKeyPackage;
 
 	export type VirtualKeyPackageListItem = {
 		id: string;

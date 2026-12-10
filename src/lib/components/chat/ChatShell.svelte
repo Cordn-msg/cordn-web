@@ -54,7 +54,12 @@
 	import { emojiDisplayTags, packEmojiByName } from '$lib/services/chatEmojiPacks.svelte';
 	import type { ChatReactionEmojiView } from './chat.types';
 	import { buildReplyQuote, unavailableReplyQuote } from '$lib/chat/replyQuote';
-	import { ChatKinds, SYSTEM_MESSAGE_KIND, isStreamHiddenKind } from '$lib/chat/kinds';
+	import {
+		ChatKinds,
+		SYSTEM_MESSAGE_KIND,
+		isShownMessage,
+		isStreamHiddenKind
+	} from '$lib/chat/kinds';
 	import {
 		createPollMessageTags,
 		describePollVote,
@@ -95,6 +100,7 @@
 		listChatGroupMembers,
 		listChatGroupMessages,
 		loadChatGroupMessagesAround,
+		loadChatGroupMessagesById,
 		loadOlderChatGroupMessages
 	} from '$lib/services/chatGroups.svelte';
 	import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
@@ -466,7 +472,7 @@
 		const confirmedMessages = storedMessages
 			.filter((message) => {
 				if (message.kind === ChatKinds.Reaction) return reactionMarkers;
-				if (isStreamHiddenKind(message.kind)) return false;
+				if (isStreamHiddenKind(message.kind) || !isShownMessage(message)) return false;
 				if (message.kind === ChatKinds.Call)
 					// Malformed announcements have no card; keep them so the row can say so.
 					return (
@@ -1386,7 +1392,8 @@
 					(message) =>
 						message.cursor > lastReadCursor &&
 						message.kind !== SYSTEM_MESSAGE_KIND &&
-						!isStreamHiddenKind(message.kind)
+						!isStreamHiddenKind(message.kind) &&
+						isShownMessage(message)
 				);
 				const windowFloor = storedMessages[0]?.cursor ?? Infinity;
 				snapshotFocusCursor = firstUnread
@@ -1423,6 +1430,22 @@
 	$effect(() => {
 		if (!groupId) return;
 		untrack(() => void ensureChatGroupWindow(groupId));
+	});
+
+	// A quote whose parent is older than the loaded window would read as
+	// "Message unavailable" although this device has it: pull the missing
+	// parents in from storage. Ids storage does not have stay unavailable —
+	// the lookup remembers them, so this never rescans for them.
+	$effect(() => {
+		if (!groupId) return;
+		const { byEventId } = messageMaps;
+		const missing = new Set<string>();
+		for (const message of storedMessages) {
+			const reference = getMessageThreadReference(message.tags);
+			if (reference && !byEventId.has(reference.parentId)) missing.add(reference.parentId);
+		}
+		if (missing.size === 0) return;
+		untrack(() => void loadChatGroupMessagesById(groupId, [...missing]));
 	});
 </script>
 

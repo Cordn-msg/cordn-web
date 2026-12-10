@@ -49,6 +49,10 @@ render layer becomes windowed.
    search-result jumps, reaction/mention reference jumps, reaction marker rows whose
    target is unloaded, first-unread focus. `ChatMessageList.scrollToMessage()` keeps
    its measured-row convergence; an unloaded target loads its page first, then scrolls.
+   `loadChatGroupMessagesById(groupId, ids)` is the id-addressed sibling for a row a
+   quote or a permalink names but the window lacks: it scans newest-first, remembers
+   the ids it asked for per group, and merges what it found — an `id` index in storage
+   is the upgrade if that scan ever costs.
 6. **First-unread edge (the sharp one).** `ChatShell` computes the focus id
    synchronously during render on purpose (an effect-set focus loses the race to the
    bottom-pin — see the comment at `initialFocusCursor`). When the first unread is

@@ -4,7 +4,13 @@ import type {
 	StoredChatMessage,
 	StoredChatSystemMessageData
 } from '$lib/services/chatGroupMessages.svelte';
-import { ChatKinds, SYSTEM_MESSAGE_KIND } from '$lib/chat/kinds';
+import {
+	ChatKinds,
+	SYSTEM_MESSAGE_KIND,
+	getAltText,
+	isKnownKind,
+	isShownMessage
+} from '$lib/chat/kinds';
 import { findImetaTag, type MediaReference } from '$lib/services/chatMediaCipher';
 import { parseChatProfileMentions } from '$lib/services/chatMentions';
 import { normalizePubKey, samePubKey } from '$lib/utils';
@@ -44,8 +50,11 @@ export function formatChatMessagePreviewText(
 		.join('');
 }
 
+/** Latest time anything showable happened: silent messages (another client's
+ *  control traffic) never move a group up the list. */
 export function getGroupActivityAt(group: StoredChatGroup): number {
-	return Math.max(group.createdAt, group.messages.at(-1)?.createdAt ?? 0);
+	const latest = group.messages.findLast((message) => isShownMessage(message));
+	return Math.max(group.createdAt, latest?.createdAt ?? 0);
 }
 
 /** One-line preview for a message on group cards and in notification bodies.
@@ -74,6 +83,10 @@ export function getChatMessagePreviewText(message: StoredChatMessage): string {
 	}
 	if (message.kind === ChatKinds.CalendarRsvp) {
 		return `📅 RSVP: ${body || 'Responded'}`;
+	}
+	if (!isKnownKind(message.kind)) {
+		// An unknown kind shows only its NIP-31 summary: `content` may not be text.
+		return getAltText(message.tags) ?? '';
 	}
 	const media = findImetaTag(message.tags ?? []);
 	if (!media) return body;
@@ -121,9 +134,12 @@ export function formatChatNotificationLine(
 }
 
 function getMediaPreviewLabel(media: MediaReference): string {
-	if (media.durationMs !== undefined) return '🎤 Voice message';
+	// MIME owns the media type: `duration` is valid metadata for video and audio.
 	if (media.mime.startsWith('image/')) return '📷 Photo';
 	if (media.mime.startsWith('video/')) return '🎥 Video';
+	if (media.mime.startsWith('audio/') && media.durationMs !== undefined) {
+		return '🎤 Voice message';
+	}
 	return `📎 ${media.filename}`;
 }
 

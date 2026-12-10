@@ -722,8 +722,36 @@ const newsReleases: NewsRelease[] = [
 		body: '- ✨ When this device misses a group change, newer messages stop opening and sending pauses. The chat now says so, and **Repair this chat** checks the group history to catch this device up. It only switches to the repaired state when the whole missed stretch can be followed; otherwise it changes nothing and offers to ask a group admin.\n- ✨ Already current but missing earlier messages? **Recover messages** replays the saved states to restore what can still be read, without changing the current group state.\n- 🔄 Your messages stay in place through either path, and a repaired device shares its fresh state with your other linked devices so they settle on the same history.\n- 🐛 A device that is behind can no longer publish its stale state as the group’s shared copy, which could pull your other devices into the same dead end.'
 	},
 	{
-		id: 'cordn-news-2026-12-01-directory-per-person',
-		createdAt: Date.UTC(2026, 11, 1),
+		id: 'cordn-news-2026-12-09-find-people',
+		createdAt: Date.UTC(2026, 11, 9),
+		version: 1,
+		title: 'Find people by name, without loading the whole directory',
+		body: '- ✨ Starting a chat or creating a group now has a **Search network** button: type a name, and Cordn asks Brainstorm who matches, then checks each result against your coordinator before showing anyone you can reach. You no longer need to page through a directory first to find someone.\n- 🔄 The directory opens with a single page from each coordinator instead of downloading every key package. It loads faster, uses less memory, and one slow coordinator still never holds up the others.\n- 🔄 Large rosters keep working: invitations, join requests and group catch-up now follow every page the coordinator returns, and groups are asked for in batches, so an account with hundreds of chats no longer cuts the list short.\n- 🔄 The key-package settings page now refreshes only your own packages, so a “published” marker clears once that coordinator no longer has the package.\n- 🔄 The network search runs only when you press it, tells you which relay sees the words, and reuses an answer for a minute. It never sends a key — if you paste one, Cordn stops before any request leaves the app.'
+	},
+	{
+		id: 'cordn-news-2026-12-09-video-previews',
+		createdAt: Date.UTC(2026, 11, 9),
+		version: 1,
+		title: 'Videos stop posing as voice messages',
+		body: '- 🐛 A video shared from another app — or any video that carries its length in its metadata — sometimes showed up as “🎤 Voice message” in a chat list and in a notification, while playing fine when opened. Photos and videos are now labelled by what they actually are, and only audio gets the voice-message label.'
+	},
+	{
+		id: 'cordn-news-2026-12-10-stranded-history',
+		createdAt: Date.UTC(2026, 11, 10),
+		version: 1,
+		title: 'Old messages that never opened stop nagging you',
+		body: '- 🐛 A chat could keep showing “Some messages use different group keys” forever, once an older message could not be opened on this device — long after the group had moved on and everything new was arriving fine. That notice now lives in the group’s info page, in plain words: some older messages could not be opened here, the rest is up to date.\n- ✨ **Mark as resolved** there clears it for good. Cordn records where the device is now and stops reporting anything at or below that point, so a stale gap cannot come back after a reload.\n- ✨ It is only offered when this is clearly the case: another member’s message opened with the current group keys. A device that may really be behind keeps the repair path instead, since that one is worth acting on.\n- 🔄 The chat header still warns when something could be wrong — a device that may have missed a group change, or a chat with earlier messages still to recover — and a new failure after you resolve the old one raises it again on its own.'
+	},
+	{
+		id: 'cordn-news-2026-12-10-quiet-control-events',
+		createdAt: Date.UTC(2026, 11, 10),
+		version: 1,
+		title: 'Other apps’ housekeeping no longer clutters your chats',
+		body: '- 🐛 Chats shared with other Cordn apps used to show those apps’ housekeeping as messages: coordinator lists, repair requests and call-presence pings appeared as lines of text, and a call added an empty row every 25 seconds per device. Cordn now shows only the kinds of messages it understands; anything else is kept but never drawn.\n- 🐛 Those events also no longer count as unread, become a chat’s preview, raise a notification or move a chat up the list — and unread counts that already included them are corrected.\n- 🐛 Search no longer returns them either, so a result always has a message to open.'
+	},
+	{
+		id: 'cordn-news-2026-12-10-directory-per-person',
+		createdAt: Date.UTC(2026, 11, 10),
 		version: 1,
 		title: 'One row per person in the directory',
 		body: '- 🔄 The directory of people you can message (Start chat, group invites) now shows one row per person instead of one per key package, with a small count of the packages behind it. A normal package plus its replicated last-resort backup, or packages spread across several coordinators, no longer make someone appear three times — starting a chat or inviting still picks the right package for you.'

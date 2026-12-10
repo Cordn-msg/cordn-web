@@ -72,8 +72,8 @@ importers:
         specifier: ^0.14.3
         version: 0.14.3(typescript@6.0.3)
       '@cordn/core':
-        specifier: ^0.5.5
-        version: 0.5.5(@noble/curves@2.2.0)
+        specifier: ^0.8.0
+        version: 0.8.0(@noble/curves@2.2.0)
       '@ionic/pwa-elements':
         specifier: ^3.4.0
         version: 3.4.0
@@ -345,8 +345,8 @@ packages:
     resolution: {integrity: sha512-BpOPlBVCwGm1wPsTNz2lpnl2C6HqNvTgs7WwqUFTzkHsaKUQyAy37Q3/CPikV8mGArcAW1kATdDAEeLVlsUoSQ==}
     engines: {bun: '>=1.2.0'}
 
-  '@cordn/core@0.5.5':
-    resolution: {integrity: sha512-sMtI2kBnpnul6HQmBxZ2RJDr6mn24eIpbxR9ZHZtQx/tcA+nLEU4LLxKPfFtulH3ihYZaxivpm6QAQSapxIhUQ==}
+  '@cordn/core@0.8.0':
+    resolution: {integrity: sha512-C5ohXfUzAMbtpXocdZBWHW8v8+5aebXhPc9H4ll9ftWvFMqaBj138Sae0F3KBRaYF2MWlBlFBc6UrS7JXmGUYA==}
     engines: {node: '>=20.12'}
 
   '@cspotcode/source-map-support@0.8.1':
@@ -3716,7 +3716,7 @@ snapshots:
       - typescript
       - utf-8-validate
 
-  '@cordn/core@0.5.5(@noble/curves@2.2.0)':
+  '@cordn/core@0.8.0(@noble/curves@2.2.0)':
     dependencies:
       '@noble/ciphers': 2.2.0
       '@noble/hashes': 2.2.0

@@ -1,6 +1,10 @@
 import { browser } from '$app/environment';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import type { PendingWelcome } from '$lib/contracts';
+import type {
+	FetchPendingWelcomesInput,
+	FetchPendingWelcomesOutput,
+	PendingWelcome
+} from '$lib/contracts';
 import { listKnownCoordinatorKeys } from '$lib/services/chatCoordinators.svelte';
 import { ensureGroupsLoaded } from '$lib/services/chatGroups.svelte';
 import { decodeStoredKeyPackage, getChatKeyPackage } from '$lib/services/chatKeyPackages.svelte';
@@ -13,6 +17,7 @@ import {
 	requireActiveAccount,
 	withCoordinatorClientRetry
 } from '$lib/services/chatRuntime';
+import { chunkCoordinatorAcks, collectCoordinatorPages } from '$lib/services/coordinatorPagination';
 import { normalizePubKey } from '$lib/utils';
 
 const STORAGE_KEY = 'cordn-chat-welcome-notifications';
@@ -226,14 +231,30 @@ export async function fetchWelcomeNotifications(
 						(entry.status === 'accepted' || entry.status === 'dismissed')
 				)
 				.map((entry) => ({ kp_ref: entry.kpRef, at: entry.at }));
-			const result = await withCoordinatorClientRetry(
+			const welcomes = await withCoordinatorClientRetry(
 				account,
 				coordinatorKey,
-				(client) => client.FetchPendingWelcomes(consumed.length > 0 ? { consumed } : {}),
+				async (client) => {
+					const ackBatches = chunkCoordinatorAcks(consumed);
+					for (const batch of ackBatches.slice(0, -1)) {
+						await client.FetchPendingWelcomes({ consumed: batch, limit: 1 });
+					}
+					const firstAcks = ackBatches.at(-1);
+					return collectCoordinatorPages<
+						FetchPendingWelcomesInput,
+						FetchPendingWelcomesOutput,
+						PendingWelcome
+					>(
+						firstAcks ? { consumed: firstAcks } : {},
+						(input) => client.FetchPendingWelcomes(input),
+						(result) => result.welcomes,
+						'welcome_take'
+					);
+				},
 				{ signal: options.signal }
 			);
 			assertActive();
-			mergeFetchedWelcomes(coordinatorKey, result.welcomes);
+			mergeFetchedWelcomes(coordinatorKey, welcomes);
 		})
 	);
 	// Per-coordinator failures propagate to Query; aggregation happens outside this seam.

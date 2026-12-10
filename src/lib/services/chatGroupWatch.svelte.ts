@@ -23,6 +23,15 @@ import { focusManager } from '@tanstack/svelte-query';
 import { App } from '@capacitor/app';
 import type { IAccount } from 'applesauce-accounts';
 import type { coordinatorClient } from '$lib/services/coordinatorClient';
+import type {
+	FetchManyGroupMessagesInput,
+	FetchManyGroupMessagesOutput,
+	GroupMessage
+} from '$lib/contracts';
+import {
+	chunkCoordinatorGroups,
+	forEachCoordinatorPage
+} from '$lib/services/coordinatorPagination';
 import {
 	clearChatReconnectStatus,
 	failChatReconnectStatus,
@@ -634,44 +643,74 @@ async function fetchCoordinatorGroupBacklog(input: {
 	client: coordinatorClient;
 	groups: WatchableGroup[];
 }): Promise<{ failedGroupIds: Set<string>; ingestedCount: number }> {
-	const startedAt = performance.now();
 	const groupsByGid = new Map(input.groups.map((group) => [group.gid, group]));
-	const result = await input.client.FetchManyGroupMessages(
-		{
-			groups: input.groups.map((group) => ({
-				gid: group.gid,
-				after: group.after
-			}))
-		},
-		{ timeout: WATCH_BACKLOG_FETCH_TIMEOUT_MS }
-	);
-	if (
-		manager.getActive()?.id !== input.account.id ||
-		!isCurrentCoordinatorClient(input.groups[0].coordinatorKey, input.client, input.account)
-	) {
-		throw new Error('Connection closed during backlog fetch');
+	const failedGroupIds = new Set<string>();
+	const failedGids = new Set<string>();
+	let ingestedCount = 0;
+	let fetchMs = 0;
+
+	// One request carries at most MAX_COORDINATOR_GROUPS_PER_REQUEST groups.
+	for (const groups of chunkCoordinatorGroups(input.groups)) {
+		await forEachCoordinatorPage<
+			FetchManyGroupMessagesInput,
+			FetchManyGroupMessagesOutput,
+			GroupMessage
+		>(
+			{
+				groups: groups.map((group) => ({
+					gid: group.gid,
+					after: group.after
+				}))
+			},
+			async (pageInput) => {
+				const startedAt = performance.now();
+				const result = await input.client.FetchManyGroupMessages(pageInput, {
+					timeout: WATCH_BACKLOG_FETCH_TIMEOUT_MS
+				});
+				fetchMs = Math.round(performance.now() - startedAt);
+				if (
+					manager.getActive()?.id !== input.account.id ||
+					!isCurrentCoordinatorClient(input.groups[0].coordinatorKey, input.client, input.account)
+				) {
+					throw new Error('Connection closed during backlog fetch');
+				}
+				return result;
+			},
+			(result) => result.messages,
+			async (messages) => {
+				const pending = messages.filter((message) => !failedGids.has(message.gid));
+				if (pending.length === 0) return;
+				const startedAt = performance.now();
+				const failed = await ingestGroupMessagesFromCoordinatorFetch(
+					groupsByGid,
+					pending.map((message) => ({
+						gid: message.gid,
+						cursor: message.cursor,
+						createdAt: message.at,
+						opaqueMessageBase64: message.msg_64
+					})),
+					input.account
+				);
+				for (const groupId of failed) {
+					failedGroupIds.add(groupId);
+					const gid = input.groups.find((group) => group.id === groupId)?.gid;
+					if (gid) failedGids.add(gid);
+				}
+				ingestedCount += pending.length;
+				// Boot cost split: relay round trip vs decrypt/apply (see docs/long-history.md).
+				traceChat('watch backlog', {
+					coordinatorKey: input.groups[0].coordinatorKey,
+					groups: input.groups.length,
+					messages: pending.length,
+					fetchMs,
+					ingestMs: Math.round(performance.now() - startedAt)
+				});
+			},
+			'msg_fetch_many'
+		);
 	}
-	if (result.messages.length === 0) return { failedGroupIds: new Set(), ingestedCount: 0 };
-	const fetchMs = Math.round(performance.now() - startedAt);
-	const failedGroupIds = await ingestGroupMessagesFromCoordinatorFetch(
-		groupsByGid,
-		result.messages.map((message) => ({
-			gid: message.gid,
-			cursor: message.cursor,
-			createdAt: message.at,
-			opaqueMessageBase64: message.msg_64
-		})),
-		input.account
-	);
-	// Boot cost split: relay round trip vs decrypt/apply (see docs/long-history.md).
-	traceChat('watch backlog', {
-		coordinatorKey: input.groups[0].coordinatorKey,
-		groups: input.groups.length,
-		messages: result.messages.length,
-		fetchMs,
-		ingestMs: Math.round(performance.now() - startedAt) - fetchMs
-	});
-	return { failedGroupIds, ingestedCount: result.messages.length };
+
+	return { failedGroupIds, ingestedCount };
 }
 
 /**
@@ -932,12 +971,16 @@ async function startMissingWatches(account: IAccount) {
 			// Awaiting full setups here would let one slow coordinator pin the
 			// whole tick. Synchronous registration keeps the diff idempotent
 			// while setups are in flight.
-			void startCoordinatorWatches(account, coordinatorKey, groups).catch((error) => {
-				console.warn('[watch] failed to start coordinator watches', {
-					coordinatorKey,
-					detail: errorMessage(error)
+			// Each batch is an independent watch handle: multi-group requests and
+			// subscriptions reject more than MAX_COORDINATOR_GROUPS_PER_REQUEST.
+			for (const batch of chunkCoordinatorGroups(groups)) {
+				void startCoordinatorWatches(account, coordinatorKey, batch).catch((error) => {
+					console.warn('[watch] failed to start coordinator watches', {
+						coordinatorKey,
+						detail: errorMessage(error)
+					});
 				});
-			});
+			}
 			return Promise.resolve();
 		})
 	);

@@ -6,7 +6,6 @@
 	import CircleAlert from '@lucide/svelte/icons/circle-alert';
 	import type { Snippet } from 'svelte';
 	import type { AvailableKeyPackage } from '$lib/contracts';
-	import type { CoordinatorAvailableKeyPackage } from '$lib/services/chatGroups.svelte';
 	import type { StoredKeyPackageRecord } from '$lib/services/chatKeyPackages.svelte';
 
 	type KeyPackageCardData = {
@@ -29,7 +28,7 @@
 		class: className = '',
 		style: style = ''
 	}: {
-		entry: StoredKeyPackageRecord | AvailableKeyPackage | CoordinatorAvailableKeyPackage;
+		entry: StoredKeyPackageRecord | AvailableKeyPackage;
 		actionLabel?: string;
 		onAction?: () => void | Promise<void>;
 		actionDisabled?: boolean;
@@ -44,15 +43,9 @@
 		if ('keyPackageRef' in entry) {
 			return {
 				ref: entry.keyPackageRef,
-				label: 'label' in entry ? entry.label : undefined,
-				pubkey:
-					'stablePubkey' in entry
-						? entry.stablePubkey
-						: 'ownerPubkey' in entry
-							? entry.ownerPubkey
-							: undefined,
-				publishedAt: 'publishedAt' in entry ? entry.publishedAt : undefined,
-				createdAt: 'createdAt' in entry ? entry.createdAt : undefined,
+				label: entry.label,
+				pubkey: entry.ownerPubkey,
+				createdAt: entry.createdAt,
 				isLastResort: entry.isLastResort
 			};
 		}

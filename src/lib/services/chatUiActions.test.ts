@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 const {
 	acceptChatWelcome,
 	createChatKeyPackage,
+	fetchCoordinatorAvailableKeyPackages,
 	goto,
 	repairChatGroup,
 	storeJoinRequest,
@@ -11,6 +12,7 @@ const {
 } = vi.hoisted(() => ({
 	acceptChatWelcome: vi.fn(),
 	createChatKeyPackage: vi.fn(),
+	fetchCoordinatorAvailableKeyPackages: vi.fn(),
 	goto: vi.fn(),
 	repairChatGroup: vi.fn(),
 	storeJoinRequest: vi.fn(),
@@ -55,7 +57,6 @@ vi.mock('$lib/services/chatGroups.svelte', () => ({
 	}),
 	inviteChatGroupMember: vi.fn(),
 	listChatGroups: () => joinedGroupsForTest,
-	listCoordinatorAvailableKeyPackages: vi.fn(),
 	recoverPoisonedChatGroup: vi.fn(),
 	repairChatGroup,
 	removeChatGroupMember: vi.fn(),
@@ -89,7 +90,7 @@ vi.mock('$lib/services/chatEmojiMedia', () => ({ emojiMediaTagsForContent: () =>
 vi.mock('$lib/query-client', () => ({ queryClient: { fetchQuery: vi.fn() } }));
 vi.mock('$lib/queries/chatQueryKeys', () => ({ chatQueryKeys: {} }));
 vi.mock('$lib/queries/chatKeyPackageQueries', () => ({
-	fetchCoordinatorAvailableKeyPackages: vi.fn()
+	fetchCoordinatorAvailableKeyPackages
 }));
 vi.mock('$lib/queries/chatWelcomeQueries', () => ({
 	fetchCoordinatorWelcomeNotifications: vi.fn(async () => [])
@@ -119,6 +120,7 @@ vi.mock('$lib/services/chatWelcomeNotifications.svelte', () => ({
 import { sentJoinRequestsStore } from '$lib/services/chatJoinRequests.svelte';
 import {
 	autoAcceptJoinRequestWelcomesAction,
+	refreshAvailableKeyPackagesAction,
 	repairChatGroupAction,
 	requestGroupRepairAction
 } from '$lib/services/chatUiActions.svelte';
@@ -128,6 +130,19 @@ const COORDINATOR = 'bb'.repeat(32);
 function welcome(id: string, gid: string) {
 	return { id, kpRef: 'shared-kp', at: 1, coordinatorKey: COORDINATOR, preview: { gid } };
 }
+
+describe('refreshAvailableKeyPackagesAction', () => {
+	beforeEach(() => vi.clearAllMocks());
+
+	test('refreshes the self-scoped reads the config page observes', async () => {
+		await refreshAvailableKeyPackagesAction();
+
+		expect(fetchCoordinatorAvailableKeyPackages).toHaveBeenCalledWith(undefined, {
+			force: true,
+			search: ['aa'.repeat(32)]
+		});
+	});
+});
 
 describe('requestGroupRepairAction', () => {
 	beforeEach(() => {

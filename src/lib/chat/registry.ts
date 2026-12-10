@@ -6,7 +6,7 @@
  * and fall back to the default when a kind has no specific renderer.
  *
  * Text, polls and calendar events have dedicated bodies; unknown kinds fall
- * back to the default renderers. Kept as the documented extension seam
+ * back to the default renderers (inline: the event's NIP-31 `alt` text). Kept as the documented extension seam
  * (README.md § Registry).
  */
 import type { Component } from 'svelte';
@@ -16,6 +16,7 @@ import TextInline from '$lib/chat/inline/TextInline.svelte';
 import PollInline from '$lib/chat/inline/PollInline.svelte';
 import CalendarEventInline from '$lib/chat/inline/CalendarEventInline.svelte';
 import CallInline from '$lib/chat/inline/CallInline.svelte';
+import AltInline from '$lib/chat/inline/AltInline.svelte';
 import DefaultRich from '$lib/chat/rich/DefaultRich.svelte';
 import PollRich from '$lib/chat/rich/PollRich.svelte';
 import CalendarEventRich from '$lib/chat/rich/CalendarEventRich.svelte';
@@ -39,8 +40,9 @@ export interface InlineBodyProps {
 }
 export type InlineBody = Component<InlineBodyProps>;
 
-/** Kind → compact body. TextInline also serves as the fallback for unknown
- *  primary kinds until they gain a dedicated compact renderer. */
+/** Kind → compact body. Unknown kinds reach the stream only with a NIP-31
+ *  `alt` summary (`isShownMessage`), which AltInline renders until the kind
+ *  gains a dedicated compact renderer. */
 export const inlineBodies: Record<number, InlineBody> = {
 	[ChatKinds.Text]: TextInline,
 	[ChatKinds.ThreadReply]: TextInline,
@@ -50,7 +52,7 @@ export const inlineBodies: Record<number, InlineBody> = {
 	[ChatKinds.CalendarTime]: CalendarEventInline
 };
 
-export const defaultInlineBody: InlineBody = TextInline;
+export const defaultInlineBody: InlineBody = AltInline;
 
 // ---------------------------------------------------------------------------
 // Rich bodies — rendered in the detail sidebar and on /chat/[id]/e/[eventId].

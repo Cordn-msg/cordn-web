@@ -1,7 +1,10 @@
 <script lang="ts">
 	import { SvelteSet } from 'svelte/reactivity';
 	import VirtualKeyPackageList from '$lib/components/chat/VirtualKeyPackageList.svelte';
-	import { matchesKeyPackageSearch } from '$lib/components/chat/keyPackageSearch';
+	import {
+		dedupeKeyPackageRows,
+		matchesKeyPackageSearch
+	} from '$lib/components/chat/keyPackageSearch';
 	import { mergeKeyPackagesPerPubkey } from '$lib/components/chat/keyPackageDirectory';
 	import { Input } from '$lib/components/ui/input';
 	import { Spinner } from '$lib/components/ui/spinner';
@@ -12,6 +15,9 @@
 		availableKeyPackagesQueryOptions,
 		type AvailableKeyPackageWithCoordinator
 	} from '$lib/queries/chatKeyPackageQueries';
+	import { MIN_PEOPLE_SEARCH_LENGTH, PEOPLE_SEARCH_RELAYS } from '$lib/chat/peopleSearch';
+	import { searchReachablePeople } from '$lib/services/chatPeopleSearch';
+	import { DEFAULT_COORDINATOR_PAGE_LIMIT } from '$lib/services/coordinatorPagination';
 	import { createQueries } from '@tanstack/svelte-query';
 	import { useProfileHints } from '$lib/services/useProfileHints.svelte';
 	import { metadataRelays } from '$lib/services/relay-pool';
@@ -24,13 +30,14 @@
 	import { areStringArraysEqual, cn, errorMessage, normalizePubKey } from '$lib/utils';
 	import ChevronDown from '@lucide/svelte/icons/chevron-down';
 	import Filter from '@lucide/svelte/icons/filter';
+	import Search from '@lucide/svelte/icons/search';
 
 	type Props = {
 		onStartChat: (entry: AvailableKeyPackageWithCoordinator) => void | Promise<void>;
 		startingRef?: string;
 		/** Include the active account's own packages (shown with a "You" badge). */
 		includeSelf?: boolean;
-		/** Show the "N people · M key packages · M yours" count line. */
+		/** Show the "Showing N key packages" count line. */
 		showCount?: boolean;
 		/** Show the collapsible coordinator filter pills. */
 		showCoordinatorFilter?: boolean;
@@ -61,6 +68,14 @@
 	let coordinatorFilter = $state<string>('all');
 	let filterOpen = $state(false);
 	let visibleKeyPackageIds = $state<string[]>([]);
+	let networkSearching = $state(false);
+	let networkError = $state('');
+	let networkHits = $state<AvailableKeyPackageWithCoordinator[]>([]);
+	let networkRanFor = $state('');
+	let networkFailures = $state<string[]>([]);
+	let networkCheckedCount = $state(0);
+	let networkRequest = 0;
+	const networkHosts = PEOPLE_SEARCH_RELAYS.map((relay) => new URL(relay).host).join(', ');
 
 	const activePubkey = $derived($activeAccount ? normalizePubKey($activeAccount.pubkey) : '');
 	// Per-coordinator queries (AGENTS.md): every coordinator resolves
@@ -69,9 +84,17 @@
 	const directoryCoordinatorKeys = $derived.by(() =>
 		coordinatorKey ? [normalizePubKey(coordinatorKey)] : [...new Set(listKnownCoordinatorKeys())]
 	);
+	// One bounded page per coordinator on open: the directory stays useful
+	// without draining every continuation, and a full roster stays one explicit
+	// refresh away on the key-packages config page.
 	const availableKeyPackagesQueries = createQueries(() => ({
 		queries: directoryCoordinatorKeys.map((key) =>
-			availableKeyPackagesQueryOptions($activeAccount?.pubkey ?? '', key)
+			availableKeyPackagesQueryOptions(
+				$activeAccount?.pubkey ?? '',
+				key,
+				undefined,
+				DEFAULT_COORDINATOR_PAGE_LIMIT
+			)
 		)
 	}));
 	const remoteKeyPackages = $derived(
@@ -118,17 +141,80 @@
 				})
 		)
 	);
-
+	// Network hits add people the bounded directory has not loaded: a name search
+	// finds candidates, this coordinator's exact `search` then proves reachability.
+	const directoryKeyPackages = $derived.by(() => {
+		const extra = networkHits.filter(
+			(entry) =>
+				(coordinatorFilter === 'all' || entry.coordinatorKey === coordinatorFilter) &&
+				!excludedPubkeys.has(normalizePubKey(entry.pk)) &&
+				(includeSelf || normalizePubKey(entry.pk) !== activePubkey)
+		);
+		return dedupeKeyPackageRows([...filteredKeyPackages, ...extra]).sort((a, b) => b.at - a.at);
+	});
 	// Grouping is the last derived step: coordinator-filter, search and scope
 	// filters stay package-level, so a person whose only hit on a coordinator
 	// is the replicated last-resort still shows — once, as one row.
-	const personRows = $derived(mergeKeyPackagesPerPubkey(filteredKeyPackages));
+	const personRows = $derived(mergeKeyPackagesPerPubkey(directoryKeyPackages));
+	const canSearchNetwork = $derived(search.trim().length >= MIN_PEOPLE_SEARCH_LENGTH);
+	const networkRan = $derived(networkRanFor !== '' && networkRanFor === search.trim());
+
+	// A changed query invalidates what the previous one found: stale names must
+	// never linger under a different search, and a late response must not paint
+	// over the newer one.
+	$effect(() => {
+		void search;
+		networkRequest += 1;
+		networkHits = [];
+		networkError = '';
+		networkRanFor = '';
+		networkFailures = [];
+		networkCheckedCount = 0;
+		networkSearching = false;
+	});
+
+	async function searchNetwork() {
+		const query = search.trim();
+		if (!canSearchNetwork || networkSearching) return;
+		const request = (networkRequest += 1);
+		const coordinatorKeys = directoryCoordinatorKeys;
+		networkSearching = true;
+		networkError = '';
+		networkHits = [];
+		networkFailures = [];
+		networkCheckedCount = coordinatorKeys.length;
+		try {
+			const result = await searchReachablePeople({
+				query,
+				stablePubkey: $activeAccount?.pubkey ?? '',
+				coordinatorKeys,
+				onHits: (entries) => {
+					if (request !== networkRequest) return;
+					networkHits = [...networkHits, ...entries];
+				}
+			});
+			if (request !== networkRequest) return;
+			networkFailures = result.failures;
+			networkCheckedCount = result.checkedCount;
+			// A partial coordinator failure is the amber note, not a red error.
+			const allCoordinatorsFailed =
+				result.checkedCount > 0 && result.failures.length === result.checkedCount;
+			networkError = result.searchError || (allCoordinatorsFailed ? result.coordinatorError : '');
+			// No candidates plus a relay failure proves nothing either way; every
+			// other outcome is a completed check (possibly with coordinator gaps).
+			if (result.candidates > 0 || !result.searchError) networkRanFor = query;
+		} catch (error) {
+			if (request === networkRequest) networkError = errorMessage(error);
+		} finally {
+			if (request === networkRequest) networkSearching = false;
+		}
+	}
 
 	// ponytail: coordinators are derived from the actual data so the filter
 	// only lists coordinators that currently expose key packages.
 	const coordinatorFilterOptions = $derived.by(() => {
 		const options: { pubkey: string; label: string; color: string }[] = [];
-		for (const entry of remoteKeyPackages) {
+		for (const entry of [...remoteKeyPackages, ...networkHits]) {
 			if (options.some((o) => o.pubkey === entry.coordinatorKey)) continue;
 			const stored = getChatCoordinator(entry.coordinatorKey);
 			options.push({
@@ -160,18 +246,16 @@
 	const ownFilteredKeyPackageCount = $derived(
 		filteredKeyPackages.filter((entry) => normalizePubKey(entry.pk) === activePubkey).length
 	);
-	// Count line: leads with the person unit the rows now show, keeps the
-	// package counts the old line carried ("Showing N key packages · M yours").
+	// "Showing" matters: the directory reads one bounded page per coordinator, so
+	// these are the counts of what loaded, not of everyone reachable.
 	const countLine = $derived(
-		`${personRows.length} ${personRows.length === 1 ? 'person' : 'people'} · ${filteredKeyPackages.length} key package${filteredKeyPackages.length === 1 ? '' : 's'}`
+		`Showing ${personRows.length} ${personRows.length === 1 ? 'person' : 'people'} · ${directoryKeyPackages.length} key package${directoryKeyPackages.length === 1 ? '' : 's'}`
 	);
 	const showCoordinatorBorder = $derived(showCoordinatorFilter && coordinatorFilter === 'all');
 
 	const items = $derived(
 		personRows.map((row) => {
 			const isOwn = row.pubkey === activePubkey;
-			// Highlight on any of the person's packages matching the starting
-			// ref — robust to which entry ended up the representative.
 			const isStarting = row.entries.some((entry) => entry.kp_ref === startingRef);
 			const coordinatorColor = getCoordinatorColor(
 				getChatCoordinator(row.representative.coordinatorKey) ?? {
@@ -268,13 +352,46 @@
 			</div>
 		{/if}
 
-		<Input
-			bind:value={search}
-			placeholder="Search by name or key"
-			aria-label="Search available key packages"
-		/>
+		<div class="flex flex-wrap items-center gap-2">
+			<Input
+				bind:value={search}
+				placeholder="Search by name or key"
+				aria-label="Search available key packages"
+				class="min-w-0 flex-1"
+			/>
+			<Button
+				type="button"
+				variant="outline"
+				size="sm"
+				class="shrink-0 gap-1.5"
+				disabled={!canSearchNetwork || networkSearching}
+				title={`Search ${networkHosts}`}
+				onclick={searchNetwork}
+			>
+				{#if networkSearching}
+					<Spinner class="size-4" />
+				{:else}
+					<Search class="size-4" />
+				{/if}
+				Search network
+			</Button>
+		</div>
+		{#if canSearchNetwork}
+			<p class="text-xs text-muted-foreground">
+				{networkHosts} sees what you search for. Results are checked against your coordinators before
+				anyone can be added.
+			</p>
+		{/if}
+		{#if networkError}
+			<p class="text-sm text-destructive">{networkError}</p>
+		{/if}
+		{#if networkRan && networkFailures.length > 0 && networkHits.length > 0}
+			<p class="text-xs text-amber-600 dark:text-amber-400">
+				Partial results: could not check {networkFailures.join(', ')}.
+			</p>
+		{/if}
 
-		{#if isFetchingKeyPackages && scopedKeyPackages.length === 0}
+		{#if isFetchingKeyPackages && remoteKeyPackages.length === 0 && networkHits.length === 0}
 			<div class="flex justify-center py-8">
 				<Spinner class="size-6" />
 			</div>
@@ -288,6 +405,34 @@
 					visibleKeyPackageIds = itemIds;
 				}}
 			/>
+		{:else if networkRan}
+			{#if networkCheckedCount === 0}
+				<div
+					class="rounded-xl border border-dashed border-border px-4 py-6 text-sm text-muted-foreground"
+				>
+					No coordinator is configured, so this search could not check who is reachable. Add a
+					coordinator first.
+				</div>
+			{:else if networkFailures.length === networkCheckedCount}
+				<div
+					class="rounded-xl border border-dashed border-border px-4 py-6 text-sm text-muted-foreground"
+				>
+					Could not check your coordinators, so this search did not prove anyone is missing. Try
+					again.
+				</div>
+			{:else if networkFailures.length > 0}
+				<div
+					class="rounded-xl border border-dashed border-border px-4 py-6 text-sm text-muted-foreground"
+				>
+					No one reachable was found, but {networkFailures.join(', ')} could not be checked.
+				</div>
+			{:else}
+				<div
+					class="rounded-xl border border-dashed border-border px-4 py-6 text-sm text-muted-foreground"
+				>
+					No one found on {networkHosts} is reachable on your coordinators.
+				</div>
+			{/if}
 		{:else if scopedKeyPackages.length > 0}
 			<div
 				class="rounded-xl border border-dashed border-border px-4 py-6 text-sm text-muted-foreground"
