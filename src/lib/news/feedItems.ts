@@ -741,6 +741,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'Old messages that never opened stop nagging you',
 		body: '- 🐛 A chat could keep showing “Some messages use different group keys” forever, once an older message could not be opened on this device — long after the group had moved on and everything new was arriving fine. That notice now lives in the group’s info page, in plain words: some older messages could not be opened here, the rest is up to date.\n- ✨ **Mark as resolved** there clears it for good. Cordn records where the device is now and stops reporting anything at or below that point, so a stale gap cannot come back after a reload.\n- ✨ It is only offered when this is clearly the case: another member’s message opened with the current group keys. A device that may really be behind keeps the repair path instead, since that one is worth acting on.\n- 🔄 The chat header still warns when something could be wrong — a device that may have missed a group change, or a chat with earlier messages still to recover — and a new failure after you resolve the old one raises it again on its own.'
+	},
+	{
+		id: 'cordn-news-2026-12-10-quiet-control-events',
+		createdAt: Date.UTC(2026, 11, 10),
+		version: 1,
+		title: 'Other apps’ housekeeping no longer clutters your chats',
+		body: '- 🐛 Chats shared with other Cordn apps used to show those apps’ housekeeping as messages: coordinator lists, repair requests and call-presence pings appeared as lines of text, and a call added an empty row every 25 seconds per device. Cordn now shows only the kinds of messages it understands; anything else is kept but never drawn.\n- 🐛 Those events also no longer count as unread, become a chat’s preview, raise a notification or move a chat up the list — and unread counts that already included them are corrected.\n- 🐛 Search no longer returns them either, so a result always has a message to open.'
 	}
 ];
 

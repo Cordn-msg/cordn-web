@@ -137,7 +137,7 @@ function inbound(cursor: number, createdAt = Date.now()) {
 		createdAt,
 		direction: 'inbound',
 		sender: 'cc'.repeat(32),
-		kind: 1,
+		kind: 9,
 		tags: [],
 		content: `hi ${cursor}`
 	};

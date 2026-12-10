@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'vitest';
 
 import { ChatKinds, SYSTEM_MESSAGE_KIND } from '$lib/chat/kinds';
-import { getChatStorage, type StoredChatGroupData } from '$lib/storage/chatStorage';
+import {
+	getChatStorage,
+	MESSAGE_LEDGER_BACKFILL_CURSOR,
+	MESSAGE_LEDGER_VERSION,
+	type StoredChatGroupData
+} from '$lib/storage/chatStorage';
 import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
 import {
 	buildMessageLedgerRows,
@@ -63,6 +68,19 @@ describe('buildMessageLedgerRows', () => {
 			{ groupId: 'g', cursor: 6, countable: true, refTargetId: undefined }
 		]);
 	});
+
+	test('unknown kinds get no row, even when they reference us', () => {
+		const rows = buildMessageLedgerRows(
+			'g',
+			[
+				makeMessage(1, { kind: 1014, content: '' }), // Staircase call presence
+				makeMessage(2, { kind: 1012, tags: [['p', ME]] }),
+				makeMessage(3)
+			],
+			ME
+		);
+		expect(rows).toEqual([{ groupId: 'g', cursor: 3, countable: true, refTargetId: undefined }]);
+	});
 });
 
 describe('refreshMessageLedgersForGroups', () => {
@@ -93,6 +111,36 @@ describe('refreshMessageLedgersForGroups', () => {
 
 		clearMessageLedgers();
 		expect(getMessageLedger(id).countableCursors.size).toBe(0);
+		await storage.deleteGroup(id);
+	});
+
+	test('re-derives a ledger written under older rules, dropping their rows', async () => {
+		const storage = await getChatStorage();
+		const id = `ledger-version-${crypto.randomUUID()}`;
+		await storage.putGroup({
+			id,
+			coordinatorKey: 'aa'.repeat(32),
+			createdAt: 1,
+			lastCursor: 2,
+			fetchCursor: 2,
+			stateBytes: new Uint8Array([1]),
+			messages: [makeMessage(1), makeMessage(2, { kind: 1012, content: '' })],
+			syncIssues: []
+		});
+		// What a build predating silent kinds left behind: a countable row for
+		// one, and a sentinel with no version.
+		await storage.putMessageLedgerRows([
+			{ groupId: id, cursor: 1, countable: true },
+			{ groupId: id, cursor: 2, countable: true },
+			{ groupId: id, cursor: MESSAGE_LEDGER_BACKFILL_CURSOR }
+		]);
+
+		await refreshMessageLedgersForGroups([id], ME);
+
+		expect([...getMessageLedger(id).countableCursors]).toEqual([1]);
+		const rows = await storage.listMessageLedgerRows(id);
+		expect(rows.map((row) => row.cursor)).toEqual([MESSAGE_LEDGER_BACKFILL_CURSOR, 1]);
+		expect(rows[0].version).toBe(MESSAGE_LEDGER_VERSION);
 		await storage.deleteGroup(id);
 	});
 });

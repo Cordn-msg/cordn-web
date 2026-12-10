@@ -1,4 +1,4 @@
-import { SYSTEM_MESSAGE_KIND } from '$lib/chat/kinds';
+import { SYSTEM_MESSAGE_KIND, isShownMessage } from '$lib/chat/kinds';
 import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
 import { samePubKey } from '$lib/utils';
 
@@ -12,6 +12,7 @@ export function selectNotificationPreview(
 	const eligible = messages
 		.filter((message) => {
 			if (message.kind === SYSTEM_MESSAGE_KIND) return false;
+			if (!isShownMessage(message)) return false;
 			if (message.cursor <= readCursor) return false;
 			if (samePubKey(message.sender, ownerPubkey)) return false;
 			return true;

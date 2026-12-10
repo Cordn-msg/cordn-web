@@ -6,7 +6,7 @@ import {
 	listChatGroups,
 	type StoredChatGroup
 } from '$lib/services/chatGroups.svelte';
-import { SYSTEM_MESSAGE_KIND, isStreamHiddenKind } from '$lib/chat/kinds';
+import { SYSTEM_MESSAGE_KIND, isShownMessage, isStreamHiddenKind } from '$lib/chat/kinds';
 import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
 import { chatMessageReferencesPubkey } from '$lib/services/chatMentions';
 import { getChatMessagePreviewText } from '$lib/components/chat/chatGroupDisplay';
@@ -213,6 +213,7 @@ export function listUnreadChatGroupReferenceTargets(
 		return (
 			message.cursor > lastReadMentionCursor &&
 			message.sender !== pubkey &&
+			isShownMessage(message) &&
 			chatMessageReferencesPubkey(message.tags, pubkey)
 		);
 	});
@@ -319,6 +320,9 @@ function getChatGroupMessageSummary(
 	const windowCursors = new Set<number>();
 	for (const message of messages ?? []) {
 		windowCursors.add(message.cursor);
+		// Silent messages are neither the preview nor unread (the ledger skips
+		// them too).
+		if (!isShownMessage(message)) continue;
 		if (!latestMessage || message.cursor > latestMessage.cursor) {
 			latestMessage = message;
 		}

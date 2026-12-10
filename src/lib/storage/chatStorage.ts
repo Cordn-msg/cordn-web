@@ -135,9 +135,17 @@ export interface StoredMessageLedgerRow {
 	 *  id for plain mentions, the `e`-tag target for hidden aggregates (whose
 	 *  own rows never render). */
 	refTargetId?: string;
+	/** Only on the sentinel row: the `MESSAGE_LEDGER_VERSION` its rows were
+	 *  derived under. Absent on rows written before versioning. */
+	version?: number;
 }
 
 export const MESSAGE_LEDGER_BACKFILL_CURSOR = -1;
+
+/** Version of the ledger derivation rules. Bump it when a rule changes what
+ *  rows exist (not what an existing row says): a group whose sentinel carries
+ *  another version is re-derived once, replacing its rows. */
+export const MESSAGE_LEDGER_VERSION = 2;
 
 /** One picture kept in this account's own emoji collection: the bytes, so an
  *  emoji collected from a chat can be sent without its original host (which may
@@ -242,6 +250,9 @@ export interface ChatStorage {
 	 *  including the backfill sentinel row. */
 	listMessageLedgerRows(groupId: string): Promise<StoredMessageLedgerRow[]>;
 	putMessageLedgerRows(rows: StoredMessageLedgerRow[]): Promise<void>;
+	/** Drop these rows of a group — the re-derive path, where rows an older
+	 *  rule wrote must not survive. */
+	deleteMessageLedgerRows(groupId: string, cursors: number[]): Promise<void>;
 	putGroup(group: StoredChatGroupData): Promise<void>;
 	deleteGroup(groupId: string): Promise<void>;
 	deleteGroupsByOwner(ownerPubkey: string): Promise<void>;
@@ -475,6 +486,12 @@ class MemoryChatStorage implements ChatStorage {
 			}
 			byCursor.set(row.cursor, { ...row });
 		}
+	}
+
+	async deleteMessageLedgerRows(groupId: string, cursors: number[]): Promise<void> {
+		const byCursor = this.messageLedgerRows.get(groupId);
+		if (!byCursor) return;
+		for (const cursor of cursors) byCursor.delete(cursor);
 	}
 
 	async putGroup(group: StoredChatGroupData): Promise<void> {
@@ -881,6 +898,19 @@ class IndexedDbChatStorage implements ChatStorage {
 				reject(transaction.error ?? new Error('IndexedDB transaction failed'));
 			transaction.oncomplete = () => resolve();
 			for (const row of rows) store.put({ ...row });
+		});
+	}
+
+	async deleteMessageLedgerRows(groupId: string, cursors: number[]): Promise<void> {
+		if (cursors.length === 0) return;
+		const db = this.requireDatabase();
+		await new Promise<void>((resolve, reject) => {
+			const transaction = db.transaction([MESSAGE_LEDGER_STORE], 'readwrite');
+			const store = transaction.objectStore(MESSAGE_LEDGER_STORE);
+			transaction.onerror = () =>
+				reject(transaction.error ?? new Error('IndexedDB transaction failed'));
+			transaction.oncomplete = () => resolve();
+			for (const cursor of cursors) store.delete([groupId, cursor]);
 		});
 	}
 

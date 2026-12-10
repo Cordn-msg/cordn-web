@@ -19,6 +19,29 @@ function message(overrides: Partial<StoredChatMessage> = {}): StoredChatMessage 
 }
 
 describe('notification preview selection', () => {
+	test('never selects unknown kinds without an alt summary', () => {
+		expect(
+			selectNotificationPreview(
+				[message({ cursor: 4, kind: 1014, content: '' }), message({ cursor: 5, kind: 1012 })],
+				owner,
+				0
+			)
+		).toBeUndefined();
+		const selected = selectNotificationPreview(
+			[message({ cursor: 4, content: 'real' }), message({ cursor: 5, kind: 1014, content: '' })],
+			owner,
+			0
+		);
+		expect(selected?.last.content).toBe('real');
+		expect(selected?.count).toBe(1);
+		const withAlt = selectNotificationPreview(
+			[message({ cursor: 4, kind: 30023, tags: [['alt', 'Long-form article']] })],
+			owner,
+			0
+		);
+		expect(withAlt?.count).toBe(1);
+	});
+
 	test('picks the newest unread message and counts the rest', () => {
 		const selected = selectNotificationPreview(
 			[

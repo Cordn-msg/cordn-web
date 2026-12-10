@@ -86,6 +86,29 @@ describe('chat group presence unread scans', () => {
 		expect(getUnreadChatGroupMessageCount('presence-own')).toBe(3);
 	});
 
+	test('unknown kinds are neither unread, a mention, nor the preview', () => {
+		seedGroup('presence-unknown', [10]);
+		const group = groups.get('presence-unknown')!;
+		group.messages.push({
+			cursor: 20,
+			createdAt: 20,
+			direction: 'inbound' as const,
+			sender: MEMBER,
+			id: 'presence-unknown-presence',
+			kind: 1014,
+			tags: [['p', MENTIONED]],
+			content: ''
+		});
+		group.lastCursor = 20;
+		expect(getUnreadChatGroupMessageCount('presence-unknown')).toBe(1);
+		expect(getChatGroupSummary('presence-unknown').preview).toBe('message 0');
+		expect(
+			listUnreadChatGroupReferenceTargets('presence-unknown', MENTIONED).map(
+				(target) => target.reference.id
+			)
+		).toEqual(['presence-unknown-0']);
+	});
+
 	test('counts unread messages until the read cursor catches up', () => {
 		seedGroup('presence-g1', [10, 20, 30]);
 		expect(getUnreadChatGroupMessageCount('presence-g1')).toBe(3);
