@@ -736,6 +736,13 @@ const newsReleases: NewsRelease[] = [
 		body: '- 🐛 A video shared from another app — or any video that carries its length in its metadata — sometimes showed up as “🎤 Voice message” in a chat list and in a notification, while playing fine when opened. Photos and videos are now labelled by what they actually are, and only audio gets the voice-message label.'
 	},
 	{
+		id: 'cordn-news-2026-12-10-stranded-history',
+		createdAt: Date.UTC(2026, 11, 10),
+		version: 1,
+		title: 'Old messages that never opened stop nagging you',
+		body: '- 🐛 A chat could keep showing “Some messages use different group keys” forever, once an older message could not be opened on this device — long after the group had moved on and everything new was arriving fine. That notice now lives in the group’s info page, in plain words: some older messages could not be opened here, the rest is up to date.\n- ✨ **Mark as resolved** there clears it for good. Cordn records where the device is now and stops reporting anything at or below that point, so a stale gap cannot come back after a reload.\n- ✨ It is only offered when this is clearly the case: another member’s message opened with the current group keys. A device that may really be behind keeps the repair path instead, since that one is worth acting on.\n- 🔄 The chat header still warns when something could be wrong — a device that may have missed a group change, or a chat with earlier messages still to recover — and a new failure after you resolve the old one raises it again on its own.'
+	},
+	{
 		id: 'cordn-news-2026-12-10-quiet-control-events',
 		createdAt: Date.UTC(2026, 11, 10),
 		version: 1,

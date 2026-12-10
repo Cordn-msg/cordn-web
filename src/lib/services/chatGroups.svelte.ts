@@ -46,7 +46,12 @@ import {
 	type StoredChatSyncIssue
 } from '$lib/services/chatGroupMessages.svelte';
 import { noteStateFingerprint } from '$lib/services/multiDevice';
-import { chatGroupUnopenedCursor, deriveLineCursor } from '$lib/services/chatGroupRecovery';
+import {
+	chatGroupUnopenedCursor,
+	classifyChatGroupUnopened,
+	deriveLineCursor,
+	type ChatGroupUnopenedVerdict
+} from '$lib/services/chatGroupRecovery';
 import { encryptGroupPayloadBase64 } from '$lib/services/chatGroupPayloadCrypto';
 import { deriveMediaKey, hasEncryptedMediaTag } from '$lib/services/chatMediaCrypto';
 import { dropStaleEmojiMediaTags, EMOJI_MEDIA_TAG } from '$lib/chat/emoji';
@@ -166,6 +171,9 @@ export interface StoredChatGroup {
 	/** Earliest cursor whose sealed payload never opened here (durable beyond
 	 *  the 50-issue cap). */
 	firstUnopenedCursor?: number;
+	/** Healed floor: unopenable evidence at or below it was resolved by the
+	 *  reader, so a re-offered old cursor must not re-raise it. */
+	healedCursor?: number;
 	/** Retained per-epoch payload keys (epoch → base64 key): a lagging sender
 	 *  seals under an epoch we already left (report-05 disappearing messages). */
 	formerPayloadKeys?: Record<string, string>;
@@ -437,6 +445,7 @@ function toStoredGroupData(group: StoredChatGroup): StoredChatGroupData {
 		staleMark: group.staleMark,
 		lineCursor: group.lineCursor,
 		firstUnopenedCursor: group.firstUnopenedCursor,
+		healedCursor: group.healedCursor,
 		formerPayloadKeys: group.formerPayloadKeys,
 		commitPoint: group.commitPoint,
 		forkDecision: group.forkDecision,
@@ -532,6 +541,7 @@ function fromStoredGroupData(group: StoredChatGroupData): StoredChatGroup {
 		staleMark: group.staleMark,
 		lineCursor: derivedLineCursor,
 		firstUnopenedCursor: group.firstUnopenedCursor,
+		healedCursor: group.healedCursor,
 		formerPayloadKeys: group.formerPayloadKeys,
 		commitPoint: group.commitPoint,
 		forkDecision: group.forkDecision
@@ -2388,6 +2398,64 @@ export function clearChatGroupSyncIssues(groupId: string): void {
 	const group = getChatGroup(groupId);
 	if (!group || group.syncIssues.length === 0) return;
 	replaceGroup(groupId, { ...group, syncIssues: [] });
+}
+
+/** What this device could not open, and what that evidence means — the single
+ *  source for the header, the info page and the heal gate. */
+export function getChatGroupUnopened(groupId: string): {
+	cursor: number | undefined;
+	verdict: ChatGroupUnopenedVerdict | undefined;
+} {
+	const group = getChatGroup(groupId);
+	if (!group) return { cursor: undefined, verdict: undefined };
+	const cursor = chatGroupUnopenedCursor({
+		firstUnopenedCursor: group.firstUnopenedCursor,
+		dropHorizon: unrecoveredDropHorizon(group),
+		staleMarkCursor: group.staleMark?.cursor
+	});
+	return {
+		cursor,
+		verdict: classifyChatGroupUnopened({
+			poisoned: isChatGroupPoisoned(group),
+			firstUnopenedCursor: cursor,
+			durableFrontier: group.firstUnopenedCursor,
+			adoptedCursor: group.appliedDocument?.cursor,
+			stateBehind: group.staleMark !== undefined || group.skippedSiblingCommit !== undefined,
+			lineCursor: group.lineCursor
+		})
+	};
+}
+
+/**
+ * Heal stranded history: move the mark to the current cursor and retire the
+ * evidence for good, so a failure that happens again from here on re-raises it
+ * on its own.
+ *
+ * Only for `foreign-keys` — another member's message opened at this epoch, so
+ * the group moved on and only the old payloads are stranded. Healing clears the
+ * evidence the send and document-publish gates read, so a device that may be
+ * behind (`behind`, `catch-up`, `poisoned`, or one still waiting on a sibling
+ * Commit) must repair, never heal.
+ */
+export function healChatGroupUnopened(groupId: string): boolean {
+	const group = getChatGroup(groupId);
+	if (
+		!group ||
+		group.skippedSiblingCommit !== undefined ||
+		getChatGroupUnopened(groupId).verdict !== 'foreign-keys'
+	) {
+		return false;
+	}
+	replaceGroup(groupId, {
+		...group,
+		// fetchCursor, never lastCursor: fetchCursor is clamped below a payload
+		// still held for retry after a group-document fast-forward, lastCursor is not.
+		healedCursor: Math.max(group.healedCursor ?? 0, group.fetchCursor),
+		syncIssues: [],
+		staleMark: undefined,
+		firstUnopenedCursor: undefined
+	});
+	return true;
 }
 
 async function applyIncomingChatGroupMessages(

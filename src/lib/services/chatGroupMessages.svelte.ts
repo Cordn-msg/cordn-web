@@ -115,6 +115,10 @@ export interface GroupMessageIngestionTarget {
 	/** Retained per-epoch payload keys (newest-4 epochs, epoch → base64 key):
 	 *  a lagging sender seals under an epoch we already left. */
 	formerPayloadKeys?: Record<string, string>;
+	/** Healed floor: unopenable evidence at or below it was reviewed and
+	 *  resolved, so a re-offered old cursor must neither re-raise it nor hold
+	 *  the stream. */
+	healedCursor?: number;
 }
 
 export interface RawChatGroupMessage {
@@ -902,6 +906,8 @@ export async function ingestChatGroupMessages(params: {
 
 	// The epoch we start from is one a lagging sender may still seal under.
 	group.formerPayloadKeys = await noteFormerPayloadKey(group.formerPayloadKeys, group.state);
+	const isHealed = (cursor: number) =>
+		group.healedCursor !== undefined && cursor <= group.healedCursor;
 
 	for (const message of messages) {
 		const isPendingOperationMessage =
@@ -942,6 +948,11 @@ export async function ingestChatGroupMessages(params: {
 			// retained former-epoch key before calling it unopenable.
 			const former = decryptWithFormerPayloadKeys(group, message.opaqueMessageBase64);
 			if (former === null) {
+				if (isHealed(message.cursor)) {
+					group.fetchCursor = message.cursor;
+					group.lastCursor = Math.max(group.lastCursor, message.cursor);
+					continue;
+				}
 				const detail = errorMessage(error);
 				// Multi-device (§10.6): the seal hides the epoch, so a device behind a
 				// sibling Commit cannot distinguish "ahead of my epoch" from "corrupt"
@@ -1108,6 +1119,11 @@ export async function ingestChatGroupMessages(params: {
 			// start; this gate is the safety net for the mid-session window (sibling
 			// Commits after the gate ran). Poison only when MD is off — no rescue then.
 			if (params.mdActive && epochAhead) {
+				if (isHealed(message.cursor)) {
+					group.fetchCursor = message.cursor;
+					group.lastCursor = Math.max(group.lastCursor, message.cursor);
+					continue;
+				}
 				// Do NOT advance fetchCursor/lastCursor: this message is undecryptable
 				// only because the device is behind a sibling's Commit the session
 				// document owns. Leaving the cursor at the decrypt frontier lets a

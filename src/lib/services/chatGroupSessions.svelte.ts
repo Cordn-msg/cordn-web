@@ -39,6 +39,8 @@ export interface PersistedChatGroupLike {
 	/** Retained per-epoch payload keys (epoch → base64 key): a lagging sender
 	 *  seals under an epoch we already left. */
 	formerPayloadKeys?: Record<string, string>;
+	/** Healed floor for unopenable evidence (see GroupMessageIngestionTarget). */
+	healedCursor?: number;
 }
 
 export interface WorkingChatGroupSession {
@@ -63,6 +65,8 @@ export interface WorkingChatGroupSession {
 	firstUnopenedCursor?: number;
 	/** Retained per-epoch payload keys (see PersistedChatGroupLike). */
 	formerPayloadKeys?: Record<string, string>;
+	/** Healed floor for unopenable evidence (see GroupMessageIngestionTarget). */
+	healedCursor?: number;
 }
 
 export function createWorkingChatGroupSession(
@@ -83,7 +87,8 @@ export function createWorkingChatGroupSession(
 		staleMark: group.staleMark,
 		lineCursor: group.lineCursor,
 		firstUnopenedCursor: group.firstUnopenedCursor,
-		formerPayloadKeys: group.formerPayloadKeys
+		formerPayloadKeys: group.formerPayloadKeys,
+		healedCursor: group.healedCursor
 	};
 }
 
@@ -173,6 +178,7 @@ export function buildPersistedChatGroup<TGroup extends PersistedChatGroupLike>(p
 		lineCursor: params.workingGroup.lineCursor,
 		firstUnopenedCursor: params.workingGroup.firstUnopenedCursor,
 		formerPayloadKeys: params.workingGroup.formerPayloadKeys ?? params.group.formerPayloadKeys,
+		healedCursor: params.workingGroup.healedCursor ?? params.group.healedCursor,
 		// Fork evidence written by ingestion's sibling-skip hook (spec §10 step
 		// 1) — a fresh skip replaces, no skip keeps the previous one (cleared on
 		// document adoption).
