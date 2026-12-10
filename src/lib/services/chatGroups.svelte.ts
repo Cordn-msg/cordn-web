@@ -420,6 +420,73 @@ export async function loadChatGroupMessagesAround(
 	);
 }
 
+/** Per group: the event ids already looked up in storage (found or not) and
+ *  the rows that were found, so a lookup never scans twice for the same id and
+ *  a row the window later evicts can be merged back without a read. */
+const durableIdLookups = new Map<
+	string,
+	{ asked: Set<string>; found: Map<string, StoredChatMessage> }
+>();
+const durableIdLookupsInFlight = new Map<string, Promise<void>>();
+
+/** Pull messages the window does not hold into it by event id — the durable
+ *  fallback behind a quote whose parent, or a permalink whose message, is
+ *  older than the loaded window (docs/long-history.md). Callers pass only the
+ *  ids the window lacks; whatever storage has joins the window, so every
+ *  reader (quote, jump target, annotations) resolves it unchanged.
+ *
+ *  shortcut: storage has no index on `id`, so a lookup scans the group's
+ *  history newest-first until it has found every id asked for — an id that
+ *  isn't there costs the whole history, once per group per session. Add an
+ *  `id` index to the message store if that scan ever shows up in a trace. */
+export async function loadChatGroupMessagesById(
+	groupId: string,
+	ids: readonly string[]
+): Promise<void> {
+	if (ids.length === 0) return;
+	// One scan at a time per group: a second caller waits instead of repeating it.
+	const previous = durableIdLookupsInFlight.get(groupId) ?? Promise.resolve();
+	const run = previous.then(() => lookupChatGroupMessagesById(groupId, ids));
+	durableIdLookupsInFlight.set(
+		groupId,
+		run.catch(() => {})
+	);
+	await run;
+}
+
+async function lookupChatGroupMessagesById(groupId: string, ids: readonly string[]): Promise<void> {
+	const group = getChatGroup(groupId);
+	if (!group) return;
+	const memo = durableIdLookups.get(groupId) ?? { asked: new Set(), found: new Map() };
+	durableIdLookups.set(groupId, memo);
+
+	const wanted = ids.filter((id) => !memo.asked.has(id));
+	if (wanted.length > 0) {
+		const storage = await getChatStorage();
+		const remaining = new Set(wanted);
+		let before: number | undefined;
+		while (remaining.size > 0) {
+			const page = await storage.getGroupMessagesPage(groupId, {
+				before,
+				limit: HISTORY_PAGE_ROWS
+			});
+			if (page.length === 0) break;
+			before = page[0].cursor;
+			for (const message of page) {
+				if (remaining.delete(message.id)) memo.found.set(message.id, message);
+			}
+			if (page.length < HISTORY_PAGE_ROWS) break;
+		}
+		for (const id of wanted) memo.asked.add(id);
+	}
+
+	const rows = ids
+		.map((id) => memo.found.get(id))
+		.filter((message): message is StoredChatMessage => message !== undefined);
+	if (rows.length === 0) return;
+	updateGroupMessagesWindow(groupId, await withLegacyEmojiMediaKey(group, rows));
+}
+
 function toStoredGroupData(group: StoredChatGroup): StoredChatGroupData {
 	// $state.snapshot at the storage boundary: the reactive store hands over
 	// proxies nested in these fields (branch, skippedSiblingCommit, ...), and a
@@ -594,6 +661,10 @@ async function loadGroups(ownerPubkey?: string) {
 	// Group ids can be shared across accounts; a stale signature would let
 	// ensureChatGroupWindow skip a read this owner still needs.
 	ensuredWindowSignatures.clear();
+	// Same reason for the by-id memo: rows found for another owner must not be
+	// merged into this one's window.
+	durableIdLookups.clear();
+	durableIdLookupsInFlight.clear();
 	const storage = await getChatStorage();
 	const normalizedOwner = ownerPubkey ? normalizePubKey(ownerPubkey) : undefined;
 

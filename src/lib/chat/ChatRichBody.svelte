@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { richBodies, defaultRichBody, type RichBodyProps } from '$lib/chat/registry';
-	import { listChatGroupMessages } from '$lib/services/chatGroups.svelte';
+	import {
+		listChatGroupMessages,
+		loadChatGroupMessagesById
+	} from '$lib/services/chatGroups.svelte';
 	import { groupCalendarEvent, loadGroupCalendar } from '$lib/services/chatCalendar.svelte';
 
 	let { groupId, eventId, onNavigate, onJumpToMessage }: RichBodyProps = $props();
@@ -16,7 +19,11 @@
 	const Body = $derived(kind ? (richBodies[kind] ?? defaultRichBody) : null);
 
 	$effect(() => {
-		if (!subject) void loadGroupCalendar(groupId);
+		if (subject) return;
+		void loadGroupCalendar(groupId);
+		// A permalink to a message older than the loaded window opens it from
+		// storage; an id storage does not have stays unavailable.
+		void loadChatGroupMessagesById(groupId, [eventId]);
 	});
 </script>
 

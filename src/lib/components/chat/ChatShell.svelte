@@ -100,6 +100,7 @@
 		listChatGroupMembers,
 		listChatGroupMessages,
 		loadChatGroupMessagesAround,
+		loadChatGroupMessagesById,
 		loadOlderChatGroupMessages
 	} from '$lib/services/chatGroups.svelte';
 	import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
@@ -1429,6 +1430,22 @@
 	$effect(() => {
 		if (!groupId) return;
 		untrack(() => void ensureChatGroupWindow(groupId));
+	});
+
+	// A quote whose parent is older than the loaded window would read as
+	// "Message unavailable" although this device has it: pull the missing
+	// parents in from storage. Ids storage does not have stay unavailable —
+	// the lookup remembers them, so this never rescans for them.
+	$effect(() => {
+		if (!groupId) return;
+		const { byEventId } = messageMaps;
+		const missing = new Set<string>();
+		for (const message of storedMessages) {
+			const reference = getMessageThreadReference(message.tags);
+			if (reference && !byEventId.has(reference.parentId)) missing.add(reference.parentId);
+		}
+		if (missing.size === 0) return;
+		untrack(() => void loadChatGroupMessagesById(groupId, [...missing]));
 	});
 </script>
 
