@@ -8,7 +8,7 @@ import {
 	getMessageEditReference,
 	getMessageReactionReference
 } from '$lib/chat/references';
-import { ChatKinds } from '$lib/chat/kinds';
+import { ChatKinds, getAltText, isKnownKind, isShownMessage } from '$lib/chat/kinds';
 import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
 import { listChatGroupMembers, listChatGroups } from '$lib/services/chatGroups.svelte';
 import { getChatStorage } from '$lib/storage/chatStorage';
@@ -215,6 +215,9 @@ async function scanGroupHistory(
 			}
 			if (deletedIds.has(message.id)) continue;
 			const searchable = editMap.get(message.id) ?? message;
+			// Silent kinds never reach a result, and nothing pends on them: a
+			// reaction to one has no row to jump to.
+			if (!isShownMessage(searchable)) continue;
 
 			const reactionReference = getMessageReactionReference(
 				searchable.kind,
@@ -229,7 +232,8 @@ async function scanGroupHistory(
 					});
 				}
 			} else {
-				const match = findMatchIndex(normalizeSearchText(searchable.content));
+				const text = searchableText(searchable);
+				const match = findMatchIndex(normalizeSearchText(text));
 				if (match) {
 					batch.push({
 						groupId,
@@ -237,7 +241,7 @@ async function scanGroupHistory(
 						messageKey: `${searchable.id}:${searchable.cursor}`,
 						createdAt: searchable.createdAt,
 						sender: searchable.sender,
-						snippet: createSnippet(searchable.content, match.index, match.queryLen)
+						snippet: createSnippet(text, match.index, match.queryLen)
 					});
 				}
 			}
@@ -254,7 +258,7 @@ async function scanGroupHistory(
 						messageKey: `${searchable.id}:${searchable.cursor}`,
 						createdAt: reaction.createdAt,
 						sender: reaction.sender,
-						snippet: `Reaction ${text} to: ${createSnippet(searchable.content, 0, 0)}`
+						snippet: `Reaction ${text} to: ${createSnippet(searchableText(searchable), 0, 0)}`
 					});
 				}
 			}
@@ -311,19 +315,26 @@ function matchSearchableMessage(
 			messageKey: `${targetMessage.id}:${targetMessage.cursor}`,
 			createdAt: message.createdAt,
 			sender: message.sender,
-			snippet: `Reaction ${reactionReference.reaction} to: ${createSnippet(targetMessage.content, 0, 0)}`
+			snippet: `Reaction ${reactionReference.reaction} to: ${createSnippet(searchableText(targetMessage), 0, 0)}`
 		};
 	}
 
-	const match = findMatchIndex(normalizeSearchText(message.content));
+	const text = searchableText(message);
+	const match = findMatchIndex(normalizeSearchText(text));
 	if (!match) return null;
 
 	return {
 		messageKey: `${message.id}:${message.cursor}`,
 		createdAt: message.createdAt,
 		sender: message.sender,
-		snippet: createSnippet(message.content, match.index, match.queryLen)
+		snippet: createSnippet(text, match.index, match.queryLen)
 	};
+}
+
+/** The text a message is searched and quoted by: its content, or — for an
+ *  unknown kind, whose content may not be text — its NIP-31 `alt` summary. */
+function searchableText(message: StoredChatMessage): string {
+	return isKnownKind(message.kind) ? message.content : (getAltText(message.tags) ?? '');
 }
 
 function getSearchableMessages(messages: StoredChatMessage[]): StoredChatMessage[] {
@@ -331,6 +342,7 @@ function getSearchableMessages(messages: StoredChatMessage[]): StoredChatMessage
 	return messages
 		.filter((message) => message.kind !== ChatKinds.Deletion && message.kind !== ChatKinds.Edit)
 		.filter((message) => !deletedIds.has(message.id))
+		.filter((message) => isShownMessage(message))
 		.map((message) => editMap.get(message.id) ?? message);
 }
 
