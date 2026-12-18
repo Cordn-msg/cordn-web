@@ -68,8 +68,21 @@
 	let keywordQuery = $state('');
 	let highlightedKeywordIndex = $state(0);
 	let profileNames: string[] = $state([]);
+	// The off-canvas drawer keeps this component mounted on mobile; only render
+	// (and subscribe to) the list while it is visible — desktop is always shown.
+	let isDesktop = $state(browser && matchMedia('(min-width: 768px)').matches);
+	$effect(() => {
+		if (!browser) return;
+		const query = matchMedia('(min-width: 768px)');
+		const update = () => (isDesktop = query.matches);
+		update();
+		query.addEventListener('change', update);
+		return () => query.removeEventListener('change', update);
+	});
+	const showList = $derived($mobileSidebarOpen || isDesktop);
 	const groupProfileHints = useProfileHints(
 		() => {
+			if (!showList) return [];
 			const activePubkey = $activeAccount ? normalizePubKey($activeAccount.pubkey) : '';
 			return [
 				...new Set(
@@ -439,77 +452,79 @@
 		</div>
 	{/if}
 
-	<nav
-		class="no-scrollbar flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto pb-4"
-	>
-		<!-- Inside the scroller: the strip rides away with the list instead of
-		     resizing the viewport (which shifted the list under the finger). -->
-		{#if !collapsed && !isSearching}
-			<ChatFolderTabs />
-		{/if}
-		{#if isSearching && !collapsed}
-			<ChatSearchResults
-				results={searchResults}
-				query={debouncedSearchQuery.trim()}
-				onSelectPerson={navigateToPerson}
-				onSelectGroup={navigateToGroup}
-				onSelectMessage={(result) => navigateToMessage(result.groupId, result.messageKey)}
-			/>
-		{:else if folderSelection === 'all' && allChats.length === 0 && pendingJoins.length === 0 && !collapsed}
-			<div
-				class="rounded-xl border border-dashed border-border px-3 py-4 text-sm text-muted-foreground"
-			>
-				No chats yet. Start a new conversation.
-			</div>
-		{:else if chats.length === 0 && (folderSelection !== 'all' || pendingJoins.length === 0) && !collapsed}
-			<div
-				class="rounded-xl border border-dashed border-border px-3 py-4 text-sm text-muted-foreground"
-			>
-				No chats in this filter.
-			</div>
-		{:else}
-			{#if folderSelection === 'all' && pendingJoins.length > 0}
-				<div class="mb-1 space-y-1">
-					{#each pendingJoins as entry (entry.gid)}
-						<PendingJoinListItem
-							{entry}
+	{#if showList}
+		<nav
+			class="no-scrollbar flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto pb-4"
+		>
+			<!-- Inside the scroller: the strip rides away with the list instead of
+			     resizing the viewport (which shifted the list under the finger). -->
+			{#if !collapsed && !isSearching}
+				<ChatFolderTabs />
+			{/if}
+			{#if isSearching && !collapsed}
+				<ChatSearchResults
+					results={searchResults}
+					query={debouncedSearchQuery.trim()}
+					onSelectPerson={navigateToPerson}
+					onSelectGroup={navigateToGroup}
+					onSelectMessage={(result) => navigateToMessage(result.groupId, result.messageKey)}
+				/>
+			{:else if folderSelection === 'all' && allChats.length === 0 && pendingJoins.length === 0 && !collapsed}
+				<div
+					class="rounded-xl border border-dashed border-border px-3 py-4 text-sm text-muted-foreground"
+				>
+					No chats yet. Start a new conversation.
+				</div>
+			{:else if chats.length === 0 && (folderSelection !== 'all' || pendingJoins.length === 0) && !collapsed}
+				<div
+					class="rounded-xl border border-dashed border-border px-3 py-4 text-sm text-muted-foreground"
+				>
+					No chats in this filter.
+				</div>
+			{:else}
+				{#if folderSelection === 'all' && pendingJoins.length > 0}
+					<div class="mb-1 space-y-1">
+						{#each pendingJoins as entry (entry.gid)}
+							<PendingJoinListItem
+								{entry}
+								{collapsed}
+								variant="sidebar"
+								onclick={closeMobileSidebar}
+								onremove={() => removeSentJoinRequest(entry.gid)}
+							/>
+						{/each}
+					</div>
+				{/if}
+				<div class="space-y-1">
+					{#each chats as chat (chat.id)}
+						{@const summary = getChatSummary(chat.id)}
+						<ChatGroupListItem
+							group={chat}
+							href={resolve('/chat/[id]', { id: groupRouteId(chat.id) })}
+							preview={summary.preview}
+							unreadCount={summary.unreadCount}
+							unreadReferenceCount={summary.unreadReferenceCount}
 							{collapsed}
 							variant="sidebar"
+							active={isGroupActive(chat.id)}
 							onclick={closeMobileSidebar}
-							onremove={() => removeSentJoinRequest(entry.gid)}
+							profileHints={groupProfileHints}
 						/>
 					{/each}
 				</div>
 			{/if}
-			<div class="space-y-1">
-				{#each chats as chat (chat.id)}
-					{@const summary = getChatSummary(chat.id)}
-					<ChatGroupListItem
-						group={chat}
-						href={resolve('/chat/[id]', { id: groupRouteId(chat.id) })}
-						preview={summary.preview}
-						unreadCount={summary.unreadCount}
-						unreadReferenceCount={summary.unreadReferenceCount}
-						{collapsed}
-						variant="sidebar"
-						active={isGroupActive(chat.id)}
-						onclick={closeMobileSidebar}
-						profileHints={groupProfileHints}
-					/>
-				{/each}
-			</div>
-		{/if}
-		{#if !(isSearching && !collapsed) && folderSelection === 'all'}
-			<NewsListItem
-				href={resolve('/chat/news')}
-				variant="sidebar"
-				{collapsed}
-				unreadCount={newsUnreadCount}
-				active={isActive(resolve('/chat/news'))}
-				onclick={closeMobileSidebar}
-			/>
-		{/if}
-	</nav>
+			{#if !(isSearching && !collapsed) && folderSelection === 'all'}
+				<NewsListItem
+					href={resolve('/chat/news')}
+					variant="sidebar"
+					{collapsed}
+					unreadCount={newsUnreadCount}
+					active={isActive(resolve('/chat/news'))}
+					onclick={closeMobileSidebar}
+				/>
+			{/if}
+		</nav>
+	{/if}
 
 	<div class="mt-auto flex flex-col gap-2 border-t border-border pt-4">
 		{#if $activeAccount}
