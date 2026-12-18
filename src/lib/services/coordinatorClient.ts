@@ -135,6 +135,75 @@ class ConfiguredRelayPool extends ApplesauceRelayPool {
 	}
 }
 
+/**
+ * Ping cadence 30s (default 120s) so an ambient zombie socket — half-dead after a
+ * network switch or NAT timeout, with no lifecycle event — is detected and rebuilt
+ * within ~32s instead of ~140s. Probe budget 2.5s (default 20s) keeps
+ * attention-triggered probes snappy.
+ */
+const POOL_OPTIONS: ApplesauceRelayPoolOptions = {
+	pingFrequencyMs: 30_000,
+	pingTimeoutMs: 2_500
+};
+
+type SharedPool = { pool: ConfiguredRelayPool; refs: number };
+
+/** Keyed by sharing scope + relay set — see acquirePool. */
+const sharedPools = new Map<string, SharedPool>();
+
+/**
+ * Sockets belong to a relay set, not to a coordinator: coordinators on the same
+ * relays each opened their own (one account with five coordinators opened 23
+ * sockets at boot). Inside one scope — never across accounts, whose sockets must
+ * not outlive an account switch — the pool is shared and reference-counted, and
+ * the last client to disconnect closes it.
+ */
+function acquirePool(
+	socketUrls: string[],
+	configuredUrls: readonly string[],
+	scope: string
+): { pool: ConfiguredRelayPool; key: string } {
+	const key = `${scope}\n${JSON.stringify([socketUrls, configuredUrls])}`;
+	const existing = sharedPools.get(key);
+	if (existing) {
+		existing.refs += 1;
+		return { pool: existing.pool, key };
+	}
+	const pool = new ConfiguredRelayPool(socketUrls, configuredUrls, POOL_OPTIONS);
+	sharedPools.set(key, { pool, refs: 1 });
+	return { pool, key };
+}
+
+function releasePool(key: string): Promise<void> {
+	const entry = sharedPools.get(key);
+	if (!entry) return Promise.resolve();
+	entry.refs -= 1;
+	if (entry.refs > 0) return Promise.resolve();
+	sharedPools.delete(key);
+	return entry.pool.disconnect();
+}
+
+/**
+ * One client's view of a shared pool. The SDK's transport `close()` disconnects
+ * its handler, and its publishes retry until the *pool* aborts — so a handle must
+ * turn `disconnect()` into a no-op and bind its publishes to this client's own
+ * lifecycle (the client's abort is what stops them).
+ */
+function createPoolHandle(pool: ConfiguredRelayPool, signal: AbortSignal): RelayHandler {
+	type PublishOptions = Parameters<ApplesauceRelayPool['publish']>[1];
+	return new Proxy(pool, {
+		get: (target, property) => {
+			if (property === 'disconnect') return () => Promise.resolve();
+			if (property === 'publish') {
+				return (event: unknown, options?: PublishOptions) =>
+					target.publish(event as never, { ...options, abortSignal: signal });
+			}
+			const value = Reflect.get(target, property);
+			return typeof value === 'function' ? value.bind(target) : value;
+		}
+	}) as ApplesauceRelayPool;
+}
+
 export class cordnClient implements coordinatorClient {
 	private stableClient: Client | null = null;
 	private stableTransport: NostrClientTransport | null = null;
@@ -146,6 +215,8 @@ export class cordnClient implements coordinatorClient {
 	private readonly onServerInfo?: (info: CoordinatorServerInfo) => void;
 	/** The relay pool backing this client's transports (disconnected on close). */
 	private readonly relayHandler: RelayHandler;
+	/** Set when this client's sockets come from a shared pool (see acquirePool). */
+	private readonly sharedPoolKey?: string;
 	/**
 	 * The concrete pool when one backs this client (default construction), typed
 	 * for the public `probe()` liveness API (SDK 0.14.0+). Undefined only when a
@@ -181,6 +252,9 @@ export class cordnClient implements coordinatorClient {
 			relays?: string[];
 			/** Injected handlers are owned by this client, never shared with another client. */
 			relayHandler?: RelayHandler;
+			/** Share sockets with this scope's other clients on the same relays (see
+			 * acquirePool); omit for a client that must own its sockets outright. */
+			relayPoolScope?: string;
 			onHealth?: (signal: CoordinatorHealthSignal) => void;
 			onServerInfo?: (info: CoordinatorServerInfo) => void;
 			/** Fired once after the transport starts, with the final operational
@@ -220,16 +294,16 @@ export class cordnClient implements coordinatorClient {
 		const connectableRelays = relays.filter(isRelayReachableHere);
 		// Client replacement must replace sockets AND cancel old publishers.
 		// Only this client's stable/ephemeral transports share the pool.
-		// Ping cadence 30s (default 120s) so an ambient zombie socket — half-dead
-		// after a network switch or NAT timeout, with no lifecycle event — is
-		// detected and rebuilt within ~32s instead of ~140s. Probe budget 2.5s
-		// (default 20s) keeps attention-triggered probes snappy.
+		const shared =
+			!options.relayHandler && options.relayPoolScope && relays.length > 0
+				? acquirePool(connectableRelays, relays, options.relayPoolScope)
+				: undefined;
+		this.sharedPoolKey = shared?.key;
 		const relayHandler =
 			options.relayHandler ??
-			new ConfiguredRelayPool(connectableRelays, relays, {
-				pingFrequencyMs: 30_000,
-				pingTimeoutMs: 2_500
-			});
+			(shared
+				? createPoolHandle(shared.pool, this.lifecycle.signal)
+				: new ConfiguredRelayPool(connectableRelays, relays, POOL_OPTIONS));
 		this.relayHandler = relayHandler;
 		this.pool = relayHandler instanceof ApplesauceRelayPool ? relayHandler : undefined;
 		const { signer: providedSigner, onHealth, onServerInfo, onRelaysResolved, ...rest } = options;
@@ -354,7 +428,8 @@ export class cordnClient implements coordinatorClient {
 		this.lifecycle.abort(new Error('Connection closed'));
 		this.streamStarts.clear();
 		this.disconnectPromise = Promise.allSettled([
-			this.relayHandler.disconnect(),
+			// A shared pool outlives this client until the last holder releases it.
+			this.sharedPoolKey ? releasePool(this.sharedPoolKey) : this.relayHandler.disconnect(),
 			this.stableTransport?.close(),
 			this.ephemeralTransport.close()
 		]).then(() => undefined);

@@ -57,7 +57,11 @@ function resolveCoordinatorTarget(coordinatorKey: string): CoordinatorTarget {
 class AccountCoordinatorClientRegistry {
 	private readonly clients = new Map<string, cordnClient>();
 
-	constructor(private readonly signer: NostrSigner) {}
+	constructor(
+		private readonly signer: NostrSigner,
+		/** Scope for shared relay sockets — this account's clients only. */
+		private readonly poolScope: string
+	) {}
 
 	private createClient(coordinatorKey: string): cordnClient {
 		const target = resolveCoordinatorTarget(coordinatorKey);
@@ -73,6 +77,7 @@ class AccountCoordinatorClientRegistry {
 			signer: this.signer,
 			serverPubkey,
 			relays: target.relays,
+			relayPoolScope: this.poolScope,
 			// Persist the SDK-resolved relay set for relay-less coordinators
 			// (fill-if-empty) so every later client — this session included — takes
 			// the configured path instead of re-paying discovery.
@@ -183,7 +188,7 @@ function getAccountCoordinatorClientRegistry(account: IAccount): AccountCoordina
 	const registryKey = getAccountRegistryKey(account);
 	let registry = accountClientRegistries.get(registryKey);
 	if (!registry) {
-		registry = new AccountCoordinatorClientRegistry(account.signer);
+		registry = new AccountCoordinatorClientRegistry(account.signer, registryKey);
 		accountClientRegistries.set(registryKey, registry);
 	}
 	return registry;
@@ -404,13 +409,13 @@ export async function probeCoordinatorClientPools(reason: string): Promise<void>
 		reason,
 		coordinators: registry.coordinatorKeys().length
 	});
-	await Promise.allSettled(
-		registry.coordinatorKeys().map(async (coordinatorKey) => {
-			const client = registry.peekClient(coordinatorKey);
-			if (!client || client.isClosed || !client.pool) return;
-			await client.pool.probe();
-		})
-	);
+	// Clients on the same relays share one pool, so probe each pool once.
+	const pools = new Set<NonNullable<cordnClient['pool']>>();
+	for (const coordinatorKey of registry.coordinatorKeys()) {
+		const client = registry.peekClient(coordinatorKey);
+		if (client && !client.isClosed && client.pool) pools.add(client.pool);
+	}
+	await Promise.allSettled([...pools].map((pool) => pool.probe()));
 }
 
 export function isTransientCoordinatorError(error: unknown): boolean {
