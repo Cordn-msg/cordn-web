@@ -4,13 +4,18 @@
 	// worker and its hidden preview can post rich, name-carrying notifications (roadmap §4.4).
 	// Profile data is reactive-only in this app, so the sync must live in a component (where
 	// `useProfileHints` works), not in the service layer.
-	import { syncGroupMeta } from '$lib/services/nativeBridge';
+	import { isNativePlatform, syncGroupMeta } from '$lib/services/nativeBridge';
 	import { listChatGroups, listChatGroupMembers } from '$lib/services/chatGroups.svelte';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
 	import { useProfileHints } from '$lib/services/useProfileHints.svelte';
 	import { metadataRelays } from '$lib/services/relay-pool';
 	import { normalizePubKey } from '$lib/utils';
-	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+	import {
+		loadSentGroupMeta,
+		saveSentGroupMeta,
+		SENT_GROUP_META_TTL_MS,
+		type SentGroupMeta
+	} from '$lib/services/nativeGroupMetaSent';
 	import {
 		getChatGroupDisplayTitle,
 		getChatGroupNotificationIcon,
@@ -25,7 +30,7 @@
 	// One profile-hint subscription over the union of every group's members.
 	const allMemberPubkeys = $derived.by(() => {
 		const active = activePubkey ? normalizePubKey(activePubkey) : '';
-		const set = new SvelteSet<string>();
+		const set = new Set<string>();
 		for (const g of groups) {
 			for (const m of listChatGroupMembers(g.id)) {
 				const p = normalizePubKey(m.stablePubkey);
@@ -37,14 +42,21 @@
 
 	const profileHints = useProfileHints(() => allMemberPubkeys, { relays: metadataRelays });
 
-	// Bridge-call dedup: skip a group whose (title, iconSignature) hasn't changed since last push.
-	const lastSent = new SvelteMap<string, string>();
+	// Bridge-call dedup: skip a group whose (title, icon source, member labels) hasn't
+	// changed since the last push — across launches too, otherwise every cold start
+	// re-rasterizes and re-pushes every group (see nativeGroupMetaSent).
+	const lastSent = new Map<string, SentGroupMeta>();
 	// Account the dedup map belongs to. The native row's cached title/icon/names are
 	// cleared when the account changes (BackgroundStore.seedGroups) and wiped by
 	// "log out and clean data", so the map must not suppress the re-send that refills them.
 	let syncedOwner = '';
-	// Rasterization cache keyed by icon source (URL/data-URL) — avoids re-fetching image URLs.
-	const iconBytesBySrc = new SvelteMap<string, string | null>();
+	// Owner whose persisted signatures were restored. Only the account this component
+	// first sees may restore them: switching accounts reseeds the native table and drops
+	// the other account's rows, so an earlier push proves nothing about what is cached.
+	let restoredOwner = '';
+	// Rasterization cache keyed by icon source (URL/data-URL) — avoids re-fetching image URLs
+	// within a session; across launches the dedup map above skips the rasterization entirely.
+	const iconBytesBySrc = new Map<string, string | null>();
 
 	/**
 	 * Reactive dependency: a compact string that changes whenever ANY input the icon/title
@@ -96,6 +108,10 @@
 		if (owner !== syncedOwner) {
 			syncedOwner = owner;
 			lastSent.clear();
+			if (owner && !restoredOwner) {
+				restoredOwner = owner;
+				for (const [gid, entry] of loadSentGroupMeta(owner)) lastSent.set(gid, entry);
+			}
 		}
 		// Debounce: collapse a burst of profile re-emits into one sync pass.
 		const t = setTimeout(() => void flush(), 400);
@@ -104,6 +120,9 @@
 
 	async function flush() {
 		const owner = activePubkey ?? '';
+		// Nothing to keep in sync off the native shell — and nothing to rasterize.
+		if (!isNativePlatform()) return;
+		let pushed = false;
 		for (const g of groups) {
 			const memberPubkeys = listChatGroupMembers(g.id)
 				.map((m) => normalizePubKey(m.stablePubkey))
@@ -119,14 +138,6 @@
 				memberPubkeys,
 				profileHints
 			});
-			let iconBytes: string | null = null;
-			if (src) {
-				iconBytes = iconBytesBySrc.get(src) ?? null;
-				if (!iconBytesBySrc.has(src)) {
-					iconBytes = await renderNotificationIconFromSrc(src);
-					iconBytesBySrc.set(src, iconBytes);
-				}
-			}
 			// Resolved labels for the background preview's sender names: petname → profile,
 			// with nothing for a member we know no name for (never an npub). Replaced
 			// wholesale on every sync so departed members and cleared petnames drop out.
@@ -135,13 +146,33 @@
 				const label = profileDisplayLabel(profileHints[pubkey], pubkey);
 				if (label) displayNames[pubkey] = label;
 			}
+			// Signature is built from the icon *source*, not its rasterized bytes, so an
+			// unchanged group is skipped before any fetch/encode happens.
+			const sig = `${title}::${src ?? ''}::${JSON.stringify(displayNames)}`;
+			const sent = lastSent.get(g.id);
+			if (sent && sent.sig === sig && Date.now() - sent.at < SENT_GROUP_META_TTL_MS) continue;
+			let iconBytes: string | null = null;
+			if (src) {
+				iconBytes = iconBytesBySrc.get(src) ?? null;
+				if (!iconBytesBySrc.has(src)) {
+					iconBytes = await renderNotificationIconFromSrc(src);
+					iconBytesBySrc.set(src, iconBytes);
+				}
+			}
 			// Rasterizing the icon above can straddle an account switch: these labels and
 			// title were resolved for [owner] and must never land on another account's row.
 			if ((activePubkey ?? '') !== owner) return;
-			const sig = `${title}::${iconBytes ? iconBytes.length + ':' + iconBytes.slice(0, 24) : ''}::${JSON.stringify(displayNames)}`;
-			if (lastSent.get(g.id) === sig) continue;
-			lastSent.set(g.id, sig);
+			lastSent.set(g.id, { sig, at: Date.now() });
+			pushed = true;
 			void syncGroupMeta(g.id, title, iconBytes, displayNames);
+		}
+		// Persist once per pass, pruned to the groups that still exist so the key stays small.
+		// Re-check the owner: a switch during the last rasterization swapped [lastSent], and
+		// another account's entries must never land under this account's key.
+		if (pushed && (activePubkey ?? '') === owner) {
+			const alive = new Set(groups.map((g) => g.id));
+			for (const gid of [...lastSent.keys()]) if (!alive.has(gid)) lastSent.delete(gid);
+			saveSentGroupMeta(owner, lastSent);
 		}
 	}
 </script>

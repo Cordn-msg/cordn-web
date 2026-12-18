@@ -57,6 +57,7 @@ import { isAppOrigin } from '$lib/utils/appOrigin';
 // from `$lib/services/nativeShims` directly.
 export { isNativePlatform } from '$lib/services/nativeShims';
 import { isNativePlatform } from '$lib/services/nativeShims';
+import { markNativeSeededAccount } from '$lib/services/nativeGroupMetaSent';
 
 let initialized = false;
 
@@ -823,6 +824,9 @@ export async function seedBackground(): Promise<void> {
 		// account's groups under the OLD pubkey — the next transition re-seeds.
 		if (manager.active?.pubkey !== accountPubkey) return;
 		await CordnBackground.seed({ accountPubkey, groups: gatherPollGroups() });
+		// A seed for a different account drops the rows cached for the previous one;
+		// the remembered "already pushed" signatures must follow that.
+		markNativeSeededAccount(accountPubkey);
 	} catch {
 		// best-effort — a missed seed self-corrects on the next transition
 	}
