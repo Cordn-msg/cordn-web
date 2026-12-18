@@ -780,8 +780,8 @@ export async function syncGroupMeta(
 	title: string | undefined,
 	iconBytes: string | null,
 	displayNames: Record<string, string>
-): Promise<void> {
-	if (!isNativePlatform()) return;
+): Promise<boolean> {
+	if (!isNativePlatform()) return false;
 	try {
 		await CordnBackground.upsertGroupMeta({
 			gid,
@@ -789,8 +789,10 @@ export async function syncGroupMeta(
 			iconBytes: iconBytes ?? undefined,
 			displayNames
 		});
+		return true;
 	} catch {
 		// best-effort — a missed sync self-corrects on the next change
+		return false;
 	}
 }
 

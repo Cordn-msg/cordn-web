@@ -53,7 +53,11 @@ export function saveSentGroupMeta(ownerPubkey: string, sent: Map<string, SentGro
 
 export function deleteSentGroupMetaForOwner(ownerPubkey: string): void {
 	if (!browser) return;
-	localStorage.removeItem(storageKey(ownerPubkey));
+	try {
+		localStorage.removeItem(storageKey(ownerPubkey));
+	} catch {
+		// storage unavailable — nothing to remove
+	}
 }
 
 const SEEDED_ACCOUNT_KEY = 'cordn-native-seed-account';

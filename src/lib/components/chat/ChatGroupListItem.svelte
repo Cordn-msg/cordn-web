@@ -109,6 +109,7 @@
 	const callLive = $derived(liveCallCard(groupCallCards(group.id)) !== null);
 	// Freeze the id so only the group's call-row signature can trigger a read;
 	// a parent re-render (group list rewrite, ledger bump) must not re-read IDB.
+	// Every caller keys its rows by group id, so the frozen id stays correct.
 	const callGroupId = untrack(() => group.id);
 	let loadedCallSignature: string | undefined;
 	$effect(() => {

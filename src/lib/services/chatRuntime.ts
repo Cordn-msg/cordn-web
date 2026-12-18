@@ -409,13 +409,20 @@ export async function probeCoordinatorClientPools(reason: string): Promise<void>
 		reason,
 		coordinators: registry.coordinatorKeys().length
 	});
-	// Clients on the same relays share one pool, so probe each pool once.
-	const pools = new Set<NonNullable<cordnClient['pool']>>();
+	// Clients on the same relays share one pool, so probe each pool once. Each client
+	// holds its own handle, so the shared key (or the client itself, when unshared)
+	// is what identifies the pool.
+	const probed = new Set<unknown>();
+	const probes: Promise<unknown>[] = [];
 	for (const coordinatorKey of registry.coordinatorKeys()) {
 		const client = registry.peekClient(coordinatorKey);
-		if (client && !client.isClosed && client.pool) pools.add(client.pool);
+		if (!client || client.isClosed || !client.pool) continue;
+		const key = client.relayPoolKey ?? client;
+		if (probed.has(key)) continue;
+		probed.add(key);
+		probes.push(client.pool.probe());
 	}
-	await Promise.allSettled([...pools].map((pool) => pool.probe()));
+	await Promise.allSettled(probes);
 }
 
 export function isTransientCoordinatorError(error: unknown): boolean {

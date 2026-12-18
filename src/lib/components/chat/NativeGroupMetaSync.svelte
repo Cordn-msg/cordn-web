@@ -50,10 +50,10 @@
 	// cleared when the account changes (BackgroundStore.seedGroups) and wiped by
 	// "log out and clean data", so the map must not suppress the re-send that refills them.
 	let syncedOwner = '';
-	// Owner whose persisted signatures were restored. Only the account this component
-	// first sees may restore them: switching accounts reseeds the native table and drops
-	// the other account's rows, so an earlier push proves nothing about what is cached.
-	let restoredOwner = '';
+	// Only the account this component first sees may restore persisted signatures:
+	// switching accounts reseeds the native table and drops the other account's rows,
+	// so an earlier push proves nothing about what is cached.
+	let restored = false;
 	// Rasterization cache keyed by icon source (URL/data-URL) — avoids re-fetching image URLs
 	// within a session; across launches the dedup map above skips the rasterization entirely.
 	const iconBytesBySrc = new Map<string, string | null>();
@@ -108,8 +108,8 @@
 		if (owner !== syncedOwner) {
 			syncedOwner = owner;
 			lastSent.clear();
-			if (owner && !restoredOwner) {
-				restoredOwner = owner;
+			if (owner && !restored) {
+				restored = true;
 				for (const [gid, entry] of loadSentGroupMeta(owner)) lastSent.set(gid, entry);
 			}
 		}
@@ -123,6 +123,7 @@
 		// Nothing to keep in sync off the native shell — and nothing to rasterize.
 		if (!isNativePlatform()) return;
 		let pushed = false;
+		const pushes: Promise<void>[] = [];
 		for (const g of groups) {
 			const memberPubkeys = listChatGroupMembers(g.id)
 				.map((m) => normalizePubKey(m.stablePubkey))
@@ -162,13 +163,22 @@
 			// Rasterizing the icon above can straddle an account switch: these labels and
 			// title were resolved for [owner] and must never land on another account's row.
 			if ((activePubkey ?? '') !== owner) return;
-			lastSent.set(g.id, { sig, at: Date.now() });
-			pushed = true;
-			void syncGroupMeta(g.id, title, iconBytes, displayNames);
+			pushes.push(
+				syncGroupMeta(g.id, title, iconBytes, displayNames).then((ok) => {
+					// Remember only a push the phone actually accepted, and only when the icon
+					// rasterized: a failed send or icon would otherwise be skipped for the TTL.
+					if (!ok || (src && !iconBytes)) return;
+					// The await can straddle another account switch — never write into its map.
+					if ((activePubkey ?? '') !== owner) return;
+					lastSent.set(g.id, { sig, at: Date.now() });
+					pushed = true;
+				})
+			);
 		}
+		await Promise.all(pushes);
 		// Persist once per pass, pruned to the groups that still exist so the key stays small.
-		// Re-check the owner: a switch during the last rasterization swapped [lastSent], and
-		// another account's entries must never land under this account's key.
+		// Re-check the owner: a switch during the pushes swapped [lastSent], and another
+		// account's entries must never land under this account's key.
 		if (pushed && (activePubkey ?? '') === owner) {
 			const alive = new Set(groups.map((g) => g.id));
 			for (const gid of [...lastSent.keys()]) if (!alive.has(gid)) lastSent.delete(gid);

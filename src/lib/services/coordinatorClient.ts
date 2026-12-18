@@ -215,8 +215,9 @@ export class cordnClient implements coordinatorClient {
 	private readonly onServerInfo?: (info: CoordinatorServerInfo) => void;
 	/** The relay pool backing this client's transports (disconnected on close). */
 	private readonly relayHandler: RelayHandler;
-	/** Set when this client's sockets come from a shared pool (see acquirePool). */
-	private readonly sharedPoolKey?: string;
+	/** Key of the shared pool backing this client (see acquirePool); callers compare it
+	 * to tell when two clients are on the same sockets. Undefined when not shared. */
+	readonly relayPoolKey?: string;
 	/**
 	 * The concrete pool when one backs this client (default construction), typed
 	 * for the public `probe()` liveness API (SDK 0.14.0+). Undefined only when a
@@ -298,7 +299,7 @@ export class cordnClient implements coordinatorClient {
 			!options.relayHandler && options.relayPoolScope && relays.length > 0
 				? acquirePool(connectableRelays, relays, options.relayPoolScope)
 				: undefined;
-		this.sharedPoolKey = shared?.key;
+		this.relayPoolKey = shared?.key;
 		const relayHandler =
 			options.relayHandler ??
 			(shared
@@ -429,7 +430,7 @@ export class cordnClient implements coordinatorClient {
 		this.streamStarts.clear();
 		this.disconnectPromise = Promise.allSettled([
 			// A shared pool outlives this client until the last holder releases it.
-			this.sharedPoolKey ? releasePool(this.sharedPoolKey) : this.relayHandler.disconnect(),
+			this.relayPoolKey ? releasePool(this.relayPoolKey) : this.relayHandler.disconnect(),
 			this.stableTransport?.close(),
 			this.ephemeralTransport.close()
 		]).then(() => undefined);
