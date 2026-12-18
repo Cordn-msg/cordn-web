@@ -21,6 +21,8 @@
 	import { Button } from '$lib/components/ui/button';
 	import { Spinner } from '$lib/components/ui/spinner';
 	import { resolve } from '$app/paths';
+	import { createVirtualizer } from '@tanstack/svelte-virtual';
+	import { onMount, tick, untrack } from 'svelte';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
 	import { DEFAULT_CHAT_COORDINATOR_PUBKEY } from '$lib/constants/chat';
 	import { migrationBannerStore } from '$lib/services/migrationBanner.svelte';
@@ -146,6 +148,103 @@
 		storageDisclaimerDismissed = true;
 	}
 	const hasGroups = $derived.by(() => groups.length > 0);
+
+	// The feed is virtualized: mounted in full, ~95 rows × ~117 nodes each put
+	// ~16k nodes on chat home while ~10 rows fit the screen. Rows are uniform
+	// (measured 92px + 12px gap) and re-measured anyway, so a wrong guess
+	// self-corrects instead of drifting.
+	const FEED_ROW_HEIGHT = 104;
+	const FEED_OVERSCAN = 6;
+	let feedScroller = $state<HTMLDivElement | null>(null);
+	let feedList = $state<HTMLDivElement | null>(null);
+	/** Feed start inside the scroller — the content above it (tabs, pending joins,
+	 * callouts) lives in the same scroll container. */
+	let feedOffset = $state(0);
+	let feedMounted = $state(false);
+
+	function feedRowKey(index: number): string | number {
+		const row = feedRows[index];
+		if (!row) return index;
+		return row.kind === 'news' ? 'news' : row.group.id;
+	}
+
+	const feedVirtualizer = createVirtualizer<HTMLDivElement, HTMLDivElement>({
+		count: 0,
+		getScrollElement: () => feedScroller,
+		estimateSize: () => FEED_ROW_HEIGHT,
+		overscan: FEED_OVERSCAN,
+		getItemKey: (index) => feedRowKey(index)
+	});
+
+	const feedVirtualItems = $derived($feedVirtualizer.getVirtualItems());
+	/** getTotalSize() counts the scroll margin, which this wrapper must not claim. */
+	const feedHeight = $derived($feedVirtualizer.getTotalSize() - feedOffset);
+
+	function applyFeedVirtualizerOptions(count: number, offset: number) {
+		untrack(() => {
+			$feedVirtualizer.setOptions({
+				count,
+				scrollMargin: offset,
+				getScrollElement: () => feedScroller,
+				getItemKey: (index) => feedRowKey(index)
+			});
+		});
+	}
+
+	function measureFeedOffset() {
+		if (!feedScroller || !feedList) return 0;
+		return (
+			feedList.getBoundingClientRect().top -
+			feedScroller.getBoundingClientRect().top +
+			feedScroller.scrollTop
+		);
+	}
+
+	function resyncFeed() {
+		const offset = measureFeedOffset();
+		feedOffset = offset;
+		applyFeedVirtualizerOptions(feedRows.length, offset);
+	}
+
+	function measureFeedRow(node: HTMLDivElement) {
+		if (!browser) return;
+		$feedVirtualizer.measureElement(node);
+		const observer = new ResizeObserver(() => $feedVirtualizer.measureElement(node));
+		observer.observe(node);
+		return {
+			destroy() {
+				observer.disconnect();
+			}
+		};
+	}
+
+	onMount(() => {
+		feedMounted = true;
+		void tick().then(() => {
+			resyncFeed();
+			untrack(() => {
+				$feedVirtualizer.measure();
+			});
+		});
+		const observer = feedScroller ? new ResizeObserver(() => void tick().then(resyncFeed)) : null;
+		if (feedScroller) observer?.observe(feedScroller);
+		return () => {
+			feedMounted = false;
+			observer?.disconnect();
+		};
+	});
+
+	$effect(() => {
+		// Anything that moves the feed's start inside the scroller, or changes its
+		// length, needs a re-read of that start.
+		void feedRows.length;
+		void pendingJoins.length;
+		void showReachabilityCallout;
+		void showEmptyState;
+		void folderSelection;
+		if (!feedMounted) return;
+		void tick().then(resyncFeed);
+	});
 	const pendingJoins = $derived.by(() => listPendingJoinRequests());
 	// Do not flash the first-run hero while the account's groups are still loading,
 	// and do not show "No chats yet" over a pending card: that card is the group.
@@ -283,6 +382,7 @@
 	</header>
 
 	<div
+		bind:this={feedScroller}
 		class="flex-1 overflow-y-auto px-4 pt-3 pb-6 md:px-6 md:pt-4 md:pb-8"
 		use:pullToRefresh={chatListPullToRefresh}
 	>
@@ -405,23 +505,33 @@
      outer card chrome or duplicate "Chats" heading (the page header owns
      it), so the content surface stays as wide as possible. -->
 				{#if feedRows.length > 0}
-					<div class="space-y-3">
-						{#each feedRows as row (row.kind === 'news' ? 'news' : row.group.id)}
-							{#if row.kind === 'news'}
-								<NewsListItem
-									href={resolve('/chat/news')}
-									variant="card"
-									unreadCount={newsUnreadCount}
-								/>
-							{:else}
-								{@const summary = getChatGroupSummary(row.group.id, $activeAccount?.pubkey)}
-								<ChatGroupListItem
-									group={row.group}
-									href={getGroupHref(row.group.id)}
-									preview={summary.preview}
-									unreadCount={summary.unreadCount}
-									unreadReferenceCount={summary.unreadReferenceCount}
-								/>
+					<div bind:this={feedList} class="relative" style={`height: ${feedHeight}px;`}>
+						{#each feedVirtualItems as virtualItem (virtualItem.key)}
+							{@const row = feedRows[virtualItem.index]}
+							{#if row}
+								<div
+									use:measureFeedRow
+									data-index={virtualItem.index}
+									class={`absolute top-0 left-0 w-full${virtualItem.index === feedRows.length - 1 ? '' : ' pb-3'}`}
+									style={`transform: translateY(${virtualItem.start - feedOffset}px);`}
+								>
+									{#if row.kind === 'news'}
+										<NewsListItem
+											href={resolve('/chat/news')}
+											variant="card"
+											unreadCount={newsUnreadCount}
+										/>
+									{:else}
+										{@const summary = getChatGroupSummary(row.group.id, $activeAccount?.pubkey)}
+										<ChatGroupListItem
+											group={row.group}
+											href={getGroupHref(row.group.id)}
+											preview={summary.preview}
+											unreadCount={summary.unreadCount}
+											unreadReferenceCount={summary.unreadReferenceCount}
+										/>
+									{/if}
+								</div>
 							{/if}
 						{/each}
 					</div>
