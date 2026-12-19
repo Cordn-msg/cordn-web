@@ -762,6 +762,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'A refresh under the hood, and device sync that recovers on its own',
 		body: '- 🔄 The app’s underlying libraries were refreshed: the Nostr stack that carries your chats moved to its newest major version, the Android signer bridge was replaced with its successor, and a broad round of smaller updates went in with them.\n- 🐛 Linked devices no longer go quiet for the rest of a session when every relay they use fails: the feed that keeps your devices in step now reopens by itself after a short wait.\n- 🔄 One-off lookups — searching for people, discovering emoji packs, and catching a device up — answer as soon as the first relay does, like before, instead of waiting for every relay to fall silent.\n- 🐛 A memory-exhaustion flaw in a networking library the app depends on is closed.'
+	},
+	{
+		id: 'cordn-news-2026-12-19-bot-mark',
+		createdAt: Date.UTC(2026, 11, 19),
+		version: 1,
+		title: 'Bots say so beside their name',
+		body: '- ✨ Profiles that identify as a bot — the NIP-24 bot flag in their kind 0 — now carry a small robot icon beside their name: on messages, chat titles, profiles, member lists, and the directory when starting a chat or inviting someone.\n- 🔄 The mark comes only from the profile’s own flag, and editing your profile in Cordn preserves it.'
 	}
 ];
 

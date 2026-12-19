@@ -35,6 +35,12 @@ export function profileSelfName(profile: ProfileContent | undefined): string | u
 	);
 }
 
+/** NIP-24 `bot` flag: boolean true, or the string "true" some clients publish. */
+export function isBotProfile(profile: ProfileContent | undefined): boolean {
+	const bot = (profile as { bot?: unknown } | undefined)?.bot;
+	return bot === true || bot === 'true';
+}
+
 export function profileDisplayLabel(
 	profile: ProfileContent | undefined,
 	pubkey?: string

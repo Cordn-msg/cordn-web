@@ -1475,7 +1475,12 @@
 			composerRef?.addFiles(Array.from(event.dataTransfer?.files ?? []));
 		}}
 	>
-		<ChatHeader {groupId} title={displayTitle} titlePubkey={titlePersonPubkey} />
+		<ChatHeader
+			{groupId}
+			title={displayTitle}
+			titlePubkey={titlePersonPubkey}
+			titleProfile={titlePersonPubkey ? groupProfileHints[titlePersonPubkey] : undefined}
+		/>
 		{#if hasCalendarEvents}
 			<GroupSectionNav {groupId} active="chat" />
 		{/if}

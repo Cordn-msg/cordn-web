@@ -14,6 +14,8 @@
 	import { Button } from '$lib/components/ui/button';
 	import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
 	import PetnameMark from '$lib/components/PetnameMark.svelte';
+	import BotMark from '$lib/components/BotMark.svelte';
+	import type { ProfileContent } from 'applesauce-core/helpers';
 	import { resolve } from '$app/paths';
 	import {
 		chatGroupInfoActionsStore,
@@ -46,12 +48,14 @@
 	let {
 		groupId,
 		title = 'Cordn',
-		titlePubkey
+		titlePubkey,
+		titleProfile
 	}: {
 		groupId?: string;
 		title?: string;
-		/** The person the title is named after (1:1 peer), for the petname mark. */
+		/** The person the title is named after (1:1 peer), for the petname/bot marks. */
 		titlePubkey?: string;
+		titleProfile?: ProfileContent;
 	} = $props();
 
 	let invitingRef = $state('');
@@ -142,6 +146,7 @@
 				<h1 class="flex min-w-0 items-center gap-1.5 text-lg font-semibold tracking-tight">
 					<span class="truncate">{title}</span>
 					<PetnameMark pubkey={titlePubkey} class="size-3.5" />
+					<BotMark profile={titleProfile} class="size-3.5" />
 					{#if muted}
 						<BellOff
 							class="size-3.5 shrink-0 text-muted-foreground"
