@@ -375,12 +375,25 @@ export function getChatGroupNotificationIcon(
 	return source.kind === 'emoji' ? emojiToNotificationIcon(source.emoji) : source.url;
 }
 
+const NOTIFICATION_ICON_LOAD_TIMEOUT_MS = 10_000;
+
 function loadImageEl(src: string): Promise<HTMLImageElement> {
 	return new Promise((resolve, reject) => {
 		const img = new Image();
 		img.crossOrigin = 'anonymous';
-		img.onload = () => resolve(img);
-		img.onerror = () => reject(new Error('image load failed'));
+		const timer = setTimeout(() => {
+			img.onload = null;
+			img.onerror = null;
+			reject(new Error('image load timed out'));
+		}, NOTIFICATION_ICON_LOAD_TIMEOUT_MS);
+		img.onload = () => {
+			clearTimeout(timer);
+			resolve(img);
+		};
+		img.onerror = () => {
+			clearTimeout(timer);
+			reject(new Error('image load failed'));
+		};
 		img.src = src;
 	});
 }

@@ -15,7 +15,6 @@
 	import { metadataRelays } from '$lib/services/relay-pool';
 	import { normalizePubKey } from '$lib/utils';
 	import {
-		NATIVE_GROUP_META_TTL_MS,
 		shouldPushNativeGroupMeta,
 		type NativeGroupMetaCacheEntry
 	} from '$lib/services/nativeGroupMetaReconcile';
@@ -78,10 +77,6 @@
 		return nativeMetaFetch;
 	}
 
-	// Rasterization cache keyed by icon source (URL/data-URL) — avoids re-fetching image URLs
-	// within a session; a failed render is not cached and retries on the next pass.
-	const iconBytesBySrc = new Map<string, string>();
-
 	/**
 	 * Reactive dependency: a compact string that changes whenever ANY input the icon/title
 	 * computation reads actually changes — group membership, metadata (icon/name/imageUrl), any
@@ -134,9 +129,17 @@
 	});
 
 	async function flush() {
-		const owner = activePubkey ?? '';
 		// Nothing to keep in sync off the native shell — and nothing to rasterize.
-		if (!isNativePlatform() || !owner) return;
+		if (!isNativePlatform()) return;
+		const owner = activePubkey ?? '';
+		// Logged out / cleaning data: the native rows are wiped, so drop the cached state
+		// or a later login in this session would trust signatures for rows that are gone.
+		if (!owner) {
+			nativeMetaOwner = '';
+			nativeMeta = null;
+			nativeMetaFetch = null;
+			return;
+		}
 		const cache = await ensureNativeMeta(owner);
 		if ((activePubkey ?? '') !== owner) return;
 		const pushes: Promise<void>[] = [];
@@ -178,25 +181,10 @@
 			) {
 				continue;
 			}
-			// Same signature but past the TTL: re-fetch the remote image instead of reusing
-			// the cached bytes, so content changed behind the same URL can refresh.
-			const refreshIcon = Boolean(
-				cached &&
-				cached.metaSig === sig &&
-				ttlApplies &&
-				now - cached.metaSyncedAt >= NATIVE_GROUP_META_TTL_MS
-			);
 			let iconBytes: string | null = null;
 			if (source) {
 				const src = getChatGroupNotificationIcon(g, ctx);
-				if (src) {
-					if (!refreshIcon && iconBytesBySrc.has(src)) {
-						iconBytes = iconBytesBySrc.get(src) ?? null;
-					} else {
-						iconBytes = await renderNotificationIconFromSrc(src);
-						if (iconBytes) iconBytesBySrc.set(src, iconBytes);
-					}
-				}
+				if (src) iconBytes = await renderNotificationIconFromSrc(src);
 			}
 			// Rasterizing the icon above can straddle an account switch: these labels and
 			// title were resolved for [owner] and must never land on another account's row.
