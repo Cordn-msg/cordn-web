@@ -315,6 +315,7 @@ export class cordnClient implements coordinatorClient {
 		delete (rest as Partial<typeof options>).serverPubkey;
 		delete (rest as Partial<typeof options>).relays;
 		delete (rest as Partial<typeof options>).relayHandler;
+		delete (rest as Partial<typeof options>).relayPoolScope;
 		const ephemeralSigner = resolvedEphemeralPrivateKey
 			? new PrivateKeySigner(resolvedEphemeralPrivateKey)
 			: new PrivateKeySigner();

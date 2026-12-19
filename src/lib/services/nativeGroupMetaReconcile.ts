@@ -20,19 +20,11 @@ export function shouldPushNativeGroupMeta(input: {
 	/** Remote URL icons are content re-probed after the TTL; emoji keys are exact. */
 	ttlApplies: boolean;
 	now?: number;
-	ttlMs?: number;
 }): boolean {
-	const {
-		cached,
-		sig,
-		hasIconSource,
-		ttlApplies,
-		now = Date.now(),
-		ttlMs = NATIVE_GROUP_META_TTL_MS
-	} = input;
+	const { cached, sig, hasIconSource, ttlApplies, now = Date.now() } = input;
 	if (!cached) return true;
 	if (cached.metaSig !== sig) return true;
 	if (hasIconSource && !cached.hasIcon) return true;
-	if (ttlApplies && now - cached.metaSyncedAt >= ttlMs) return true;
+	if (ttlApplies && now - cached.metaSyncedAt >= NATIVE_GROUP_META_TTL_MS) return true;
 	return false;
 }

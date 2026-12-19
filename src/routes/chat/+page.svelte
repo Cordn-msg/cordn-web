@@ -177,8 +177,8 @@
 	});
 
 	const feedVirtualItems = $derived($feedVirtualizer.getVirtualItems());
-	/** getTotalSize() counts the scroll margin, which this wrapper must not claim. */
-	const feedHeight = $derived($feedVirtualizer.getTotalSize() - feedOffset);
+	/** getTotalSize() already excludes the scroll margin (verified in virtual-core 3.20). */
+	const feedHeight = $derived($feedVirtualizer.getTotalSize());
 
 	function applyFeedVirtualizerOptions(count: number, offset: number) {
 		untrack(() => {
@@ -502,7 +502,7 @@
      it), so the content surface stays as wide as possible. -->
 				{#if feedRows.length > 0}
 					<div bind:this={feedList} class="relative" style={`height: ${feedHeight}px;`}>
-						{#each feedVirtualItems as virtualItem (virtualItem.key)}
+						{#each feedVirtualItems as virtualItem (feedRowKey(virtualItem.index))}
 							{@const row = feedRows[virtualItem.index]}
 							{#if row}
 								<div
