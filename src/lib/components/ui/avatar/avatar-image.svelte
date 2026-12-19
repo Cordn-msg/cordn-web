@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { getContext, untrack } from 'svelte';
+	import { getContext } from 'svelte';
 	import type { HTMLImgAttributes } from 'svelte/elements';
 	import { cn, type WithElementRef } from '$lib/utils.js';
 	import {
@@ -18,31 +18,23 @@
 
 	const avatar = getContext<AvatarStatusContext>(AVATAR_STATUS_KEY);
 
-	// Warm srcs paint on the first frame; the preload effect below now only
-	// serves first-time loads. Deliberately a one-shot read at mount.
-	untrack(() => {
-		if (src && loadedAvatarPictures.has(src)) avatar.set('loaded');
-	});
-
-	// Preload with a detached image so the visible <img> never flashes a
-	// half-loaded state. Cleanup detaches the handlers: nothing may fire (or
-	// touch component state) after this component is destroyed.
+	// The visible <img> is the only proof of pixels: the warm set must not hide
+	// the fallback early (an evicted bitmap would leave a blank disc until it
+	// re-decodes). `complete` covers a same-src remount that decoded before the
+	// effect ran; otherwise the img's own load/error events drive the status.
 	$effect(() => {
-		if (!src) {
+		const currentSrc = src;
+		if (!currentSrc) {
 			avatar.set('error');
 			return;
 		}
-		const image = new Image();
-		image.src = src;
-		image.onload = () => {
-			loadedAvatarPictures.add(src);
-			avatar.set('loaded');
-		};
-		image.onerror = () => avatar.set('error');
-		return () => {
-			image.onload = null;
-			image.onerror = null;
-		};
+		const image = ref as HTMLImageElement | null;
+		if (!image) return;
+		if (image.complete) {
+			avatar.set(image.naturalWidth > 0 ? 'loaded' : 'error');
+		} else {
+			avatar.set('loading');
+		}
 	});
 </script>
 
@@ -54,10 +46,16 @@
 	style:display={avatar.status === 'loaded' ? 'block' : 'none'}
 	{style}
 	class={cn('aspect-square size-full rounded-full object-cover', className)}
-	onerror={() => {
+	onload={(event) => {
+		const loadedSrc = event.currentTarget.getAttribute('src');
+		if (loadedSrc) loadedAvatarPictures.add(loadedSrc);
+		avatar.set('loaded');
+	}}
+	onerror={(event) => {
 		// A warm src can still die later (expired link, deleted avatar): drop it so
 		// the fallback shows and the next mount re-probes instead of trusting it.
-		if (src) loadedAvatarPictures.delete(src);
+		const failedSrc = event.currentTarget.getAttribute('src');
+		if (failedSrc) loadedAvatarPictures.delete(failedSrc);
 		avatar.set('error');
 	}}
 	{...restProps}
