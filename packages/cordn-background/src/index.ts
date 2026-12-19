@@ -65,6 +65,25 @@ export interface CordnBackgroundMetaOptions {
 	 * member or a name drops the stale entry.
 	 */
 	displayNames?: Record<string, string>;
+	/** Signature of the pushed metadata (title + icon source + labels), stored with the row. */
+	metaSig?: string;
+	/** Echo of when the WebView produced this push, stored with the row for TTL checks. */
+	metaSyncedAt?: number;
+}
+
+/** One native group row's metadata-sync state, read back by the WebView to reconcile. */
+export interface CordnBackgroundMetaStateEntry {
+	gid: string;
+	metaSig: string | null;
+	metaSyncedAt: number;
+	/** Whether the row currently holds rendered icon bytes. */
+	hasIcon: boolean;
+}
+
+export interface CordnBackgroundMetaState {
+	/** Account that owns the cached rows; null when nothing was seeded yet. */
+	account: string | null;
+	groups: CordnBackgroundMetaStateEntry[];
 }
 
 export interface CordnBackgroundNotificationMessage {
@@ -164,6 +183,8 @@ export interface CordnBackgroundPlugin {
 	seed(options: CordnBackgroundSeedOptions): Promise<void>;
 	/** Refresh one group's cached title, icon bytes and member display labels (rendered by the WebView). */
 	upsertGroupMeta(options: CordnBackgroundMetaOptions): Promise<void>;
+	/** Read back the cached metadata-sync state so the WebView can reconcile against the phone. */
+	getGroupMetaState(): Promise<CordnBackgroundMetaState>;
 	/** Post a unified native message notification (title + body; icon from the native cache). */
 	postMessageNotification(options: CordnBackgroundPostNotificationOptions): Promise<void>;
 	/** Cancel message-channel notifications (per-group id; leaves the sync one running).

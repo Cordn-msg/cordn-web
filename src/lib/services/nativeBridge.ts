@@ -57,7 +57,7 @@ import { isAppOrigin } from '$lib/utils/appOrigin';
 // from `$lib/services/nativeShims` directly.
 export { isNativePlatform } from '$lib/services/nativeShims';
 import { isNativePlatform } from '$lib/services/nativeShims';
-import { markNativeSeededAccount } from '$lib/services/nativeGroupMetaSent';
+import type { NativeGroupMetaCacheEntry } from '$lib/services/nativeGroupMetaReconcile';
 
 let initialized = false;
 
@@ -779,7 +779,9 @@ export async function syncGroupMeta(
 	gid: string,
 	title: string | undefined,
 	iconBytes: string | null,
-	displayNames: Record<string, string>
+	displayNames: Record<string, string>,
+	metaSig: string,
+	metaSyncedAt: number
 ): Promise<boolean> {
 	if (!isNativePlatform()) return false;
 	try {
@@ -787,12 +789,36 @@ export async function syncGroupMeta(
 			gid,
 			title,
 			iconBytes: iconBytes ?? undefined,
-			displayNames
+			displayNames,
+			metaSig,
+			metaSyncedAt
 		});
 		return true;
 	} catch {
 		// best-effort — a missed sync self-corrects on the next change
 		return false;
+	}
+}
+
+/** Native-owned metadata-sync state, read back so pushes reconcile with what the phone holds. */
+export async function getNativeGroupMetaState(): Promise<{
+	account: string | null;
+	groups: NativeGroupMetaCacheEntry[];
+} | null> {
+	if (!isNativePlatform()) return null;
+	try {
+		const state = await CordnBackground.getGroupMetaState();
+		return {
+			account: state.account ?? null,
+			groups: (state.groups ?? []).map((entry) => ({
+				gid: entry.gid,
+				metaSig: entry.metaSig ?? null,
+				metaSyncedAt: entry.metaSyncedAt ?? 0,
+				hasIcon: Boolean(entry.hasIcon)
+			}))
+		};
+	} catch {
+		return null;
 	}
 }
 
@@ -826,9 +852,6 @@ export async function seedBackground(): Promise<void> {
 		// account's groups under the OLD pubkey — the next transition re-seeds.
 		if (manager.active?.pubkey !== accountPubkey) return;
 		await CordnBackground.seed({ accountPubkey, groups: gatherPollGroups() });
-		// A seed for a different account drops the rows cached for the previous one;
-		// the remembered "already pushed" signatures must follow that.
-		markNativeSeededAccount(accountPubkey);
 	} catch {
 		// best-effort — a missed seed self-corrects on the next transition
 	}

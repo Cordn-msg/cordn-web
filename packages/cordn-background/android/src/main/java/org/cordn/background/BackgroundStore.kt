@@ -24,7 +24,7 @@ internal class BackgroundStore private constructor(context: Context) : SQLiteOpe
 ) {
     companion object {
         private const val DB_NAME = "cordn-background.db"
-        private const val DB_VERSION = 5 // v5: per-group notification mute cutoff
+        private const val DB_VERSION = 6 // v6: native-owned group metadata sync signature
 
         private const val T_CONFIG = "config" // key/value
         private const val T_GROUPS = "groups"
@@ -64,6 +64,8 @@ internal class BackgroundStore private constructor(context: Context) : SQLiteOpe
                 title                     TEXT,
                 icon_bytes                TEXT,
                 display_names             TEXT NOT NULL DEFAULT '{}',
+                meta_sig                  TEXT,
+                meta_synced_at            INTEGER NOT NULL DEFAULT 0,
                 muted_until               INTEGER NOT NULL DEFAULT 0,
                 native_cursor             INTEGER NOT NULL
             )
@@ -182,11 +184,16 @@ internal class BackgroundStore private constructor(context: Context) : SQLiteOpe
                     val nativeCursor: Long,
                     val iconBytes: String?,
                     val title: String?,
-                    val displayNames: String?
+                    val displayNames: String?,
+                    val metaSig: String?,
+                    val metaSyncedAt: Long
                 )
                 val existing = db.query(
                     T_GROUPS,
-                    arrayOf("native_cursor", "icon_bytes", "title", "display_names"),
+                    arrayOf(
+                        "native_cursor", "icon_bytes", "title", "display_names",
+                        "meta_sig", "meta_synced_at"
+                    ),
                     "gid = ?",
                     arrayOf(g.gid),
                     null, null, null
@@ -195,8 +202,10 @@ internal class BackgroundStore private constructor(context: Context) : SQLiteOpe
                         c.getLong(0),
                         if (c.isNull(1)) null else c.getString(1),
                         if (c.isNull(2)) null else c.getString(2),
-                        if (c.isNull(3)) null else c.getString(3)
-                    ) else Existing(0L, null, null, null)
+                        if (c.isNull(3)) null else c.getString(3),
+                        if (c.isNull(4)) null else c.getString(4),
+                        c.getLong(5)
+                    ) else Existing(0L, null, null, null, null, 0L)
                 }
                 val cv = ContentValues().apply {
                     put("gid", g.gid)
@@ -210,6 +219,8 @@ internal class BackgroundStore private constructor(context: Context) : SQLiteOpe
                     put("title", if (accountChanged) g.title else (existing.title ?: g.title))
                     put("icon_bytes", if (accountChanged) null else existing.iconBytes)
                     put("display_names", if (accountChanged) "{}" else (existing.displayNames ?: "{}"))
+                    put("meta_sig", if (accountChanged) null else existing.metaSig)
+                    put("meta_synced_at", if (accountChanged) 0L else existing.metaSyncedAt)
                     // The WebView owns mute state; a seed is authoritative for it. The change
                     // itself travels via the small setGroupMuted bridge call, not a re-seed.
                     put("muted_until", g.mutedUntil)
@@ -236,7 +247,14 @@ internal class BackgroundStore private constructor(context: Context) : SQLiteOpe
      * the worker used to get no title/icon). The worker skips the resulting meta-only rows until
      * seed() fills their routing.
      */
-    fun upsertMeta(gid: String, title: String?, iconBytes: String?, displayNames: String?) {
+    fun upsertMeta(
+        gid: String,
+        title: String?,
+        iconBytes: String?,
+        displayNames: String?,
+        metaSig: String?,
+        metaSyncedAt: Long
+    ) {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -274,6 +292,8 @@ internal class BackgroundStore private constructor(context: Context) : SQLiteOpe
                 // sync): keep what is cached instead of wiping it. An explicit map replaces
                 // the set wholesale, so departed members and cleared petnames drop out.
                 put("display_names", displayNames ?: e?.displayNames ?: "{}")
+                put("meta_sig", metaSig)
+                put("meta_synced_at", metaSyncedAt)
                 put("muted_until", e?.mutedUntil ?: 0L)
                 if (e != null) {
                     put("coordinator_server_pubkey", e.coord)
@@ -290,6 +310,33 @@ internal class BackgroundStore private constructor(context: Context) : SQLiteOpe
         } finally {
             db.endTransaction()
         }
+    }
+
+    data class GroupMetaState(
+        val gid: String,
+        val metaSig: String?,
+        val metaSyncedAt: Long,
+        val hasIcon: Boolean
+    )
+
+    /** Cached metadata-sync state for every row, so the WebView reconciles against the phone. */
+    fun getGroupMetaState(): List<GroupMetaState> {
+        val rows = ArrayList<GroupMetaState>()
+        readableDatabase.query(
+            T_GROUPS,
+            arrayOf("gid", "meta_sig", "meta_synced_at", "icon_bytes"),
+            null, null, null, null, null
+        ).use { c ->
+            while (c.moveToNext()) {
+                rows += GroupMetaState(
+                    gid = c.getString(0),
+                    metaSig = if (c.isNull(1)) null else c.getString(1),
+                    metaSyncedAt = c.getLong(2),
+                    hasIcon = !c.isNull(3) && !c.getString(3).isNullOrEmpty()
+                )
+            }
+        }
+        return rows
     }
 
     /** Cached member display labels for [gid] as JSON (`{}` when nothing is cached). */

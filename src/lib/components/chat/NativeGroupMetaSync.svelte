@@ -4,21 +4,25 @@
 	// worker and its hidden preview can post rich, name-carrying notifications (roadmap §4.4).
 	// Profile data is reactive-only in this app, so the sync must live in a component (where
 	// `useProfileHints` works), not in the service layer.
-	import { isNativePlatform, syncGroupMeta } from '$lib/services/nativeBridge';
+	import {
+		getNativeGroupMetaState,
+		isNativePlatform,
+		syncGroupMeta
+	} from '$lib/services/nativeBridge';
 	import { listChatGroups, listChatGroupMembers } from '$lib/services/chatGroups.svelte';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
 	import { useProfileHints } from '$lib/services/useProfileHints.svelte';
 	import { metadataRelays } from '$lib/services/relay-pool';
 	import { normalizePubKey } from '$lib/utils';
 	import {
-		loadSentGroupMeta,
-		saveSentGroupMeta,
-		SENT_GROUP_META_TTL_MS,
-		type SentGroupMeta
-	} from '$lib/services/nativeGroupMetaSent';
+		NATIVE_GROUP_META_TTL_MS,
+		shouldPushNativeGroupMeta,
+		type NativeGroupMetaCacheEntry
+	} from '$lib/services/nativeGroupMetaReconcile';
 	import {
 		getChatGroupDisplayTitle,
 		getChatGroupNotificationIcon,
+		getChatGroupNotificationIconSource,
 		renderNotificationIconFromSrc
 	} from '$lib/components/chat/chatGroupDisplay';
 	import { getChatPetname } from '$lib/services/chatPetnames.svelte';
@@ -42,21 +46,41 @@
 
 	const profileHints = useProfileHints(() => allMemberPubkeys, { relays: metadataRelays });
 
-	// Bridge-call dedup: skip a group whose (title, icon source, member labels) hasn't
-	// changed since the last push — across launches too, otherwise every cold start
-	// re-rasterizes and re-pushes every group (see nativeGroupMetaSent).
-	const lastSent = new Map<string, SentGroupMeta>();
-	// Account the dedup map belongs to. The native row's cached title/icon/names are
-	// cleared when the account changes (BackgroundStore.seedGroups) and wiped by
-	// "log out and clean data", so the map must not suppress the re-send that refills them.
-	let syncedOwner = '';
-	// Only the account this component first sees may restore persisted signatures:
-	// switching accounts reseeds the native table and drops the other account's rows,
-	// so an earlier push proves nothing about what is cached.
-	let restored = false;
+	// Native-owned dedup: the phone's rows hold each group's last pushed signature, sync
+	// time and icon presence. They are read back once per account and updated in memory as
+	// pushes confirm, so a wiped table, account switch or lost icon self-heals on the next
+	// pass (and a failed push is retried instead of being remembered as sent).
+	let nativeMetaOwner = '';
+	let nativeMeta: Map<string, NativeGroupMetaCacheEntry> | null = null;
+	let nativeMetaFetch: Promise<Map<string, NativeGroupMetaCacheEntry>> | null = null;
+
+	function ensureNativeMeta(owner: string): Promise<Map<string, NativeGroupMetaCacheEntry>> {
+		if (nativeMetaOwner !== owner) {
+			nativeMetaOwner = owner;
+			nativeMeta = null;
+			nativeMetaFetch = null;
+		}
+		if (nativeMeta) return Promise.resolve(nativeMeta);
+		nativeMetaFetch ??= (async () => {
+			const state = await getNativeGroupMetaState();
+			const map = new Map<string, NativeGroupMetaCacheEntry>();
+			// Rows belong to the account recorded in native config; until seeding switches it,
+			// another account's rows must not suppress this account's first push.
+			if (state?.account && normalizePubKey(state.account) === normalizePubKey(owner)) {
+				for (const entry of state.groups) map.set(entry.gid, entry);
+			}
+			if (nativeMetaOwner === owner) {
+				nativeMeta = map;
+				nativeMetaFetch = null;
+			}
+			return map;
+		})();
+		return nativeMetaFetch;
+	}
+
 	// Rasterization cache keyed by icon source (URL/data-URL) — avoids re-fetching image URLs
-	// within a session; across launches the dedup map above skips the rasterization entirely.
-	const iconBytesBySrc = new Map<string, string | null>();
+	// within a session; a failed render is not cached and retries on the next pass.
+	const iconBytesBySrc = new Map<string, string>();
 
 	/**
 	 * Reactive dependency: a compact string that changes whenever ANY input the icon/title
@@ -104,15 +128,6 @@
 	$effect(() => {
 		// Track the signature (a primitive string), so any deep mutation above re-runs this effect.
 		void metaSig;
-		const owner = activePubkey ?? '';
-		if (owner !== syncedOwner) {
-			syncedOwner = owner;
-			lastSent.clear();
-			if (owner && !restored) {
-				restored = true;
-				for (const [gid, entry] of loadSentGroupMeta(owner)) lastSent.set(gid, entry);
-			}
-		}
 		// Debounce: collapse a burst of profile re-emits into one sync pass.
 		const t = setTimeout(() => void flush(), 400);
 		return () => clearTimeout(t);
@@ -121,24 +136,23 @@
 	async function flush() {
 		const owner = activePubkey ?? '';
 		// Nothing to keep in sync off the native shell — and nothing to rasterize.
-		if (!isNativePlatform()) return;
-		let pushed = false;
+		if (!isNativePlatform() || !owner) return;
+		const cache = await ensureNativeMeta(owner);
+		if ((activePubkey ?? '') !== owner) return;
 		const pushes: Promise<void>[] = [];
 		for (const g of groups) {
+			if ((activePubkey ?? '') !== owner) return;
 			const memberPubkeys = listChatGroupMembers(g.id)
 				.map((m) => normalizePubKey(m.stablePubkey))
 				.filter((p): p is string => Boolean(p));
+			const ctx = { activePubkey, memberPubkeys, profileHints };
 			const title = getChatGroupDisplayTitle({
 				group: g,
 				activePubkey,
 				profileHints,
 				memberPubkeys
 			});
-			const src = getChatGroupNotificationIcon(g, {
-				activePubkey,
-				memberPubkeys,
-				profileHints
-			});
+			const source = getChatGroupNotificationIconSource(g, ctx);
 			// Resolved labels for the background preview's sender names: petname → profile,
 			// with nothing for a member we know no name for (never an npub). Replaced
 			// wholesale on every sync so departed members and cleared petnames drop out.
@@ -147,42 +161,66 @@
 				const label = profileDisplayLabel(profileHints[pubkey], pubkey);
 				if (label) displayNames[pubkey] = label;
 			}
-			// Signature is built from the icon *source*, not its rasterized bytes, so an
-			// unchanged group is skipped before any fetch/encode happens.
-			const sig = `${title}::${src ?? ''}::${JSON.stringify(displayNames)}`;
-			const sent = lastSent.get(g.id);
-			if (sent && sent.sig === sig && Date.now() - sent.at < SENT_GROUP_META_TTL_MS) continue;
+			// Signature is built from the icon *source* token (emoji text or image URL), never
+			// rasterized bytes, so an unchanged emoji group skips before any canvas render.
+			const sig = `${title}::${source?.key ?? ''}::${JSON.stringify(displayNames)}`;
+			const cached = cache.get(g.id);
+			const ttlApplies = source?.kind === 'image' && /^https?:/i.test(source.url);
+			const now = Date.now();
+			if (
+				!shouldPushNativeGroupMeta({
+					cached,
+					sig,
+					hasIconSource: Boolean(source),
+					ttlApplies,
+					now
+				})
+			) {
+				continue;
+			}
+			// Same signature but past the TTL: re-fetch the remote image instead of reusing
+			// the cached bytes, so content changed behind the same URL can refresh.
+			const refreshIcon = Boolean(
+				cached &&
+				cached.metaSig === sig &&
+				ttlApplies &&
+				now - cached.metaSyncedAt >= NATIVE_GROUP_META_TTL_MS
+			);
 			let iconBytes: string | null = null;
-			if (src) {
-				iconBytes = iconBytesBySrc.get(src) ?? null;
-				if (!iconBytesBySrc.has(src)) {
-					iconBytes = await renderNotificationIconFromSrc(src);
-					iconBytesBySrc.set(src, iconBytes);
+			if (source) {
+				const src = getChatGroupNotificationIcon(g, ctx);
+				if (src) {
+					if (!refreshIcon && iconBytesBySrc.has(src)) {
+						iconBytes = iconBytesBySrc.get(src) ?? null;
+					} else {
+						iconBytes = await renderNotificationIconFromSrc(src);
+						if (iconBytes) iconBytesBySrc.set(src, iconBytes);
+					}
 				}
 			}
 			// Rasterizing the icon above can straddle an account switch: these labels and
 			// title were resolved for [owner] and must never land on another account's row.
 			if ((activePubkey ?? '') !== owner) return;
+			// Never push an icon-less row over one that has an icon: a failed fetch/encode
+			// retries on the next pass instead of blanking the notification avatar now.
+			// A row with no icon yet still gets its title/labels (and stays retryable via
+			// hasIcon=false in the cached entry).
+			if (source && !iconBytes && cached?.hasIcon) continue;
+			const pushedAt = Date.now();
 			pushes.push(
-				syncGroupMeta(g.id, title, iconBytes, displayNames).then((ok) => {
-					// Remember only a push the phone actually accepted, and only when the icon
-					// rasterized: a failed send or icon would otherwise be skipped for the TTL.
-					if (!ok || (src && !iconBytes)) return;
+				syncGroupMeta(g.id, title, iconBytes, displayNames, sig, pushedAt).then((ok) => {
+					if (!ok) return;
 					// The await can straddle another account switch — never write into its map.
-					if ((activePubkey ?? '') !== owner) return;
-					lastSent.set(g.id, { sig, at: Date.now() });
-					pushed = true;
+					if ((activePubkey ?? '') !== owner || nativeMeta !== cache) return;
+					cache.set(g.id, {
+						gid: g.id,
+						metaSig: sig,
+						metaSyncedAt: pushedAt,
+						hasIcon: Boolean(iconBytes)
+					});
 				})
 			);
 		}
 		await Promise.all(pushes);
-		// Persist once per pass, pruned to the groups that still exist so the key stays small.
-		// Re-check the owner: a switch during the pushes swapped [lastSent], and another
-		// account's entries must never land under this account's key.
-		if (pushed && (activePubkey ?? '') === owner) {
-			const alive = new Set(groups.map((g) => g.id));
-			for (const gid of [...lastSent.keys()]) if (!alive.has(gid)) lastSent.delete(gid);
-			saveSentGroupMeta(owner, lastSent);
-		}
 	}
 </script>

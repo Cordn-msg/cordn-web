@@ -11,7 +11,6 @@ import { deleteChatAutoApproveForOwner } from '$lib/services/chatAutoApprove.sve
 import { deleteNotifiedAttentionForOwner } from '$lib/services/chatAttention.svelte';
 import { deleteChatPetnamesForOwner } from '$lib/services/chatPetnames.svelte';
 import { clearBackgroundGroups } from '$lib/services/nativeBridge';
-import { deleteSentGroupMetaForOwner } from '$lib/services/nativeGroupMetaSent';
 import { deleteEmojiPacksForOwner } from '$lib/services/chatEmojiPacks.svelte';
 import { deleteEmojiCollectionForOwner } from '$lib/services/chatEmojiCollection.svelte';
 import {
@@ -51,9 +50,6 @@ export async function cleanupActiveAccountChatData(): Promise<void> {
 		// WebView store; a cleaned account must not leak names into a later
 		// account's notifications.
 		clearBackgroundGroups(ownerPubkey),
-		// …and the record of what was pushed there must go with it, or the next
-		// launch would skip the re-push that refills the wiped rows.
-		Promise.resolve(deleteSentGroupMetaForOwner(ownerPubkey)),
 		Promise.resolve(deleteEmojiPacksForOwner(ownerPubkey)),
 		deleteEmojiCollectionForOwner(ownerPubkey),
 		Promise.resolve(deleteWelcomeNotificationsForOwner(ownerPubkey)),
