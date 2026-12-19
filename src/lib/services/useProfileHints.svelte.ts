@@ -34,29 +34,33 @@ export function useProfileHints(
 	const subscriptions = new Map<string, { unsubscribe: () => void }>();
 	const relays = opts.relays ?? [];
 
+	function applyProfile(pubkey: string, profile: ProfileContent | undefined) {
+		const next: ProfileContent = {
+			name: profile?.name,
+			displayName: profile?.display_name,
+			nip05: profile?.nip05,
+			picture: profile?.picture,
+			bot: profile?.bot
+		};
+		const prev = hints[pubkey];
+		if (
+			prev?.name === next.name &&
+			prev?.displayName === next.displayName &&
+			prev?.nip05 === next.nip05 &&
+			prev?.picture === next.picture &&
+			prev?.bot === next.bot
+		) {
+			return;
+		}
+		hints[pubkey] = next;
+	}
+
 	function subscribePubkey(pubkey: string) {
 		if (subscriptions.has(pubkey)) return;
 		subscriptions.set(
 			pubkey,
 			eventStore.model(ProfileModel, pubkey).subscribe((profile) => {
-				const next: ProfileContent = {
-					name: profile?.name,
-					displayName: profile?.display_name,
-					nip05: profile?.nip05,
-					picture: profile?.picture,
-					bot: profile?.bot
-				};
-				const prev = hints[pubkey];
-				if (
-					prev?.name === next.name &&
-					prev?.displayName === next.displayName &&
-					prev?.nip05 === next.nip05 &&
-					prev?.picture === next.picture &&
-					prev?.bot === next.bot
-				) {
-					return;
-				}
-				hints[pubkey] = next;
+				applyProfile(pubkey, profile);
 			})
 		);
 		if (relays.length > 0) {
@@ -80,11 +84,22 @@ export function useProfileHints(
 		}
 	}
 
+	function seedPubkey(pubkey: string) {
+		const subscription = eventStore.model(ProfileModel, pubkey).subscribe((profile) => {
+			applyProfile(pubkey, profile);
+		});
+		// Cached replay is synchronous; close immediately so a component destroyed
+		// before its effects mount cannot leave this subscription behind.
+		subscription.unsubscribe();
+	}
+
 	try {
-		syncPubkeys(getPubkeys());
+		for (const pubkey of getPubkeys()) {
+			if (pubkey) seedPubkey(pubkey);
+		}
 	} catch (error) {
 		// TDZ from a closure reading later-declared deriveds — nothing was
-		// subscribed yet, and the effect below reruns it once init completes.
+		// seeded yet, and the effect below subscribes once init completes.
 		if (!(error instanceof ReferenceError)) throw error;
 	}
 

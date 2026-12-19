@@ -1917,6 +1917,41 @@ async function publish(
 		getMultiDeviceConfig(config.ownerPubkey)?.dTag !== config.dTag
 	)
 		return true;
+	// Nothing was re-sealed (e.g. the plan only named non-publishable groups) and
+	// the inventory/meta/servers are unchanged: writing a new tip would only
+	// re-sign the same state and echo back into the read-path diff loop.
+	const inventoryUnchanged =
+		groups.length === pointer.groups.length &&
+		groups.every(
+			(g, index) =>
+				g.gid === pointer.groups[index].gid && g.address === pointer.groups[index].address
+		) &&
+		metaAddress === pointer.metaAddress &&
+		config.blossomServers.length === pointer.servers.length &&
+		config.blossomServers.every((server, index) => server === pointer.servers[index]);
+	if (
+		resealed.length === 0 &&
+		!plan.resealMeta &&
+		inventoryUnchanged &&
+		liveGroups.some((group) => !isGroupDocumentPublishable(group))
+	) {
+		if (tipEventId) {
+			setLastSeenTip(
+				config,
+				{ groups: pointer.groups, metaAddress: pointer.metaAddress, servers: pointer.servers },
+				tipEventId,
+				{
+					source: 'write',
+					counts,
+					createdAt: tipCreatedAt ?? Math.floor(Date.now() / 1000)
+				}
+			);
+		} else {
+			saveConfig(config);
+		}
+		dbg('publish skipped: inventory unchanged');
+		return true;
+	}
 	await finalizeTipPublish(
 		{ groups, metaAddress, servers: config.blossomServers },
 		config,
@@ -2293,8 +2328,11 @@ function scheduleOwedPublish(): void {
 	const config = getMultiDeviceConfig();
 	if (!config) return;
 	const liveGroups = collectActiveGroups();
+	// Behind/unopenable groups cannot be sealed; ignore them in the diff so an
+	// owed push never reports work that publish would filter out.
+	const publishableGroups = liveGroups.filter(isGroupDocumentPublishable);
 	const staleGids = diffStaleGroupEpochs({
-		localEpochs: collectLocalGroupEpochs(liveGroups),
+		localEpochs: collectLocalGroupEpochs(publishableGroups),
 		publishedEpochs: config.publishedGroupEpochs
 	});
 	const removed = composeTombstoneUnion(
@@ -2733,13 +2771,15 @@ async function handleTipEvent(
 		// redundant second publish here.
 		const liveGroupsForDiff = collectActiveGroups();
 		const liveGids = liveGroupsForDiff.map((g) => g.id);
+		const publishableGroups = liveGroupsForDiff.filter(isGroupDocumentPublishable);
+		const publishableGids = new Set(publishableGroups.map((g) => g.id));
 		const localAhead = diffLocalAhead({
-			localGids: liveGids,
+			localGids: publishableGids,
 			tipGids: pointer.groups.map((g) => g.gid),
-			epochsAheadGids: localAheadGids
+			epochsAheadGids: localAheadGids.filter((gid) => publishableGids.has(gid))
 		});
 		const staleGids = diffStaleGroupEpochs({
-			localEpochs: collectLocalGroupEpochs(liveGroupsForDiff),
+			localEpochs: collectLocalGroupEpochs(publishableGroups),
 			publishedEpochs: config.publishedGroupEpochs
 		});
 		const localAheadUnion = [...new Set([...localAhead, ...staleGids])];

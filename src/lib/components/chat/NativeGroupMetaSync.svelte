@@ -4,16 +4,24 @@
 	// worker and its hidden preview can post rich, name-carrying notifications (roadmap §4.4).
 	// Profile data is reactive-only in this app, so the sync must live in a component (where
 	// `useProfileHints` works), not in the service layer.
-	import { syncGroupMeta } from '$lib/services/nativeBridge';
+	import {
+		getNativeGroupMetaState,
+		isNativePlatform,
+		syncGroupMeta
+	} from '$lib/services/nativeBridge';
 	import { listChatGroups, listChatGroupMembers } from '$lib/services/chatGroups.svelte';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
 	import { useProfileHints } from '$lib/services/useProfileHints.svelte';
 	import { metadataRelays } from '$lib/services/relay-pool';
 	import { normalizePubKey } from '$lib/utils';
-	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+	import {
+		shouldPushNativeGroupMeta,
+		type NativeGroupMetaCacheEntry
+	} from '$lib/services/nativeGroupMetaReconcile';
 	import {
 		getChatGroupDisplayTitle,
 		getChatGroupNotificationIcon,
+		getChatGroupNotificationIconSource,
 		renderNotificationIconFromSrc
 	} from '$lib/components/chat/chatGroupDisplay';
 	import { getChatPetname } from '$lib/services/chatPetnames.svelte';
@@ -25,7 +33,7 @@
 	// One profile-hint subscription over the union of every group's members.
 	const allMemberPubkeys = $derived.by(() => {
 		const active = activePubkey ? normalizePubKey(activePubkey) : '';
-		const set = new SvelteSet<string>();
+		const set = new Set<string>();
 		for (const g of groups) {
 			for (const m of listChatGroupMembers(g.id)) {
 				const p = normalizePubKey(m.stablePubkey);
@@ -37,14 +45,37 @@
 
 	const profileHints = useProfileHints(() => allMemberPubkeys, { relays: metadataRelays });
 
-	// Bridge-call dedup: skip a group whose (title, iconSignature) hasn't changed since last push.
-	const lastSent = new SvelteMap<string, string>();
-	// Account the dedup map belongs to. The native row's cached title/icon/names are
-	// cleared when the account changes (BackgroundStore.seedGroups) and wiped by
-	// "log out and clean data", so the map must not suppress the re-send that refills them.
-	let syncedOwner = '';
-	// Rasterization cache keyed by icon source (URL/data-URL) — avoids re-fetching image URLs.
-	const iconBytesBySrc = new SvelteMap<string, string | null>();
+	// Native-owned dedup: the phone's rows hold each group's last pushed signature, sync
+	// time and icon presence. They are read back once per account and updated in memory as
+	// pushes confirm, so a wiped table, account switch or lost icon self-heals on the next
+	// pass (and a failed push is retried instead of being remembered as sent).
+	let nativeMetaOwner = '';
+	let nativeMeta: Map<string, NativeGroupMetaCacheEntry> | null = null;
+	let nativeMetaFetch: Promise<Map<string, NativeGroupMetaCacheEntry>> | null = null;
+
+	function ensureNativeMeta(owner: string): Promise<Map<string, NativeGroupMetaCacheEntry>> {
+		if (nativeMetaOwner !== owner) {
+			nativeMetaOwner = owner;
+			nativeMeta = null;
+			nativeMetaFetch = null;
+		}
+		if (nativeMeta) return Promise.resolve(nativeMeta);
+		nativeMetaFetch ??= (async () => {
+			const state = await getNativeGroupMetaState();
+			const map = new Map<string, NativeGroupMetaCacheEntry>();
+			// Rows belong to the account recorded in native config; until seeding switches it,
+			// another account's rows must not suppress this account's first push.
+			if (state?.account && normalizePubKey(state.account) === normalizePubKey(owner)) {
+				for (const entry of state.groups) map.set(entry.gid, entry);
+			}
+			if (nativeMetaOwner === owner) {
+				nativeMeta = map;
+				nativeMetaFetch = null;
+			}
+			return map;
+		})();
+		return nativeMetaFetch;
+	}
 
 	/**
 	 * Reactive dependency: a compact string that changes whenever ANY input the icon/title
@@ -92,41 +123,39 @@
 	$effect(() => {
 		// Track the signature (a primitive string), so any deep mutation above re-runs this effect.
 		void metaSig;
-		const owner = activePubkey ?? '';
-		if (owner !== syncedOwner) {
-			syncedOwner = owner;
-			lastSent.clear();
-		}
 		// Debounce: collapse a burst of profile re-emits into one sync pass.
 		const t = setTimeout(() => void flush(), 400);
 		return () => clearTimeout(t);
 	});
 
 	async function flush() {
+		// Nothing to keep in sync off the native shell — and nothing to rasterize.
+		if (!isNativePlatform()) return;
 		const owner = activePubkey ?? '';
+		// Logged out / cleaning data: the native rows are wiped, so drop the cached state
+		// or a later login in this session would trust signatures for rows that are gone.
+		if (!owner) {
+			nativeMetaOwner = '';
+			nativeMeta = null;
+			nativeMetaFetch = null;
+			return;
+		}
+		const cache = await ensureNativeMeta(owner);
+		if ((activePubkey ?? '') !== owner) return;
+		const pushes: Promise<void>[] = [];
 		for (const g of groups) {
+			if ((activePubkey ?? '') !== owner) return;
 			const memberPubkeys = listChatGroupMembers(g.id)
 				.map((m) => normalizePubKey(m.stablePubkey))
 				.filter((p): p is string => Boolean(p));
+			const ctx = { activePubkey, memberPubkeys, profileHints };
 			const title = getChatGroupDisplayTitle({
 				group: g,
 				activePubkey,
 				profileHints,
 				memberPubkeys
 			});
-			const src = getChatGroupNotificationIcon(g, {
-				activePubkey,
-				memberPubkeys,
-				profileHints
-			});
-			let iconBytes: string | null = null;
-			if (src) {
-				iconBytes = iconBytesBySrc.get(src) ?? null;
-				if (!iconBytesBySrc.has(src)) {
-					iconBytes = await renderNotificationIconFromSrc(src);
-					iconBytesBySrc.set(src, iconBytes);
-				}
-			}
+			const source = getChatGroupNotificationIconSource(g, ctx);
 			// Resolved labels for the background preview's sender names: petname → profile,
 			// with nothing for a member we know no name for (never an npub). Replaced
 			// wholesale on every sync so departed members and cleared petnames drop out.
@@ -135,13 +164,51 @@
 				const label = profileDisplayLabel(profileHints[pubkey], pubkey);
 				if (label) displayNames[pubkey] = label;
 			}
+			// Signature is built from the icon *source* token (emoji text or image URL), never
+			// rasterized bytes, so an unchanged emoji group skips before any canvas render.
+			const sig = `${title}::${source?.key ?? ''}::${JSON.stringify(displayNames)}`;
+			const cached = cache.get(g.id);
+			const ttlApplies = source?.kind === 'image' && /^https?:/i.test(source.url);
+			const now = Date.now();
+			if (
+				!shouldPushNativeGroupMeta({
+					cached,
+					sig,
+					hasIconSource: Boolean(source),
+					ttlApplies,
+					now
+				})
+			) {
+				continue;
+			}
+			let iconBytes: string | null = null;
+			if (source) {
+				const src = getChatGroupNotificationIcon(g, ctx);
+				if (src) iconBytes = await renderNotificationIconFromSrc(src);
+			}
 			// Rasterizing the icon above can straddle an account switch: these labels and
 			// title were resolved for [owner] and must never land on another account's row.
 			if ((activePubkey ?? '') !== owner) return;
-			const sig = `${title}::${iconBytes ? iconBytes.length + ':' + iconBytes.slice(0, 24) : ''}::${JSON.stringify(displayNames)}`;
-			if (lastSent.get(g.id) === sig) continue;
-			lastSent.set(g.id, sig);
-			void syncGroupMeta(g.id, title, iconBytes, displayNames);
+			// Never push an icon-less row over one that has an icon: a failed fetch/encode
+			// retries on the next pass instead of blanking the notification avatar now.
+			// A row with no icon yet still gets its title/labels (and stays retryable via
+			// hasIcon=false in the cached entry).
+			if (source && !iconBytes && cached?.hasIcon) continue;
+			const pushedAt = Date.now();
+			pushes.push(
+				syncGroupMeta(g.id, title, iconBytes, displayNames, sig, pushedAt).then((ok) => {
+					if (!ok) return;
+					// The await can straddle another account switch — never write into its map.
+					if ((activePubkey ?? '') !== owner || nativeMeta !== cache) return;
+					cache.set(g.id, {
+						gid: g.id,
+						metaSig: sig,
+						metaSyncedAt: pushedAt,
+						hasIcon: Boolean(iconBytes)
+					});
+				})
+			);
 		}
+		await Promise.all(pushes);
 	}
 </script>

@@ -393,3 +393,62 @@ describe('stream readiness', () => {
 		await failed;
 	});
 });
+
+describe('shared relay pools', () => {
+	test('one scope shares a pool; only the last client to leave disconnects it', async () => {
+		const disconnect = vi
+			.spyOn(ApplesauceRelayPool.prototype, 'disconnect')
+			.mockResolvedValue(undefined);
+		const relays = ['wss://shared.invalid'];
+		const scoped = (relayPoolScope: string) => {
+			const instance = new cordnClient({ serverPubkey, relays, relayPoolScope });
+			clients.push(instance);
+			return instance;
+		};
+		const first = scoped('account-1');
+		const second = scoped('account-1');
+		const otherAccount = scoped('account-2');
+
+		// Same pool underneath (one set of sockets), never across scopes: the
+		// handles of one scope reach a single pool instance, the other scope its own.
+		const reached = new Set<unknown>();
+		const publish = vi
+			.spyOn(ApplesauceRelayPool.prototype, 'publish')
+			.mockImplementation(async function (this: unknown) {
+				reached.add(this);
+			});
+		for (const instance of [first, second, otherAccount]) instance.pool?.publish({} as never);
+		expect(reached.size).toBe(2);
+		publish.mockRestore();
+
+		await first.disconnect();
+		expect(disconnect).not.toHaveBeenCalled();
+
+		await second.disconnect();
+		expect(disconnect).toHaveBeenCalledTimes(1);
+	});
+
+	test('a handle never disconnects the shared pool and aborts its own publishes', async () => {
+		const disconnect = vi
+			.spyOn(ApplesauceRelayPool.prototype, 'disconnect')
+			.mockResolvedValue(undefined);
+		const publish = vi.spyOn(ApplesauceRelayPool.prototype, 'publish').mockResolvedValue(undefined);
+		const holder = new cordnClient({
+			serverPubkey,
+			relays: ['wss://shared.invalid'],
+			relayPoolScope: 'account-1'
+		});
+		const leaver = new cordnClient({
+			serverPubkey,
+			relays: ['wss://shared.invalid'],
+			relayPoolScope: 'account-1'
+		});
+		clients.push(holder, leaver);
+		await leaver.disconnect();
+		expect(disconnect).not.toHaveBeenCalled();
+
+		// The leaver's own publishes are bound to its lifecycle.
+		leaver.pool?.publish({} as never);
+		expect(publish.mock.calls.at(-1)?.[1]?.abortSignal?.aborted).toBe(true);
+	});
+});

@@ -21,6 +21,8 @@
 	import { Button } from '$lib/components/ui/button';
 	import { Spinner } from '$lib/components/ui/spinner';
 	import { resolve } from '$app/paths';
+	import { createVirtualizer } from '@tanstack/svelte-virtual';
+	import { onMount, tick, untrack } from 'svelte';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
 	import { DEFAULT_CHAT_COORDINATOR_PUBKEY } from '$lib/constants/chat';
 	import { migrationBannerStore } from '$lib/services/migrationBanner.svelte';
@@ -146,6 +148,95 @@
 		storageDisclaimerDismissed = true;
 	}
 	const hasGroups = $derived.by(() => groups.length > 0);
+
+	// The feed is virtualized: mounted in full, ~95 rows × ~117 nodes each put
+	// ~16k nodes on chat home while ~10 rows fit the screen. Rows are uniform
+	// (measured 92px + 12px gap) and re-measured anyway, so a wrong guess
+	// self-corrects instead of drifting.
+	const FEED_ROW_HEIGHT = 104;
+	const FEED_OVERSCAN = 6;
+	let feedScroller = $state<HTMLDivElement | null>(null);
+	let feedList = $state<HTMLDivElement | null>(null);
+	/** Content above the feed (tabs, pending joins, callouts) — observed so a height
+	 * change re-reads the feed's start inside the shared scroll container. */
+	let feedHeader = $state<HTMLDivElement | null>(null);
+	let feedOffset = $state(0);
+
+	function feedRowKey(index: number): string | number {
+		const row = feedRows[index];
+		if (!row) return index;
+		return row.kind === 'news' ? 'news' : row.group.id;
+	}
+
+	const feedVirtualizer = createVirtualizer<HTMLDivElement, HTMLDivElement>({
+		count: 0,
+		getScrollElement: () => feedScroller,
+		estimateSize: () => FEED_ROW_HEIGHT,
+		overscan: FEED_OVERSCAN,
+		getItemKey: (index) => feedRowKey(index)
+	});
+
+	const feedVirtualItems = $derived($feedVirtualizer.getVirtualItems());
+	/** getTotalSize() already excludes the scroll margin (verified in virtual-core 3.20). */
+	const feedHeight = $derived($feedVirtualizer.getTotalSize());
+
+	function applyFeedVirtualizerOptions(count: number, offset: number) {
+		untrack(() => {
+			$feedVirtualizer.setOptions({
+				count,
+				scrollMargin: offset,
+				getScrollElement: () => feedScroller,
+				getItemKey: (index) => feedRowKey(index)
+			});
+		});
+	}
+
+	function measureFeedOffset() {
+		if (!feedScroller || !feedList) return 0;
+		return (
+			feedList.getBoundingClientRect().top -
+			feedScroller.getBoundingClientRect().top +
+			feedScroller.scrollTop
+		);
+	}
+
+	function resyncFeed() {
+		const offset = measureFeedOffset();
+		feedOffset = offset;
+		applyFeedVirtualizerOptions(feedRows.length, offset);
+	}
+
+	function measureFeedRow(node: HTMLDivElement) {
+		if (!browser) return;
+		$feedVirtualizer.measureElement(node);
+		const observer = new ResizeObserver(() => $feedVirtualizer.measureElement(node));
+		observer.observe(node);
+		return {
+			destroy() {
+				observer.disconnect();
+			}
+		};
+	}
+
+	onMount(() => {
+		void tick().then(() => {
+			resyncFeed();
+			untrack(() => {
+				$feedVirtualizer.measure();
+			});
+		});
+		const observer = new ResizeObserver(() => void tick().then(resyncFeed));
+		if (feedScroller) observer.observe(feedScroller);
+		if (feedHeader) observer.observe(feedHeader);
+		return () => observer.disconnect();
+	});
+
+	$effect(() => {
+		// The start offset is re-measured by the observer above; only the row count
+		// needs pushing into the virtualizer when the feed's length changes.
+		void feedRows.length;
+		void tick().then(resyncFeed);
+	});
 	const pendingJoins = $derived.by(() => listPendingJoinRequests());
 	// Do not flash the first-run hero while the account's groups are still loading,
 	// and do not show "No chats yet" over a pending card: that card is the group.
@@ -283,145 +374,160 @@
 	</header>
 
 	<div
+		bind:this={feedScroller}
 		class="flex-1 overflow-y-auto px-4 pt-3 pb-6 md:px-6 md:pt-4 md:pb-8"
 		use:pullToRefresh={chatListPullToRefresh}
 	>
 		{#if hasAccount}
 			<div class="mx-auto flex max-w-6xl flex-col gap-6">
-				<!-- Inside the scroller: the strip rides away with the list instead of
-				     resizing the viewport (which shifted the list under the finger). -->
-				<ChatFolderTabs />
-				{#if folderSelection === 'all' && pendingJoins.length > 0}
-					<div class="space-y-3">
-						{#each pendingJoins as entry (entry.gid)}
-							<PendingJoinListItem
-								{entry}
-								variant="card"
-								onremove={() => removeSentJoinRequest(entry.gid)}
-							/>
-						{/each}
-					</div>
-				{/if}
-
-				{#if showEmptyState}
-					<!-- The empty state is the onboarding: one action, three ways in,
-					     and a quiet reminder that a key without a copy is a lost key. -->
-					<div
-						class="flex flex-col items-center gap-6 rounded-2xl border border-border bg-card p-6 text-center md:p-8"
-					>
-						<div class="space-y-2">
-							<h2 class="text-xl font-semibold tracking-tight">No chats yet.</h2>
-							<p class="text-sm text-muted-foreground">
-								Start a conversation, or join the Cordn group to see how it feels.
-							</p>
+				<div bind:this={feedHeader} class="flex flex-col gap-6">
+					<!-- Inside the scroller: the strip rides away with the list instead of
+					     resizing the viewport (which shifted the list under the finger). -->
+					<ChatFolderTabs />
+					{#if folderSelection === 'all' && pendingJoins.length > 0}
+						<div class="space-y-3">
+							{#each pendingJoins as entry (entry.gid)}
+								<PendingJoinListItem
+									{entry}
+									variant="card"
+									onremove={() => removeSentJoinRequest(entry.gid)}
+								/>
+							{/each}
 						</div>
+					{/if}
 
-						<div class="flex flex-col items-center gap-2">
-							<Button href={cordnGroupHref}>Join the Cordn group</Button>
-							<p class="text-xs text-muted-foreground">
-								An admin lets you in — you can keep going while you wait.
-							</p>
-						</div>
-
-						<div class="grid w-full gap-2 sm:grid-cols-3">
-							<button
-								type="button"
-								class="flex flex-col items-center gap-1 rounded-xl border border-border px-3 py-4 transition-colors hover:bg-muted/40"
-								onclick={() => openNewConversation(false)}
-							>
-								<UserRoundPlus class="mb-1 size-5 text-muted-foreground" aria-hidden="true" />
-								<span class="text-sm font-medium">Find people</span>
-								<span class="text-xs text-muted-foreground">Anyone you can reach</span>
-							</button>
-							<a
-								href={resolve('/chat/create-group')}
-								class="flex flex-col items-center gap-1 rounded-xl border border-border px-3 py-4 transition-colors hover:bg-muted/40"
-							>
-								<Users class="mb-1 size-5 text-muted-foreground" aria-hidden="true" />
-								<span class="text-sm font-medium">Create group</span>
-								<span class="text-xs text-muted-foreground">Invite people you know</span>
-							</a>
-							<button
-								type="button"
-								class="flex flex-col items-center gap-1 rounded-xl border border-border px-3 py-4 transition-colors hover:bg-muted/40"
-								onclick={() => openNewConversation(true)}
-							>
-								<LinkIcon class="mb-1 size-5 text-muted-foreground" aria-hidden="true" />
-								<span class="text-sm font-medium">Open a link</span>
-								<span class="text-xs text-muted-foreground">Paste a cordn1 link</span>
-							</button>
-						</div>
-
-						<div class="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-sm">
-							{#if $activeAccount?.type === 'nsec' && !backupConfirmed}
-								<a
-									href={resolve('/chat/config/backup')}
-									class="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-								>
-									Save a copy of your account
-								</a>
-							{/if}
-							<button
-								type="button"
-								class="inline-flex items-center gap-1.5 text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-								onclick={() => (introReplay = true)}
-							>
-								<BookOpen class="size-3.5" aria-hidden="true" />
-								How Cordn works
-							</button>
-						</div>
-					</div>
-				{/if}
-				{#if showReachabilityCallout}
-					<Card.Root>
-						<Card.Header class="space-y-1.5">
-							<Card.Title>You're not reachable everywhere</Card.Title>
-							<Card.Description>
-								You can join and create chats, but people on {uncoveredCoordinatorLabels.join(', ')}
-								can't start a private conversation with you until a key package is published there. It
-								only takes a second.
-							</Card.Description>
-						</Card.Header>
-						<Card.Content class="space-y-3">
-							{#if reachabilityError}
-								<p class="text-sm text-destructive">{reachabilityError}</p>
-							{/if}
-							<div class="flex flex-wrap items-center gap-3">
-								<Button onclick={makeReachable} disabled={makingReachable}>
-									{#if makingReachable}
-										<Spinner class="mr-2 size-4" />
-									{/if}
-									{makingReachable ? 'Setting up…' : 'Make me reachable'}
-								</Button>
-								<Button variant="ghost" class="ml-auto" onclick={dismissReachabilityCallout}>
-									Dismiss
-								</Button>
+					{#if showEmptyState}
+						<!-- The empty state is the onboarding: one action, three ways in,
+						     and a quiet reminder that a key without a copy is a lost key. -->
+						<div
+							class="flex flex-col items-center gap-6 rounded-2xl border border-border bg-card p-6 text-center md:p-8"
+						>
+							<div class="space-y-2">
+								<h2 class="text-xl font-semibold tracking-tight">No chats yet.</h2>
+								<p class="text-sm text-muted-foreground">
+									Start a conversation, or join the Cordn group to see how it feels.
+								</p>
 							</div>
-						</Card.Content>
-					</Card.Root>
-				{/if}
+
+							<div class="flex flex-col items-center gap-2">
+								<Button href={cordnGroupHref}>Join the Cordn group</Button>
+								<p class="text-xs text-muted-foreground">
+									An admin lets you in — you can keep going while you wait.
+								</p>
+							</div>
+
+							<div class="grid w-full gap-2 sm:grid-cols-3">
+								<button
+									type="button"
+									class="flex flex-col items-center gap-1 rounded-xl border border-border px-3 py-4 transition-colors hover:bg-muted/40"
+									onclick={() => openNewConversation(false)}
+								>
+									<UserRoundPlus class="mb-1 size-5 text-muted-foreground" aria-hidden="true" />
+									<span class="text-sm font-medium">Find people</span>
+									<span class="text-xs text-muted-foreground">Anyone you can reach</span>
+								</button>
+								<a
+									href={resolve('/chat/create-group')}
+									class="flex flex-col items-center gap-1 rounded-xl border border-border px-3 py-4 transition-colors hover:bg-muted/40"
+								>
+									<Users class="mb-1 size-5 text-muted-foreground" aria-hidden="true" />
+									<span class="text-sm font-medium">Create group</span>
+									<span class="text-xs text-muted-foreground">Invite people you know</span>
+								</a>
+								<button
+									type="button"
+									class="flex flex-col items-center gap-1 rounded-xl border border-border px-3 py-4 transition-colors hover:bg-muted/40"
+									onclick={() => openNewConversation(true)}
+								>
+									<LinkIcon class="mb-1 size-5 text-muted-foreground" aria-hidden="true" />
+									<span class="text-sm font-medium">Open a link</span>
+									<span class="text-xs text-muted-foreground">Paste a cordn1 link</span>
+								</button>
+							</div>
+
+							<div class="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-sm">
+								{#if $activeAccount?.type === 'nsec' && !backupConfirmed}
+									<a
+										href={resolve('/chat/config/backup')}
+										class="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+									>
+										Save a copy of your account
+									</a>
+								{/if}
+								<button
+									type="button"
+									class="inline-flex items-center gap-1.5 text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+									onclick={() => (introReplay = true)}
+								>
+									<BookOpen class="size-3.5" aria-hidden="true" />
+									How Cordn works
+								</button>
+							</div>
+						</div>
+					{/if}
+					{#if showReachabilityCallout}
+						<Card.Root>
+							<Card.Header class="space-y-1.5">
+								<Card.Title>You're not reachable everywhere</Card.Title>
+								<Card.Description>
+									You can join and create chats, but people on {uncoveredCoordinatorLabels.join(
+										', '
+									)}
+									can't start a private conversation with you until a key package is published there.
+									It only takes a second.
+								</Card.Description>
+							</Card.Header>
+							<Card.Content class="space-y-3">
+								{#if reachabilityError}
+									<p class="text-sm text-destructive">{reachabilityError}</p>
+								{/if}
+								<div class="flex flex-wrap items-center gap-3">
+									<Button onclick={makeReachable} disabled={makingReachable}>
+										{#if makingReachable}
+											<Spinner class="mr-2 size-4" />
+										{/if}
+										{makingReachable ? 'Setting up…' : 'Make me reachable'}
+									</Button>
+									<Button variant="ghost" class="ml-auto" onclick={dismissReachabilityCallout}>
+										Dismiss
+									</Button>
+								</div>
+							</Card.Content>
+						</Card.Root>
+					{/if}
+				</div>
 
 				<!-- Flat feed: group/news rows are self-sufficient bordered cards — no
      outer card chrome or duplicate "Chats" heading (the page header owns
      it), so the content surface stays as wide as possible. -->
 				{#if feedRows.length > 0}
-					<div class="space-y-3">
-						{#each feedRows as row (row.kind === 'news' ? 'news' : row.group.id)}
-							{#if row.kind === 'news'}
-								<NewsListItem
-									href={resolve('/chat/news')}
-									variant="card"
-									unreadCount={newsUnreadCount}
-								/>
-							{:else}
-								{@const summary = getChatGroupSummary(row.group.id, $activeAccount?.pubkey)}
-								<ChatGroupListItem
-									group={row.group}
-									href={getGroupHref(row.group.id)}
-									preview={summary.preview}
-									unreadCount={summary.unreadCount}
-									unreadReferenceCount={summary.unreadReferenceCount}
-								/>
+					<div bind:this={feedList} class="relative" style={`height: ${feedHeight}px;`}>
+						{#each feedVirtualItems as virtualItem (feedRowKey(virtualItem.index))}
+							{@const row = feedRows[virtualItem.index]}
+							{#if row}
+								<div
+									use:measureFeedRow
+									data-index={virtualItem.index}
+									class={`absolute top-0 left-0 w-full${virtualItem.index === feedRows.length - 1 ? '' : ' pb-3'}`}
+									style={`transform: translateY(${virtualItem.start - feedOffset}px);`}
+								>
+									{#if row.kind === 'news'}
+										<NewsListItem
+											href={resolve('/chat/news')}
+											variant="card"
+											unreadCount={newsUnreadCount}
+										/>
+									{:else}
+										{@const summary = getChatGroupSummary(row.group.id, $activeAccount?.pubkey)}
+										<ChatGroupListItem
+											group={row.group}
+											href={getGroupHref(row.group.id)}
+											preview={summary.preview}
+											unreadCount={summary.unreadCount}
+											unreadReferenceCount={summary.unreadReferenceCount}
+										/>
+									{/if}
+								</div>
 							{/if}
 						{/each}
 					</div>

@@ -29,22 +29,31 @@ export function useProfile(getPubkey: () => string): {
 		boundPubkey = pubkey;
 		// Reset on pubkey change so a stale profile never shows for the new key.
 		profile = undefined;
-		// Empty key means "no subject" (e.g. a chat row's unset system committer/
+		// Empty key means "no subject" (e.g., a chat row's unset system committer/
 		// target): skip the store subscription entirely — message lists mount one
 		// of these per row, so the no-op case must not allocate an RxJS subject.
 		if (!pubkey) return;
-		// The shared model replays its cached value synchronously on subscribe
-		// (ReplaySubject), so a profile seen before resolves during init — before
-		// the first paint — instead of leaving a blank/fallback frame behind an
-		// effect that only runs after mount.
 		sub = eventStore.model(ProfileModel, pubkey).subscribe((p) => {
 			profile = p;
 		});
 	};
 
-	// Synchronous seed for the initial pubkey; the effect rebinds on change and
-	// unsubscribes on destroy.
-	bind(getPubkey());
+	// Synchronous cached read for the initial pubkey so a profile seen before
+	// resolves before the first paint. This subscription is closed immediately:
+	// a component destroyed before its effects mount (virtualized rows) never
+	// gets an onDestroy/effect cleanup, so a long-lived seed subscription would
+	// leak the component's closure chain.
+	const seed = (pubkey: string) => {
+		if (!pubkey) return;
+		const seeded = eventStore.model(ProfileModel, pubkey).subscribe((p) => {
+			profile = p;
+		});
+		seeded.unsubscribe();
+	};
+	seed(getPubkey());
+
+	// Live binding + cleanup live inside the effect, which only runs after mount
+	// and whose teardown Svelte always runs when the component is destroyed.
 	$effect(() => {
 		bind(getPubkey());
 		return () => {
