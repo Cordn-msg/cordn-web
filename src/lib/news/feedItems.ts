@@ -762,6 +762,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'A refresh under the hood, and device sync that recovers on its own',
 		body: '- 🔄 The app’s underlying libraries were refreshed: the Nostr stack that carries your chats moved to its newest major version, the Android signer bridge was replaced with its successor, and a broad round of smaller updates went in with them.\n- 🐛 Linked devices no longer go quiet for the rest of a session when every relay they use fails: the feed that keeps your devices in step now reopens by itself after a short wait.\n- 🔄 One-off lookups — searching for people, discovering emoji packs, and catching a device up — answer as soon as the first relay does, like before, instead of waiting for every relay to fall silent.\n- 🐛 A memory-exhaustion flaw in a networking library the app depends on is closed.'
+	},
+	{
+		id: 'cordn-news-2026-12-19-lighter-chat-home',
+		createdAt: Date.UTC(2026, 11, 19),
+		version: 1,
+		title: 'A lighter chat home, fewer connections, and avatars that stay put',
+		body: '- 🔄 Opening Cordn is lighter now, especially on a large account: the chat home draws only the chats on screen instead of the whole list, and startup reads far less from storage before the first screen appears. On our test phone with 94 chats, the home screen now builds about a tenth as many page elements, starts faster, scrolls smoother and uses noticeably less memory.\n- 🔄 Coordinators that share the same relays now share one connection instead of opening their own, so the app keeps fewer connections alive at once and starting up or switching coordinators is easier on battery.\n- 🔄 Android notifications keep group names and icons in step with what is already on the phone. After an update, or after logging out and cleaning data, the app checks the cache and refills what is missing instead of skipping chats it thinks were sent — and a cold start now only refreshes chats that actually changed.\n- 🐛 Groups with an emoji or symbol for their picture no longer show a blank circle in the chat list after scrolling: the icon stays painted until the real image has loaded, and the fallback stays visible in the meantime.\n- 🐛 At the bottom of a long chat list, the last chat no longer covers the **Create group** and **Manage coordinators** buttons.\n- 🔄 Linked devices now skip rewriting their shared records when nothing changed, and chats that cannot be published no longer make every device keep retrying in the background.'
 	}
 ];
 
