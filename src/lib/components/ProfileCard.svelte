@@ -11,6 +11,7 @@
 	import { profileDisplayName } from '$lib/utils/profileName';
 	import { getChatPetname } from '$lib/services/chatPetnames.svelte';
 	import PetnameMark from './PetnameMark.svelte';
+	import BotMark from './BotMark.svelte';
 	import { resolve } from '$app/paths';
 	import { getLoadAvatars } from '$lib/services/chatMediaStorage.svelte';
 	import Avatar from './Avatar.svelte';
@@ -116,6 +117,7 @@
 							<span class="block min-w-0 truncate text-lg font-semibold">{displayName}</span>
 						{/if}
 						<PetnameMark {pubkey} />
+						<BotMark {profile} />
 					</button>
 					{#if petname && selfDeclaredName}
 						<p class="text-xs text-muted-foreground">also known as {selfDeclaredName}</p>
@@ -157,6 +159,7 @@
 			<span class="min-w-0 truncate text-left">{displayName}</span>
 		{/if}
 		<PetnameMark {pubkey} class="size-3" />
+		<BotMark {profile} class="size-3" />
 	</span>
 {:else if isAvatar}
 	{@render pfp(pubkey, profile?.picture, avatarSize)}
@@ -174,6 +177,7 @@
 						<span class="block truncate text-lg font-semibold">{displayName}</span>
 					{/if}
 					<PetnameMark {pubkey} />
+					<BotMark {profile} />
 				</div>
 				{#if profile?.nip05}
 					<p class="text-xs text-muted-foreground">{profile.nip05}</p>

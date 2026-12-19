@@ -4,6 +4,7 @@
 	import { Input } from '$lib/components/ui/input';
 	import ChatGroupAvatar from './ChatGroupAvatar.svelte';
 	import PetnameMark from '$lib/components/PetnameMark.svelte';
+	import BotMark from '$lib/components/BotMark.svelte';
 	import { getChatGroupDisplayTitle, getChatGroupTitlePersonPubkey } from './chatGroupDisplay';
 	import { listChatGroups, listChatGroupMembers } from '$lib/services/chatGroups.svelte';
 	import {
@@ -193,6 +194,10 @@
 						<span class="flex min-w-0 items-center gap-1">
 							<span class="truncate">{title}</span>
 							<PetnameMark pubkey={titlePersonPubkey} class="size-3.5 shrink-0" />
+							<BotMark
+								profile={titlePersonPubkey ? profileHints[titlePersonPubkey] : undefined}
+								class="size-3.5 shrink-0"
+							/>
 						</span>
 					</label>
 				{:else}
