@@ -39,14 +39,16 @@ export function useProfileHints(
 			name: profile?.name,
 			displayName: profile?.display_name,
 			nip05: profile?.nip05,
-			picture: profile?.picture
+			picture: profile?.picture,
+			bot: profile?.bot
 		};
 		const prev = hints[pubkey];
 		if (
 			prev?.name === next.name &&
 			prev?.displayName === next.displayName &&
 			prev?.nip05 === next.nip05 &&
-			prev?.picture === next.picture
+			prev?.picture === next.picture &&
+			prev?.bot === next.bot
 		) {
 			return;
 		}

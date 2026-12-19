@@ -12,6 +12,7 @@
 	import ChatGroupUnreadChips from './ChatGroupUnreadChips.svelte';
 	import ChatGroupActions from './ChatGroupActions.svelte';
 	import PetnameMark from '$lib/components/PetnameMark.svelte';
+	import BotMark from '$lib/components/BotMark.svelte';
 	import { normalizePubKey } from '$lib/utils';
 	import {
 		getChatCoordinator,
@@ -187,6 +188,10 @@
 						{/if}
 						<span class="truncate">{title}</span>
 						<PetnameMark pubkey={titlePersonPubkey} class="size-3.5" />
+						<BotMark
+							profile={titlePersonPubkey ? hints[titlePersonPubkey] : undefined}
+							class="size-3.5"
+						/>
 					</p>
 					{#if !isSidebar && group.metadata?.description}
 						<span class="hidden text-xs text-muted-foreground sm:inline">•</span>

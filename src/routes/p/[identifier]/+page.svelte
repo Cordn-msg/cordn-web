@@ -52,7 +52,7 @@
 	import { Metadata } from 'nostr-tools/kinds';
 	import { useProfileHints } from '$lib/services/useProfileHints.svelte';
 	import { getChatPetname } from '$lib/services/chatPetnames.svelte';
-	import { profileDisplayName as resolveProfileName } from '$lib/utils/profileName';
+	import { isBotProfile, profileDisplayName as resolveProfileName } from '$lib/utils/profileName';
 
 	let { params } = $props();
 
@@ -345,7 +345,8 @@
 				picture: profilePicture.trim() || undefined,
 				banner: profileBanner.trim() || undefined,
 				nip05: profileNip05.trim() || undefined,
-				website: profileWebsite.trim() || undefined
+				website: profileWebsite.trim() || undefined,
+				bot: isBotProfile($profile) || undefined
 			});
 
 			const unsignedEvent = {

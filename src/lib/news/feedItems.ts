@@ -769,6 +769,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'A lighter chat home, fewer connections, and avatars that stay put',
 		body: '- 🔄 Opening Cordn is lighter now, especially on a large account: the chat home draws only the chats on screen instead of the whole list, and startup reads far less from storage before the first screen appears. On our test phone with 94 chats, the home screen now builds about a tenth as many page elements, starts faster, scrolls smoother and uses noticeably less memory.\n- 🔄 Coordinators that share the same relays now share one connection instead of opening their own, so the app keeps fewer connections alive at once and starting up or switching coordinators is easier on battery.\n- 🔄 Android notifications keep group names and icons in step with what is already on the phone. After an update, or after logging out and cleaning data, the app checks the cache and refills what is missing instead of skipping chats it thinks were sent — and a cold start now only refreshes chats that actually changed.\n- 🐛 Groups with an emoji or symbol for their picture no longer show a blank circle in the chat list after scrolling: the icon stays painted until the real image has loaded, and the fallback stays visible in the meantime.\n- 🐛 At the bottom of a long chat list, the last chat no longer covers the **Create group** and **Manage coordinators** buttons.\n- 🔄 Linked devices now skip rewriting their shared records when nothing changed, and chats that cannot be published no longer make every device keep retrying in the background.'
+	},
+	{
+		id: 'cordn-news-2026-12-19-bot-mark',
+		createdAt: Date.UTC(2026, 11, 19),
+		version: 1,
+		title: 'Bots say so beside their name',
+		body: '- ✨ Profiles that identify as a bot — the NIP-24 bot flag in their kind 0 — now carry a small robot icon beside their name: on messages, chat titles, profiles, member lists, and the directory when starting a chat or inviting someone.\n- 🔄 The mark comes only from the profile’s own flag, and editing your profile in Cordn preserves it.'
 	}
 ];
 
