@@ -61,6 +61,7 @@ import { loadChatGroupPinsForOwner } from '$lib/services/chatGroupPins.svelte';
 import { loadChatGroupFoldersForOwner } from '$lib/services/chatGroupFolders.svelte';
 import { loadChatGroupMutesForOwner } from '$lib/services/chatGroupMutes.svelte';
 import { loadChatAutoApproveForOwner } from '$lib/services/chatAutoApprove.svelte';
+import { loadChatGreetForOwner } from '$lib/services/chatGreet.svelte';
 import { loadChatPetnamesForOwner } from '$lib/services/chatPetnames.svelte';
 import { loadEmojiPacksForOwner } from '$lib/services/chatEmojiPacks.svelte';
 import { ensureEmojiCollectionLoaded } from '$lib/services/chatEmojiCollection.svelte';
@@ -1255,6 +1256,7 @@ if (browser) {
 		loadChatGroupFoldersForOwner(nextOwnerPubkey);
 		loadChatGroupMutesForOwner(nextOwnerPubkey);
 		loadChatAutoApproveForOwner(nextOwnerPubkey);
+		loadChatGreetForOwner(nextOwnerPubkey);
 		loadChatPetnamesForOwner(nextOwnerPubkey);
 		loadEmojiPacksForOwner(nextOwnerPubkey);
 		void ensureEmojiCollectionLoaded();

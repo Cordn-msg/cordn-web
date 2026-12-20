@@ -783,6 +783,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'Select several messages, and a calmer composer',
 		body: '- ✨ Long-press a message — or choose **Select** from its menu — to start selecting; tap other messages to add or remove them. The header becomes an action bar with copy, delete for your own selected messages (one confirmation covers the batch; messages from others stay), and for a single message the usual reply, react, pin, edit, event, download and info actions.\n- ✨ Reactions now share one picker in hover controls, message menus and the selection bar: six quick reactions, saved custom reactions, custom emoji from your packs, and a field to add a custom reaction.\n- 🔄 The composer is now one rounded pill: the attachment and emoji menu sits inside, with a round mic or send button beside it. It grows with the draft and collapsing a line no longer makes the chat jump.\n- 🔄 Reply and Pin are offered only on confirmed messages that have a stored event to target, so they no longer appear on a message that is still queued or failed.'
+	},
+	{
+		id: 'cordn-news-2026-12-20-greet-new-members',
+		createdAt: Date.UTC(2026, 11, 20),
+		version: 1,
+		title: 'Let people in on their own, and greet them when they arrive',
+		body: '- ✨ Groups you administer now have an **Auto-approve join requests** switch on the group’s info page: while this device is online, people who ask to join are let in automatically, in batches of up to 15. Turning it on lets in whoever is already waiting too.\n- 🔄 People you removed, and people already in the group, are never auto-approved — those requests stay for you to handle.\n- ✨ Beside it, **Greet new people** sends one message welcoming newcomers the moment this device adds them. It names the group by default, or uses your own words (up to 500 characters). Members re-added as a repair are not greeted.\n- 🔄 Both switches stay on this device, per group.'
 	}
 ];
 

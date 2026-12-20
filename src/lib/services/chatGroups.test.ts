@@ -13,6 +13,7 @@ const getCoordinatorClientMock = vi.fn();
 const pruneZombieKeyPackagesMock = vi.fn().mockResolvedValue(undefined);
 const createSelfUpdateCommitMock = vi.fn();
 const reconcileTipForOutboundMock = vi.fn();
+const greetNewMembersMock = vi.fn().mockResolvedValue(undefined);
 const unrecoveredDropHorizonMock = vi
 	.fn<(group: unknown) => number | undefined>()
 	.mockReturnValue(undefined);
@@ -117,6 +118,10 @@ vi.mock('$lib/services/multiDevice.svelte', async (importOriginal) => {
 		reconcileTipForOutbound: reconcileTipForOutboundMock
 	};
 });
+
+vi.mock('$lib/services/chatGreet.svelte', () => ({
+	greetNewMembers: greetNewMembersMock
+}));
 
 vi.mock('$lib/services/chatGroupSessions.svelte', () => ({
 	buildPersistedChatGroup: buildPersistedChatGroupMock,
@@ -581,6 +586,7 @@ describe('inviteChatGroupMembers()', () => {
 		buildPersistedChatGroupMock.mockReset();
 		enqueuePendingEpochOperationMock.mockReset();
 		getCoordinatorClientMock.mockReset();
+		greetNewMembersMock.mockReset().mockResolvedValue(undefined);
 	});
 
 	test('refuses a consumed key package for another identity (fork-MR scenario K)', async () => {
@@ -747,6 +753,66 @@ describe('inviteChatGroupMembers()', () => {
 			groups: [{ gid: 'd', after: undefined }]
 		});
 		expect(listAvailableKeyPackages).not.toHaveBeenCalled();
+	});
+
+	async function setupHappyInvite() {
+		const { chatGroupsStore } = await import('./chatGroups.svelte');
+		const mls = await import('$lib/services/chatMlsUtils');
+		const sessions = await import('$lib/services/chatGroupSessions.svelte');
+		vi.mocked(mls.findMemberLeafIndexByStablePubkey).mockReturnValue(-1);
+		vi.mocked(mls.parseConsumedPublishedKeyPackage).mockResolvedValue({} as never);
+		vi.mocked(mls.addMembersToGroup).mockResolvedValue({
+			newState: {
+				groupContext: {
+					groupId: new Uint8Array([100]),
+					epoch: 3n,
+					treeHash: new Uint8Array([1]),
+					confirmedTranscriptHash: new Uint8Array([2])
+				}
+			},
+			commitMessageBase64: 'commit-1',
+			welcome: {}
+		} as never);
+		vi.mocked(mls.encodeWelcomeBase64).mockReturnValue('welcome-1');
+		createWorkingChatGroupSessionMock.mockReturnValue({ messages: [] });
+		buildPersistedChatGroupMock.mockReturnValue(demoGroup({ metadata: { name: 'Ranch' } }));
+		vi.mocked(sessions.syncChatGroupMessages).mockResolvedValue({
+			workingGroup: { messages: [] }
+		} as never);
+		getCoordinatorClientMock.mockReturnValue({
+			ConsumeKeyPackage: vi
+				.fn()
+				.mockResolvedValue({ keyPackage: { pk: carolPk, kp_ref: 'ref-1', event: {} } }),
+			PostGroupMessage: vi.fn().mockResolvedValue({ cursor: 5, at: 1000 }),
+			FetchManyGroupMessages: vi.fn().mockResolvedValue({ messages: [] })
+		});
+		chatGroupsStore.groups = [demoGroup()];
+	}
+
+	test('greets new members once after a successful add', async () => {
+		const { inviteChatGroupMembers } = await import('./chatGroups.svelte');
+		await setupHappyInvite();
+
+		await inviteChatGroupMembers({
+			groupId: 'demo',
+			targets: [{ identifier: 'ref-1', expectedStablePubkey: carolPk }]
+		});
+
+		expect(greetNewMembersMock).toHaveBeenCalledTimes(1);
+		expect(greetNewMembersMock).toHaveBeenCalledWith('demo', 'Ranch');
+	});
+
+	test('never greets a repair re-add', async () => {
+		const { inviteChatGroupMembers } = await import('./chatGroups.svelte');
+		await setupHappyInvite();
+
+		await inviteChatGroupMembers({
+			groupId: 'demo',
+			targets: [{ identifier: 'ref-1', expectedStablePubkey: carolPk }],
+			skipGreeting: true
+		});
+
+		expect(greetNewMembersMock).not.toHaveBeenCalled();
 	});
 });
 
