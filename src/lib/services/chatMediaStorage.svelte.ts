@@ -439,6 +439,15 @@ const MAX_MEDIA_CACHE = 50;
 // re-renders; the $effect caller moves the resolved URL into local $state.
 const mediaObjectUrlCache: Record<string, ResolvedMedia> = {};
 const mediaCacheOrder: string[] = [];
+
+// Least-recently-used: a read (including a remount's synchronous peek) moves the
+// entry to the tail, so eviction drops the attachment scrolled out of sight
+// longest ago instead of whatever happened to load first.
+function touchMediaOrder(key: string): void {
+	const index = mediaCacheOrder.indexOf(key);
+	if (index >= 0) mediaCacheOrder.splice(index, 1);
+	mediaCacheOrder.push(key);
+}
 // ponytail: in-flight dedup. Without it, a virtualizer remount race (or two
 // messages sharing one blob) fires two fetch+decrypt+createObjectURL runs for
 // the same plaintext hash; the second overwrites the cache entry and the first
@@ -482,7 +491,7 @@ function runMediaWorker(req: MediaDecryptRequest): Promise<Uint8Array> {
 
 /**
  * Insert a resolved-media entry (decrypted plaintext → ObjectURL) into the cache, keyed by plaintext
- * hash, with FIFO eviction at the cap. Shared by the receive path (after fetch+decrypt) and the send
+ * hash, with LRU eviction at the cap. Shared by the receive path (after fetch+decrypt) and the send
  * path (priming with the local plaintext so the sender's own just-uploaded media resolves without a
  * second round-trip to the store — the re-download that made a sent video look like it "uploaded
  * twice"). No-op if the hash is already cached.
@@ -516,7 +525,10 @@ async function resolveMediaReference(
 
 	const hash = ref.plaintextHashHex;
 	const cached = mediaObjectUrlCache[hash];
-	if (cached) return cached;
+	if (cached) {
+		touchMediaOrder(hash);
+		return cached;
+	}
 	const existing = mediaInFlight[hash];
 	if (existing) return existing;
 
@@ -555,6 +567,15 @@ export async function resolveMessageMedia(params: {
 }): Promise<ResolvedMedia | null> {
 	const ref = findImetaTag(params.tags);
 	return ref ? resolveMediaReference(ref, params.mediaKeyBase64) : null;
+}
+
+/** The cached ObjectURL for an attachment this session already resolved — used by
+ *  a remounting view to paint on its first frame instead of flashing a spinner
+ *  while the effect re-resolves what the cache already holds. */
+export function peekResolvedMedia(plaintextHashHex: string): ResolvedMedia | null {
+	const cached = mediaObjectUrlCache[plaintextHashHex];
+	if (cached) touchMediaOrder(plaintextHashHex);
+	return cached ?? null;
 }
 
 /** A custom emoji's encrypted picture, opened with the key its row carried at ingest. */
