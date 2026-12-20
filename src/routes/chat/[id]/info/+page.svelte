@@ -14,6 +14,7 @@
 	import * as InputGroup from '$lib/components/ui/input-group';
 	import * as ScrollArea from '$lib/components/ui/scroll-area';
 	import { Switch } from '$lib/components/ui/switch';
+	import { Textarea } from '$lib/components/ui/textarea';
 	import { Label } from '$lib/components/ui/label';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
 	import { isGroupAdmin } from '$lib/services/chatAdminPolicy';
@@ -48,6 +49,14 @@
 		isAutoApproveEnabled,
 		setAutoApproveEnabled
 	} from '$lib/services/chatAutoApprove.svelte';
+	import {
+		MAX_GREETING_LENGTH,
+		getGreetCustomText,
+		isGreetEnabled,
+		resolveGreetingText,
+		setGreetEnabled,
+		setGreetText
+	} from '$lib/services/chatGreet.svelte';
 	import { normalizePubKey } from '$lib/utils';
 	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
 	import ChevronDown from '@lucide/svelte/icons/chevron-down';
@@ -123,6 +132,7 @@
 	let metadataFormOpen = $state(false);
 	let lastMetadataSignature = $state('');
 	let showDeleteGroupDialog = $state(false);
+	let editingGreeting = $state<string | null>(null);
 	let showGroupId = $state(false);
 	let flushingIssues = $state(false);
 
@@ -181,6 +191,9 @@
 		});
 		if (lastMetadataSignature === signature) return;
 		lastMetadataSignature = signature;
+		// This component is reused when the [id] param changes: an open greeting
+		// editor must never carry one group's text into another.
+		editingGreeting = null;
 		syncMetadataForm();
 	});
 
@@ -748,6 +761,75 @@
 									}}
 								/>
 							</div>
+						</Card.Content>
+					</Card.Root>
+
+					<Card.Root>
+						<Card.Header>
+							<Card.Title>Greet new people</Card.Title>
+							<Card.Description>
+								When this device adds new members, send one message welcoming them. Members re-added
+								as a repair are not greeted.
+							</Card.Description>
+						</Card.Header>
+						<Card.Content class="space-y-4">
+							<div
+								class="flex items-center justify-between gap-4 rounded-2xl border border-border p-4"
+							>
+								<Label for="greet-new-people" class="text-sm font-normal">Greet new people</Label>
+								<Switch
+									id="greet-new-people"
+									checked={isGreetEnabled(group.id)}
+									onCheckedChange={(checked) => setGreetEnabled(group.id, checked)}
+								/>
+							</div>
+							{#if isGreetEnabled(group.id)}
+								<div class="space-y-3 rounded-2xl border border-border p-4">
+									{#if editingGreeting !== null}
+										<Textarea
+											bind:value={editingGreeting}
+											maxlength={MAX_GREETING_LENGTH}
+											rows={3}
+										/>
+										<div class="flex gap-2">
+											<Button
+												size="sm"
+												onclick={() => {
+													setGreetText(group.id, editingGreeting ?? '');
+													editingGreeting = null;
+												}}
+											>
+												Save
+											</Button>
+											<Button
+												size="sm"
+												variant="ghost"
+												onclick={() => {
+													setGreetText(group.id, '');
+													editingGreeting = null;
+												}}
+											>
+												Use default
+											</Button>
+										</div>
+									{:else}
+										<p class="text-sm text-muted-foreground">
+											{resolveGreetingText(group.id, group.metadata?.name ?? '')}
+										</p>
+										<Button
+											size="sm"
+											variant="outline"
+											onclick={() => {
+												editingGreeting =
+													getGreetCustomText(group.id) ||
+													resolveGreetingText(group.id, group.metadata?.name ?? '');
+											}}
+										>
+											Edit
+										</Button>
+									{/if}
+								</div>
+							{/if}
 						</Card.Content>
 					</Card.Root>
 				{/if}

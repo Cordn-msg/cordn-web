@@ -359,7 +359,9 @@ export async function acceptJoinRequest(entry: JoinRequestEntry): Promise<string
 		const group = await inviteChatGroupMember({
 			groupId: entry.groupId,
 			identifier: requesterPubkey,
-			expectedStablePubkey: requesterPubkey
+			expectedStablePubkey: requesterPubkey,
+			// A re-added member is not a newcomer: never greeted.
+			skipGreeting: isExistingMember
 		});
 
 		markJoinRequestAccepted(entry.id, group.id);

@@ -29,6 +29,7 @@ import {
 	type CordnGroupMetadata
 } from '$lib/services/chatMlsUtils';
 import { assertCanAdministerGroup, listGroupMembers } from '$lib/services/chatAdminPolicy';
+import { greetNewMembers } from '$lib/services/chatGreet.svelte';
 import {
 	buildInboundSystemMessage,
 	createApplicationMessageBase64,
@@ -1947,6 +1948,8 @@ const KEY_PACKAGE_CONSUME_CONCURRENCY = 8;
 export async function inviteChatGroupMembers(input: {
 	groupId: string;
 	targets: ChatGroupInviteTarget[];
+	/** A repair re-add of an existing member: never greeted as a newcomer. */
+	skipGreeting?: boolean;
 }): Promise<ChatGroupInviteResult> {
 	return runOutboundGroupOperation(input.groupId, async () => {
 		const account = requireActiveAccount('You must be logged in to invite a member');
@@ -2167,6 +2170,10 @@ export async function inviteChatGroupMembers(input: {
 		nextGroup.snapshots = replaceTentativeSnapshot(nextGroup.snapshots, tentativeSnapshot);
 
 		replaceGroup(group.id, nextGroup);
+		if (!input.skipGreeting) {
+			// Fire-and-forget: a greeting that cannot be queued must not fail the invite.
+			void greetNewMembers(nextGroup.id, nextGroup.metadata?.name ?? '').catch(() => {});
+		}
 		return {
 			group: nextGroup,
 			failures
@@ -2178,10 +2185,12 @@ export async function inviteChatGroupMember(input: {
 	groupId: string;
 	identifier: string;
 	expectedStablePubkey: string;
+	skipGreeting?: boolean;
 }): Promise<StoredChatGroup> {
 	const result = await inviteChatGroupMembers({
 		groupId: input.groupId,
-		targets: [{ identifier: input.identifier, expectedStablePubkey: input.expectedStablePubkey }]
+		targets: [{ identifier: input.identifier, expectedStablePubkey: input.expectedStablePubkey }],
+		skipGreeting: input.skipGreeting
 	});
 	if (result.failures.length > 0) {
 		throw new Error(result.failures[0].error);
