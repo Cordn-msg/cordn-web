@@ -44,12 +44,13 @@ test('a warm src stays on the fallback until the visible img loads', async () =>
 	const first = mountImage(target, src);
 	flushSync();
 	expect(first.status()).toBe('loading');
-	expect(first.img().style.display).toBe('none');
+	// Not hidden while loading: the picture paints itself the moment it has
+	// pixels, the fallback only covers the gap before that.
+	expect(first.img().style.display).toBe('');
 	expect(first.fallback()).not.toBeNull();
 
 	await vi.waitFor(() => expect(first.status()).toBe('loaded'));
 	flushSync();
-	expect(first.img().style.display).toBe('block');
 	expect(first.fallback()).toBeNull();
 	await unmount(first.instance);
 
