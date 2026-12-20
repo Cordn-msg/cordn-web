@@ -1216,7 +1216,7 @@
 							if (event.target === event.currentTarget) textareaRef?.focus();
 						}}
 					>
-						<InputGroup.Addon align="inline-start" class="h-auto p-0">
+						<InputGroup.Addon align="inline-start" class="h-auto p-0 has-[>button]:ml-0">
 							<ChatComposerActions
 								onTakePhoto={takePhoto}
 								onTakeVideo={takeVideo}
