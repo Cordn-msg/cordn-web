@@ -796,7 +796,7 @@ const newsReleases: NewsRelease[] = [
 		createdAt: Date.UTC(2026, 11, 20),
 		version: 1,
 		title: 'Avatars and photos stay put when you move around',
-		body: '- 🐛 Avatars in the chat list and chat header no longer flash their colored circle and initial before the picture appears when you open a chat or go back to the list: an already-seen picture is painted straight away.\n- 🐛 Photos you have already viewed no longer flash a loading box and resize when you scroll back to them or reopen a chat.\n- 🔄 The pictures you have looked at most recently now stay in memory first, so scrolling back in a photo-heavy chat reuses what you just saw instead of loading and unlocking it again.'
+		body: '- 🐛 Avatars in the chat list and chat header no longer flash their colored circle and initial before the picture appears when you open a chat or go back to the list: an already-seen picture is painted straight away.\n- 🐛 Photos you have already viewed no longer flash a loading box and resize when you scroll back to them or reopen a chat.\n- 🔄 The pictures you have looked at most recently now stay in memory first, so scrolling back in a photo-heavy chat reuses what you just saw instead of loading and unlocking it again.\n- 🐛 A photo that drops out of that memory while it is still appearing no longer turns into a broken image when you scroll fast.'
 	}
 ];
 
