@@ -762,6 +762,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'A refresh under the hood, and device sync that recovers on its own',
 		body: '- 🔄 The app’s underlying libraries were refreshed: the Nostr stack that carries your chats moved to its newest major version, the Android signer bridge was replaced with its successor, and a broad round of smaller updates went in with them.\n- 🐛 Linked devices no longer go quiet for the rest of a session when every relay they use fails: the feed that keeps your devices in step now reopens by itself after a short wait.\n- 🔄 One-off lookups — searching for people, discovering emoji packs, and catching a device up — answer as soon as the first relay does, like before, instead of waiting for every relay to fall silent.\n- 🐛 A memory-exhaustion flaw in a networking library the app depends on is closed.'
+	},
+	{
+		id: 'cordn-news-2026-12-20-message-selection-composer',
+		createdAt: Date.UTC(2026, 11, 20),
+		version: 1,
+		title: 'Select several messages, and a calmer composer',
+		body: '- ✨ Long-press a message — or choose **Select** from its menu — to start selecting; tap other messages to add or remove them. The header becomes an action bar with copy, delete for your own selected messages (one confirmation covers the batch; messages from others stay), and for a single message the usual reply, react, pin, edit, event, download and info actions.\n- ✨ Reactions now share one picker in hover controls, message menus and the selection bar: six quick reactions, saved custom reactions, custom emoji from your packs, and a field to add a custom reaction.\n- 🔄 The composer is now one rounded pill: the attachment and emoji menu sits inside, with a round mic or send button beside it. It grows with the draft and collapsing a line no longer makes the chat jump.\n- 🔄 Reply and Pin are offered only on confirmed messages that have a stored event to target, so they no longer appear on a message that is still queued or failed.'
 	}
 ];
 

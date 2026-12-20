@@ -45,11 +45,11 @@
 				type="button"
 				variant="ghost"
 				size="icon"
-				class="h-11 w-11 shrink-0 rounded-xl"
+				class="size-10 shrink-0 rounded-full text-muted-foreground hover:text-foreground"
 				aria-label="Add attachment or emoji"
 				title="Add attachment or emoji"
 			>
-				<Plus class="size-4" />
+				<Plus class="size-5" />
 			</Button>
 		{/snippet}
 	</DropdownMenu.Trigger>

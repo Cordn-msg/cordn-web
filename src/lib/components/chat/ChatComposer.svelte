@@ -3,7 +3,7 @@
 	import { get } from 'svelte/store';
 	import { createVirtualizer } from '@tanstack/svelte-virtual';
 	import { Button } from '$lib/components/ui/button';
-	import { Textarea } from '$lib/components/ui/textarea';
+	import * as InputGroup from '$lib/components/ui/input-group';
 	import { addressLoader } from '$lib/services/loaders.svelte';
 	import { metadataRelays } from '$lib/services/relay-pool';
 	import {
@@ -59,7 +59,7 @@
 	const COMPOSER_PREVIEW_WRAP_CLASS =
 		'line-clamp-2 min-w-0 max-w-full text-sm whitespace-pre-wrap break-words [overflow-wrap:anywhere] [word-break:break-word]';
 	const COMPOSER_INPUT_WRAP_CLASS =
-		'field-sizing-fixed min-h-11 w-full min-w-0 max-w-full overflow-x-hidden whitespace-pre-wrap break-words rounded-xl border border-input bg-card text-sm shadow-xs [overflow-wrap:anywhere] [word-break:break-word]';
+		'field-sizing-fixed min-h-10 w-full min-w-0 max-w-full overflow-x-hidden rounded-none border-0 bg-transparent px-1.5 py-2 text-sm whitespace-pre-wrap break-words shadow-none focus-visible:ring-0 [overflow-wrap:anywhere] [word-break:break-word]';
 
 	let {
 		value = $bindable(''),
@@ -101,6 +101,7 @@
 	} = $props();
 
 	let textareaRef: HTMLTextAreaElement | null = $state(null);
+	let sizerRef: HTMLTextAreaElement | null = $state(null);
 	let expanded = $state(false);
 	let composerOverflows = $state(false);
 
@@ -810,33 +811,28 @@
 		if (!nextId) captionSheetOpen = false;
 	}
 
-	// Height writes reflow the flex column, and the message list clamps its
-	// scrollTop against a transiently shorter composer (clamps never restore) —
-	// the per-keystroke jump on line wraps. So: grow with one exact write
-	// (scrollHeight already reports taller content at a fixed height); only
-	// re-measure through height:'auto' when the draft shrank or the cap changed
-	// (that transient self-heals — the net shrink re-pins the list); write
-	// nothing when nothing changed.
-	// shortcut: a same-length char swap that re-wraps resizes one input late;
-	// upgrade only if that's ever reported.
-	let lastResizeValueLength = 0;
-	let lastResizeCap = -1;
-
+	// Measuring by momentarily collapsing the real textarea to height:auto grows
+	// the message list for one layout pass and lets the browser clamp its
+	// scrollTop to the shorter composer — deleting a character then jumps the
+	// chat even when the line count did not change. Mirror the draft in an
+	// off-screen, identically styled textarea instead: its scrollHeight is the
+	// true content height and never touches the chat layout.
 	function resizeTextarea() {
 		if (!textareaRef) return;
 		const cap = expanded ? 320 : 128;
-		const contentHeight = textareaRef.scrollHeight;
-		if (contentHeight > textareaRef.clientHeight) {
-			textareaRef.style.height = `${Math.min(contentHeight, cap)}px`;
-		} else if (textareaRef.value.length < lastResizeValueLength || cap !== lastResizeCap) {
-			textareaRef.style.height = 'auto';
-			textareaRef.style.height = `${Math.min(textareaRef.scrollHeight, cap)}px`;
+		const minHeight = expanded ? 144 : 40;
+		const sizer = sizerRef;
+		let contentHeight = textareaRef.scrollHeight;
+		if (sizer) {
+			sizer.style.width = `${textareaRef.clientWidth}px`;
+			sizer.value = textareaRef.value;
+			contentHeight = sizer.scrollHeight;
 		}
-		lastResizeValueLength = textareaRef.value.length;
-		lastResizeCap = cap;
-		textareaRef.style.overflowY = textareaRef.scrollHeight > cap ? 'auto' : 'hidden';
+		const targetHeight = Math.min(Math.max(contentHeight, minHeight), cap);
+		textareaRef.style.height = `${targetHeight}px`;
+		textareaRef.style.overflowY = contentHeight > cap ? 'auto' : 'hidden';
 		// The expand control only helps once the collapsed box is scrolling.
-		composerOverflows = textareaRef.scrollHeight > 128;
+		composerOverflows = contentHeight > 128;
 	}
 
 	// Track the last-seen focusKey so the effect skips its initial mount run. On mobile, focusing
@@ -1017,7 +1013,7 @@
 			{#if isRecording}
 				{#if recorder.state === 'requesting' && requestingVisible}
 					<div
-						class="flex h-11 min-w-0 flex-1 items-center gap-3 rounded-xl border border-border bg-card px-3"
+						class="flex h-12 min-w-0 flex-1 items-center gap-3 rounded-3xl border border-border bg-card px-3"
 					>
 						<span class="min-w-0 flex-1 animate-pulse truncate text-xs text-muted-foreground"
 							>Waiting for microphone…</span
@@ -1034,7 +1030,7 @@
 					</div>
 				{:else if recorder.state === 'locked'}
 					<div
-						class="flex h-11 min-w-0 flex-1 items-center gap-3 rounded-xl border border-border bg-card px-3"
+						class="flex h-12 min-w-0 flex-1 items-center gap-3 rounded-3xl border border-border bg-card px-3"
 					>
 						<button
 							type="button"
@@ -1106,7 +1102,7 @@
 							{formatClock(recorder.elapsedMs / 1000)}
 						</span>
 						<div
-							class="text-destructive-foreground relative flex size-11 shrink-0 items-center justify-center rounded-full bg-destructive shadow-md"
+							class="text-destructive-foreground relative flex size-12 shrink-0 items-center justify-center rounded-full bg-destructive shadow-md"
 						>
 							<Mic
 								class="absolute size-5 transition-opacity duration-100"
@@ -1124,16 +1120,6 @@
 					</div>
 				{/if}
 			{:else}
-				<ChatComposerActions
-					onTakePhoto={takePhoto}
-					onTakeVideo={takeVideo}
-					onPickImage={pickImage}
-					onPickDocument={pickDocument}
-					onPickGif={() => (gifPickerOpen = true)}
-					onPickEmoji={() => (emojiPickerOpen = true)}
-					onCreatePoll={() => (pollDialogOpen = true)}
-					onCreateEvent={() => (eventDialogOpen = true)}
-				/>
 				<GifPicker bind:open={gifPickerOpen} onPick={insertGifUrl} />
 				<EmojiPicker bind:open={emojiPickerOpen} onPick={insertEmojiShortcode} />
 				<PollComposerDialog bind:open={pollDialogOpen} onCreate={onSendPoll} />
@@ -1224,26 +1210,46 @@
 						</div>
 					{/if}
 					<p id="composer-enter-hint" class="sr-only">{enterHint}</p>
-					<Textarea
-						bind:ref={textareaRef}
-						bind:value
-						placeholder="Type a message…"
-						rows={expanded ? 6 : 1}
-						wrap="soft"
-						enterkeyhint={enterSends ? 'send' : 'enter'}
-						aria-describedby="composer-enter-hint"
-						{disabled}
-						onkeydown={handleKeyDown}
-						oninput={handleInput}
-						onpaste={handlePaste}
-						class={COMPOSER_INPUT_WRAP_CLASS}
-						style={`max-height: ${expanded ? 320 : 128}px; min-height: ${expanded ? 144 : 44}px;`}
-					/>
+					<InputGroup.Root
+						class="h-auto min-h-12 items-end gap-1 rounded-3xl border border-border/70 bg-card p-1 shadow-xs has-[textarea]:rounded-3xl"
+						onclick={(event) => {
+							if (event.target === event.currentTarget) textareaRef?.focus();
+						}}
+					>
+						<InputGroup.Addon align="inline-start" class="h-auto p-0">
+							<ChatComposerActions
+								onTakePhoto={takePhoto}
+								onTakeVideo={takeVideo}
+								onPickImage={pickImage}
+								onPickDocument={pickDocument}
+								onPickGif={() => (gifPickerOpen = true)}
+								onPickEmoji={() => (emojiPickerOpen = true)}
+								onCreatePoll={() => (pollDialogOpen = true)}
+								onCreateEvent={() => (eventDialogOpen = true)}
+							/>
+						</InputGroup.Addon>
+						<InputGroup.Textarea
+							bind:ref={textareaRef}
+							bind:value
+							placeholder="Message"
+							aria-label="Message"
+							rows={expanded ? 6 : 1}
+							wrap="soft"
+							enterkeyhint={enterSends ? 'send' : 'enter'}
+							aria-describedby="composer-enter-hint"
+							{disabled}
+							onkeydown={handleKeyDown}
+							oninput={handleInput}
+							onpaste={handlePaste}
+							class={COMPOSER_INPUT_WRAP_CLASS}
+							style={`max-height: ${expanded ? 320 : 128}px; min-height: ${expanded ? 144 : 40}px;`}
+						/>
+					</InputGroup.Root>
 				</div>
 				{#if showMic}
 					<button
 						type="button"
-						class="flex size-11 shrink-0 touch-none items-center justify-center rounded-xl bg-primary text-primary-foreground transition-transform active:scale-95"
+						class="flex size-12 shrink-0 touch-none items-center justify-center rounded-full bg-primary text-primary-foreground shadow-sm transition-transform active:scale-95"
 						onpointerdown={startVoice}
 						aria-label="Hold to record voice note"
 						title="Hold to record voice note"
@@ -1253,15 +1259,27 @@
 				{:else}
 					<Button
 						type="submit"
-						class="h-11 shrink-0 rounded-xl px-4"
+						class="size-12 shrink-0 rounded-full p-0"
+						aria-label="Send message"
+						title="Send message"
 						disabled={disabled ||
 							attachmentsProcessing ||
 							(!value.trim() && pendingAttachments.length === 0)}
 					>
-						<SendHorizontal class="size-4" />
+						<SendHorizontal class="size-5" />
 					</Button>
 				{/if}
 			{/if}
 		</div>
+		<!-- Off-screen sizing mirror for the composer textarea (see resizeTextarea). -->
+		<textarea
+			bind:this={sizerRef}
+			rows="1"
+			wrap="soft"
+			tabindex="-1"
+			aria-hidden="true"
+			class={COMPOSER_INPUT_WRAP_CLASS}
+			style="position: fixed; top: 0; left: -9999px; width: 0; height: auto; min-height: 0; overflow: hidden; visibility: hidden; pointer-events: none;"
+		></textarea>
 	</form>
 </div>

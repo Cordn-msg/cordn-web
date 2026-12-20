@@ -1,17 +1,11 @@
-<script lang="ts" module>
-	let sharedSavedReactions = $state<string[] | null>(null);
-</script>
-
 <script lang="ts">
 	import { Button } from '$lib/components/ui/button';
-	import * as Sheet from '$lib/components/ui/sheet';
 	import {
 		DropdownMenuRoot,
 		DropdownMenuContent,
 		DropdownMenuItem,
 		DropdownMenuTrigger
 	} from '$lib/components/ui/dropdown-menu';
-	import { Input } from '$lib/components/ui/input';
 	import {
 		Tooltip,
 		TooltipContent,
@@ -23,8 +17,7 @@
 	import Avatar from '$lib/components/Avatar.svelte';
 	import CustomEmoji from './CustomEmoji.svelte';
 	import EmojiPicker from './EmojiPicker.svelte';
-	import { emojiMapFromTags, nameOfWholeShortcode, type EmojiDisplay } from '$lib/chat/emoji';
-	import { packEmojiByName } from '$lib/services/chatEmojiPacks.svelte';
+	import { emojiMapFromTags, type EmojiDisplay } from '$lib/chat/emoji';
 	import { useProfile } from '$lib/services/useProfile.svelte';
 	import { ensureProfileLoaded } from '$lib/queries/chatProfileQueries';
 	import * as Marker from '$lib/components/ui/marker/index.js';
@@ -46,31 +39,33 @@
 	import Info from '@lucide/svelte/icons/info';
 	import Pencil from '@lucide/svelte/icons/pencil';
 	import SmilePlus from '@lucide/svelte/icons/smile-plus';
-	import Smile from '@lucide/svelte/icons/smile';
 	import Pin from '@lucide/svelte/icons/pin';
 	import X from '@lucide/svelte/icons/x';
 	import Plus from '@lucide/svelte/icons/plus';
-	import { cn, copyToClipboard, downloadObjectUrl } from '$lib/utils';
+	import { cn, copyToClipboard } from '$lib/utils';
 	import { openMessageLink } from '$lib/utils/groupShareLink';
 	import { resolve } from '$app/paths';
 	import type { ChatMessage } from './chat.types';
 	import ChatInlineBody from '$lib/chat/ChatInlineBody.svelte';
-	import { ChatKinds } from '$lib/chat/kinds';
-	import { isCalendarEventKind } from '$lib/chat/calendar';
 	import ChatMessageMedia from './ChatMessageMedia.svelte';
-	import { peekMessageMedia, resolveMessageMedia } from '$lib/services/chatMediaStorage.svelte';
+	import {
+		canCancelEventMessage,
+		canDeleteMessage,
+		canEditEventMessage,
+		canEditMessage,
+		canPinMessage,
+		canReplyMessage,
+		isSelectableMessage
+	} from '$lib/chat/messageSelection';
+	import { downloadChatMessageMedia, hasDownloadableMessageMedia } from '$lib/chat/messageMedia';
 	import {
 		MESSAGE_LINK_WRAP_CLASS,
 		MESSAGE_PART_CONTAINER_CLASS,
 		MESSAGE_TEXT_WRAP_CLASS
 	} from '$lib/chat/messageTextClasses';
-	import {
-		getCachedChatMessageParts,
-		loadCustomChatReactions,
-		saveCustomChatReactions
-	} from './chatMessageRenderCache';
-
-	const REACTIONS = ['👍', '❤️', '😂', '😮', '🎉', '🔥'] as const;
+	import { getCachedChatMessageParts } from './chatMessageRenderCache';
+	import ChatReactionPicker from './ChatReactionPicker.svelte';
+	import { persistCustomReaction } from './reactionPicker.svelte';
 
 	let {
 		message,
@@ -93,7 +88,11 @@
 		onOpenRich = () => {},
 		onPin = () => {},
 		onVote = () => Promise.resolve(false),
-		highlighted = false
+		highlighted = false,
+		selectionMode = false,
+		selected = false,
+		onSelectionStart = () => {},
+		onSelectionToggle = () => {}
 	}: {
 		message: ChatMessage;
 		groupId?: string;
@@ -113,7 +112,7 @@
 		/** Open the calendar event composer for an own event (same `d`). */
 		onEditEvent?: (message: ChatMessage) => void;
 		onCancelEvent?: (message: ChatMessage) => void | Promise<void>;
-		onDelete?: (message: ChatMessage) => void | Promise<void>;
+		onDelete?: (message: ChatMessage) => void | Promise<unknown>;
 		onRetrySend?: (message: ChatMessage) => void | Promise<void>;
 		/** A send held back only by its custom emoji: send the text without them. */
 		onSendWithoutEmoji?: (message: ChatMessage) => void | Promise<void>;
@@ -123,16 +122,19 @@
 		/** Cast a poll vote (kind 1018): complete selection of option ids. */
 		onVote?: (message: ChatMessage, optionIds: string[]) => void | Promise<boolean>;
 		highlighted?: boolean;
+		selectionMode?: boolean;
+		selected?: boolean;
+		onSelectionStart?: (message: ChatMessage) => void;
+		onSelectionToggle?: (message: ChatMessage) => void;
 	} = $props();
 	let reactionMenuOpen = $state(false);
 	let reactionGroupOpen = $state(false);
 	let actionsMenuOpen = $state(false);
 	let reactionEmojiPickerOpen = $state(false);
-	let customReaction = $state('');
 	let interactionControlsActive = $state(false);
-	let mobileSheetOpen = $state(false);
 	let isHolding = $state(false);
 	let holdTimer: ReturnType<typeof setTimeout> | null = null;
+	let longPressFired = false;
 	let coarsePointerActive = false;
 	let gestureActive = false;
 	let touchStartX = 0;
@@ -150,13 +152,9 @@
 	// would target an event id that doesn't exist and silently no-op (no chip
 	// could ever land), so those actions must not appear. Confirmed rows carry
 	// 'sent' (or nothing when inbound).
-	const isStoredEvent = $derived(
-		message.deliveryState === undefined || message.deliveryState === 'sent'
-	);
-	const savedReactions = $derived(sharedSavedReactions ?? []);
-	const availableReactions = $derived.by(() => [...REACTIONS, ...savedReactions]);
 	const shouldMountInteractionControls = $derived(
-		interactionControlsActive || reactionMenuOpen || actionsMenuOpen || reactionEmojiPickerOpen
+		!selectionMode &&
+			(interactionControlsActive || reactionMenuOpen || actionsMenuOpen || reactionEmojiPickerOpen)
 	);
 	const replySwipeDirection = $derived(isOwn ? -1 : 1);
 	const replySwipeProgress = $derived(Math.min(Math.abs(swipeOffset) / SWIPE_REPLY_THRESHOLD, 1));
@@ -193,7 +191,7 @@
 						? 'border-destructive/40 bg-primary text-primary-foreground'
 						: 'border-primary bg-primary text-primary-foreground'
 					: 'border-border bg-card'
-			} ${highlighted ? 'border-amber-400 bg-amber-50/70 ring-4 ring-amber-300/35 shadow-xl scale-[1.015] animate-pulse' : ''}`
+			} ${highlighted ? 'border-amber-400 bg-amber-50/70 ring-4 ring-amber-300/35 shadow-xl scale-[1.015] animate-pulse' : ''} ${selected ? 'ring-2 ring-primary ring-offset-2 ring-offset-background' : ''}`
 	);
 	const profileState = useProfile(() => message.author);
 	const profile = $derived(profileState.current);
@@ -230,45 +228,11 @@
 			: []
 	);
 
-	$effect(() => {
-		if (sharedSavedReactions === null) {
-			sharedSavedReactions = loadCustomChatReactions();
-		}
-	});
-
-	function normalizeCustomReaction(value: string) {
-		const trimmed = value.trim();
-		if (!trimmed) return '';
-		if (nameOfWholeShortcode(trimmed)) return trimmed;
-		if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
-			const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-			const [first] = Array.from(segmenter.segment(trimmed));
-			return first?.segment ?? '';
-		}
-		return Array.from(trimmed)[0] ?? '';
-	}
-
-	const localPackEmoji = $derived(packEmojiByName());
-
-	function localReactionDisplay(value: string): EmojiDisplay | undefined {
-		const name = nameOfWholeShortcode(value);
-		if (!name) return undefined;
-		const emoji = localPackEmoji.get(name);
-		return emoji ? { name: emoji.name, url: emoji.url } : undefined;
-	}
-
 	function reactionDisplay(
 		emoji: string,
 		views: ChatMessage['reactionEmojiViews']
 	): { display: EmojiDisplay; mediaKeyBase64?: string } | undefined {
 		return views?.[emoji];
-	}
-
-	function persistCustomReaction(reaction: string) {
-		if (REACTIONS.includes(reaction as (typeof REACTIONS)[number])) return;
-		if (savedReactions.includes(reaction)) return;
-		sharedSavedReactions = [...savedReactions, reaction];
-		saveCustomChatReactions(sharedSavedReactions);
 	}
 
 	function activateInteractionControls() {
@@ -280,17 +244,15 @@
 		interactionControlsActive = false;
 	}
 
-	// Every action lands through one of three surfaces (dropdowns auto-close on
-	// select, the sheet does not) — one dismiss helper keeps them in lockstep.
+	// Dropdowns auto-close on select; this dismisses the menu for actions that
+	// open another surface (rich view, edit, delete, ...).
 	function dismissActionSurfaces() {
 		actionsMenuOpen = false;
-		mobileSheetOpen = false;
 	}
 
 	function openReactionEmojiPicker() {
 		reactionMenuOpen = false;
 		actionsMenuOpen = false;
-		mobileSheetOpen = false;
 		reactionEmojiPickerOpen = true;
 	}
 
@@ -308,51 +270,37 @@
 	}
 
 	function handleReplyAction() {
-		if (message.deleted) return;
+		if (!canReplyMessage(message)) return;
 		dismissActionSurfaces();
 		onReply(message);
 	}
 
-	async function handleCustomReaction() {
-		if (message.deleted) return;
-
-		const reaction = normalizeCustomReaction(customReaction);
-		if (!reaction) return;
-		persistCustomReaction(reaction);
-		await toggleReaction(reaction);
-		customReaction = '';
-		reactionMenuOpen = false;
-		dismissActionSurfaces();
-	}
-
 	function startEditing() {
-		if (!isOwn || message.deleted) return;
+		if (!canEditMessage(message)) return;
 		dismissActionSurfaces();
 		onEdit(message);
 	}
 
 	function editEvent() {
-		if (!isOwn || message.deleted) return;
+		if (!canEditEventMessage(message)) return;
 		dismissActionSurfaces();
 		onEditEvent(message);
 	}
 
 	function cancelEvent() {
-		if (!isOwn || message.deleted) return;
+		if (!canCancelEventMessage(message)) return;
 		dismissActionSurfaces();
 		void onCancelEvent(message);
 	}
 
 	function handleReactionMenuOpenChange(open: boolean) {
 		reactionMenuOpen = open;
-		if (!open) customReaction = '';
 	}
 
 	function handleActionsMenuOpenChange(open: boolean) {
 		actionsMenuOpen = open;
 		if (!open) {
 			reactionMenuOpen = false;
-			customReaction = '';
 		}
 	}
 
@@ -367,35 +315,21 @@
 		await copyToClipboard(message.text);
 	}
 
-	const hasDownloadableMedia = $derived(
-		Boolean(message.media || (message.tags && peekMessageMedia(message.tags)))
-	);
+	const hasDownloadableMedia = $derived(hasDownloadableMessageMedia(message));
 
 	async function handleDownloadMedia() {
 		dismissActionSurfaces();
-		// Optimistic (still uploading): fall back to the local preview if present.
-		if (message.media) {
-			if (message.media.previewUrl)
-				downloadObjectUrl(message.media.previewUrl, message.media.filename);
-			return;
-		}
-		if (!message.tags || !message.mediaKeyBase64) return;
-		const resolved = await resolveMessageMedia({
-			messageId: message.eventId,
-			tags: message.tags,
-			mediaKeyBase64: message.mediaKeyBase64
-		});
-		if (resolved) downloadObjectUrl(resolved.url, resolved.filename);
+		await downloadChatMessageMedia(message);
 	}
 
 	async function deleteMessage() {
-		if (!isOwn || message.deleted) return;
+		if (!canDeleteMessage(message)) return;
 		dismissActionSurfaces();
 		await onDelete(message);
 	}
 
 	function handlePinAction() {
-		if (message.deleted) return;
+		if (!canPinMessage(message)) return;
 		dismissActionSurfaces();
 		onPin(message);
 	}
@@ -410,9 +344,10 @@
 		gestureActive = false;
 		isDragging = false;
 		swipeOffset = 0;
+		longPressFired = false;
 	}
 
-	// Long-press opens the mobile action sheet (WhatsApp/Telegram convention);
+	// Long-press enters multi-message selection (WhatsApp/Telegram convention);
 	// any movement beyond the gesture tolerance cancels it so scrolling stays pure.
 	function startHoldTimer() {
 		cancelHoldTimer();
@@ -421,8 +356,11 @@
 			holdTimer = null;
 			isHolding = false;
 			swipeOffset = 0;
-			mobileSheetOpen = true;
-			navigator.vibrate?.(10);
+			longPressFired = true;
+			if (!selectionMode && isSelectableMessage(message)) {
+				onSelectionStart(message);
+				navigator.vibrate?.(10);
+			}
 		}, LONG_PRESS_MS);
 	}
 
@@ -442,15 +380,17 @@
 		coarsePointerActive = event.pointerType !== 'mouse';
 		if (!isCoarsePointer(event)) return;
 		if (event.button !== 0) return;
+		if (selectionMode || message.deleted) return;
 		// Media controls own their gestures: Chromium delivers video-control
 		// taps/drags (play/pause, scrubbing) as pointer events on the <video>,
-		// and they must not start the long-press sheet or the swipe-to-reply.
+		// and they must not start the long-press selection or the swipe-to-reply.
 		if (event.target instanceof Element && event.target.closest('video, audio')) return;
 
 		touchStartX = event.clientX;
 		touchStartY = event.clientY;
 		swipeOffset = 0;
 		isDragging = false;
+		longPressFired = false;
 		gestureActive = true;
 		startHoldTimer();
 	}
@@ -479,13 +419,22 @@
 	function handleBubblePointerUp(event: PointerEvent) {
 		if (!isCoarsePointer(event) || !gestureActive) return;
 
-		if (!message.deleted && Math.abs(swipeOffset) >= SWIPE_REPLY_THRESHOLD) {
+		if (longPressFired) {
+			resetGesture();
+			return;
+		}
+
+		if (
+			!selectionMode &&
+			canReplyMessage(message) &&
+			Math.abs(swipeOffset) >= SWIPE_REPLY_THRESHOLD
+		) {
 			onReply(message);
 			resetGesture();
 			return;
 		}
 
-		// Plain tap is a no-op: long-press opens the action sheet, swipe replies.
+		// Plain tap is a no-op: long-press enters selection, swipe replies.
 		resetGesture();
 	}
 
@@ -495,101 +444,6 @@
 </script>
 
 <div class="flex flex-col gap-2">
-	{#snippet reactionChoices(touch = false)}
-		<!-- One picker, two renderings: standard reactions wrap; the custom-emoji
-	     button opens the shared searchable EmojiPicker sheet instead of mounting
-	     every pack emoji in this menu. Desktop caps the grid and scrolls
-	     vertically; the mobile sheet wraps and scrolls as a whole. -->
-		<div
-			class={touch
-				? 'flex flex-wrap gap-1'
-				: 'no-scrollbar flex max-h-[8.5rem] max-w-[15rem] flex-wrap gap-1 overflow-y-auto p-0.5'}
-			role="group"
-			aria-label="Quick reactions"
-		>
-			{#each availableReactions as reaction (reaction)}
-				{#if touch}
-					<button
-						type="button"
-						class="flex size-11 shrink-0 items-center justify-center rounded-xl text-xl transition-colors hover:bg-muted/40"
-						aria-label={`React ${reaction}`}
-						onclick={() => void chooseReaction(reaction)}
-					>
-						{#if localReactionDisplay(reaction)}
-							<CustomEmoji
-								display={localReactionDisplay(reaction)!}
-								gateAutoLoad={false}
-								sizeClass="size-5"
-							/>
-						{:else}
-							{reaction}
-						{/if}
-					</button>
-				{:else}
-					<DropdownMenuItem
-						onSelect={() => void chooseReaction(reaction)}
-						class="flex size-10 shrink-0 items-center justify-center rounded-xl p-0 text-lg"
-					>
-						{#if localReactionDisplay(reaction)}
-							<CustomEmoji
-								display={localReactionDisplay(reaction)!}
-								gateAutoLoad={false}
-								sizeClass="size-5"
-							/>
-						{:else}
-							{reaction}
-						{/if}
-					</DropdownMenuItem>
-				{/if}
-			{/each}
-		</div>
-		<div class="flex shrink-0 flex-col gap-1 border-t border-border/70 pt-1.5">
-			{#if localPackEmoji.size > 0}
-				{#if touch}
-					<button
-						type="button"
-						class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors hover:bg-muted/40"
-						onclick={openReactionEmojiPicker}
-					>
-						<Smile class="size-4 shrink-0 text-muted-foreground" />
-						<span>Custom emoji</span>
-					</button>
-				{:else}
-					<DropdownMenuItem onSelect={openReactionEmojiPicker} class="gap-2">
-						<Smile class="size-4" />
-						<span>Custom emoji</span>
-					</DropdownMenuItem>
-				{/if}
-			{/if}
-			<form
-				class="flex items-center gap-1"
-				onsubmit={async (event) => {
-					event.preventDefault();
-					await handleCustomReaction();
-				}}
-			>
-				<Input
-					bind:value={customReaction}
-					class="h-10 w-12 rounded-xl border border-border/70 bg-background px-2 text-center text-base"
-					placeholder=""
-					maxlength={40}
-					aria-label="Custom reaction"
-					oninput={() => {
-						customReaction = normalizeCustomReaction(customReaction);
-					}}
-				/>
-				<Button
-					type="submit"
-					variant="ghost"
-					size="icon-sm"
-					class="rounded-xl bg-background"
-					aria-label="Confirm custom reaction"
-				>
-					<Plus class="size-4" />
-				</Button>
-			</form>
-		</div>
-	{/snippet}
 	{#if showDayLabel}
 		<Marker.Root variant="separator" class="px-2 py-1 text-[11px] font-medium">
 			<Marker.Content class="inline-flex items-center gap-1.5">
@@ -752,18 +606,29 @@
 			{#if !isOwn}
 				<div class="flex h-8 w-8 shrink-0 items-end">
 					{#if showAvatar}
-						<a
-							href={authorHref}
-							class="rounded-full focus-visible:ring-2 focus-visible:ring-ring"
-							aria-label={`Open profile for ${displayName}`}
-						>
-							<Avatar
-								pubkey={message.author}
-								picture={profile?.picture}
-								size="h-8 w-8"
-								alt={displayName}
-							/>
-						</a>
+						{#if selectionMode}
+							<div>
+								<Avatar
+									pubkey={message.author}
+									picture={profile?.picture}
+									size="h-8 w-8"
+									alt={displayName}
+								/>
+							</div>
+						{:else}
+							<a
+								href={authorHref}
+								class="rounded-full focus-visible:ring-2 focus-visible:ring-ring"
+								aria-label={`Open profile for ${displayName}`}
+							>
+								<Avatar
+									pubkey={message.author}
+									picture={profile?.picture}
+									size="h-8 w-8"
+									alt={displayName}
+								/>
+							</a>
+						{/if}
 					{:else}
 						<div class="h-8 w-8" aria-hidden="true"></div>
 					{/if}
@@ -799,7 +664,7 @@
 									isOwn ? 'right-full mr-1.5' : 'left-full ml-1.5'
 								)}
 							>
-								{#if !message.deleted}
+								{#if canReplyMessage(message)}
 									<Tooltip>
 										<TooltipTrigger>
 											{#snippet child({ props })}
@@ -820,7 +685,7 @@
 									</Tooltip>
 								{/if}
 
-								{#if !message.deleted && isStoredEvent}
+								{#if canReplyMessage(message)}
 									<DropdownMenuRoot
 										bind:open={reactionMenuOpen}
 										onOpenChange={handleReactionMenuOpenChange}
@@ -852,9 +717,12 @@
 											side="bottom"
 											align={isOwn ? 'start' : 'end'}
 											sideOffset={8}
-											class="flex min-w-0 flex-col gap-1 rounded-2xl p-1"
+											class="w-72 max-w-[calc(100vw-1rem)] p-2"
 										>
-											{@render reactionChoices()}
+											<ChatReactionPicker
+												onReact={(reaction) => chooseReaction(reaction)}
+												onOpenCustomEmoji={openReactionEmojiPicker}
+											/>
 										</DropdownMenuContent>
 									</DropdownMenuRoot>
 								{/if}
@@ -909,14 +777,17 @@
 										side="bottom"
 										align={isOwn ? 'start' : 'end'}
 										sideOffset={8}
-										class="w-64 rounded-xl sm:w-44"
+										class="w-72 max-w-[calc(100vw-1rem)] rounded-xl p-1.5"
 									>
 										<!-- The icon bar is hidden by a container query, but this menu is
 										     portaled outside that container; keep its fallback items at every
 										     width so a narrow message column never loses them. -->
 										<div class="flex flex-col gap-1 border-b border-border/70 pb-1">
-											{#if !message.deleted && isStoredEvent}
-												{@render reactionChoices()}
+											{#if canReplyMessage(message)}
+												<ChatReactionPicker
+													onReact={(reaction) => chooseReaction(reaction)}
+													onOpenCustomEmoji={openReactionEmojiPicker}
+												/>
 												<DropdownMenuItem onSelect={handleReplyAction} class="mt-1 gap-2">
 													<CornerUpLeft class="size-4" />
 													<span>Reply</span>
@@ -933,6 +804,18 @@
 												<span>Copy</span>
 											</DropdownMenuItem>
 										{/if}
+										{#if isSelectableMessage(message)}
+											<DropdownMenuItem
+												onSelect={() => {
+													dismissActionSurfaces();
+													onSelectionStart(message);
+												}}
+												class="gap-2"
+											>
+												<Check class="size-4" />
+												<span>Select</span>
+											</DropdownMenuItem>
+										{/if}
 
 										{#if hasDownloadableMedia}
 											<DropdownMenuItem onSelect={handleDownloadMedia} class="gap-2">
@@ -941,14 +824,14 @@
 											</DropdownMenuItem>
 										{/if}
 
-										{#if !message.deleted}
+										{#if canPinMessage(message)}
 											<DropdownMenuItem onSelect={handlePinAction} class="gap-2">
 												<Pin class="size-4" />
 												<span>{message.pinned ? 'Unpin' : 'Pin'}</span>
 											</DropdownMenuItem>
 										{/if}
 
-										{#if isOwn && !message.deleted && isStoredEvent && message.kind !== ChatKinds.Poll && message.kind !== ChatKinds.Call && !isCalendarEventKind(message.kind)}
+										{#if canEditMessage(message)}
 											<!-- Polls are immutable once cast: an edit would swap the question
 											     under standing votes. -->
 											<DropdownMenuItem onSelect={startEditing} class="gap-2">
@@ -957,7 +840,7 @@
 											</DropdownMenuItem>
 										{/if}
 
-										{#if isOwn && !message.deleted && !message.calendarCancelled && isStoredEvent && isCalendarEventKind(message.kind)}
+										{#if canEditEventMessage(message)}
 											<!-- A calendar event revises through its own composer (same `d`),
 											     never as a text edit. -->
 											<DropdownMenuItem onSelect={editEvent} class="gap-2">
@@ -966,12 +849,12 @@
 											</DropdownMenuItem>
 										{/if}
 
-										{#if isOwn && !message.deleted && message.kind !== ChatKinds.Call && !(isStoredEvent && isCalendarEventKind(message.kind))}
+										{#if canDeleteMessage(message)}
 											<DropdownMenuItem onSelect={deleteMessage} class="gap-2 text-destructive">
 												<Trash2 class="size-4" />
 												<span>Delete</span>
 											</DropdownMenuItem>
-										{:else if isOwn && !message.deleted && !message.calendarCancelled && isStoredEvent && isCalendarEventKind(message.kind)}
+										{:else if canCancelEventMessage(message)}
 											<!-- Same slot as any message's Delete, but a confirmed event is
 											     cancelled through its addressable `a` deletion — a single
 											     revision delete would resurrect the previous revision.
@@ -1263,119 +1146,36 @@
 							{/each}
 						</div>
 					{/if}
+
+					{#if selectionMode && isSelectableMessage(message)}
+						<button
+							type="button"
+							class="absolute inset-0 z-30 rounded-2xl focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+							aria-label={selected ? 'Deselect message' : 'Select message'}
+							aria-pressed={selected}
+							onclick={(event) => {
+								event.stopPropagation();
+								onSelectionToggle(message);
+							}}
+						></button>
+						{#if selected}
+							<span
+								class="pointer-events-none absolute top-1 right-1 z-40 flex size-5 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-sm"
+								aria-hidden="true"
+							>
+								<Check class="size-3.5" />
+							</span>
+						{/if}
+					{/if}
 				</div>
 			</div>
 
-			{#if mobileSheetOpen}
-				<!-- Mobile long-press actions as a bottom sheet: portals + fixed positioning
-		     mean it can never be clipped by the scroll container or panes, and the
-		     thumb-zone placement matches the rest of the mobile UI. -->
-				<Sheet.Root bind:open={mobileSheetOpen}>
-					<Sheet.Content side="bottom" class="pb-safe">
-						<Sheet.Header>
-							<Sheet.Title>Message actions</Sheet.Title>
-							<Sheet.Description class="sr-only"
-								>React, reply, or manage this message</Sheet.Description
-							>
-						</Sheet.Header>
-						<div class="flex flex-col gap-3 px-4 pb-4">
-							{#if !message.deleted && isStoredEvent}
-								{@render reactionChoices(true)}
-							{/if}
-							<div class="flex flex-col gap-1">
-								{#if !message.deleted}
-									<button
-										type="button"
-										class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors hover:bg-muted/40"
-										onclick={handleReplyAction}
-									>
-										<CornerUpLeft class="size-4 shrink-0 text-muted-foreground" />
-										<span>Reply</span>
-									</button>
-								{/if}
-								<button
-									type="button"
-									class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors hover:bg-muted/40"
-									onclick={handleCopyMessage}
-								>
-									<Copy class="size-4 shrink-0 text-muted-foreground" />
-									<span>Copy</span>
-								</button>
-								{#if hasDownloadableMedia}
-									<button
-										type="button"
-										class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors hover:bg-muted/40"
-										onclick={handleDownloadMedia}
-									>
-										<Download class="size-4 shrink-0 text-muted-foreground" />
-										<span>Download</span>
-									</button>
-								{/if}
-								{#if !message.deleted}
-									<button
-										type="button"
-										class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors hover:bg-muted/40"
-										onclick={handlePinAction}
-									>
-										<Pin class="size-4 shrink-0 text-muted-foreground" />
-										<span>{message.pinned ? 'Unpin' : 'Pin'}</span>
-									</button>
-								{/if}
-								<button
-									type="button"
-									class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors hover:bg-muted/40"
-									onclick={openRich}
-								>
-									<Info class="size-4 shrink-0 text-muted-foreground" />
-									<span>Message info</span>
-								</button>
-								{#if isOwn && !message.deleted && isStoredEvent && message.kind !== ChatKinds.Poll && message.kind !== ChatKinds.Call && !isCalendarEventKind(message.kind)}
-									<button
-										type="button"
-										class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors hover:bg-muted/40"
-										onclick={startEditing}
-									>
-										<Pencil class="size-4 shrink-0 text-muted-foreground" />
-										<span>Edit</span>
-									</button>
-								{/if}
-								{#if isOwn && !message.deleted && !message.calendarCancelled && isStoredEvent && isCalendarEventKind(message.kind)}
-									<button
-										type="button"
-										class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors hover:bg-muted/40"
-										onclick={editEvent}
-									>
-										<Pencil class="size-4 shrink-0 text-muted-foreground" />
-										<span>Edit event</span>
-									</button>
-								{/if}
-								{#if isOwn && !message.deleted && message.kind !== ChatKinds.Call && !(isStoredEvent && isCalendarEventKind(message.kind))}
-									<button
-										type="button"
-										class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors hover:bg-muted/40"
-										onclick={deleteMessage}
-									>
-										<Trash2 class="size-4 shrink-0 text-muted-foreground" />
-										<span>Delete</span>
-									</button>
-								{:else if isOwn && !message.deleted && !message.calendarCancelled && isStoredEvent && isCalendarEventKind(message.kind)}
-									<button
-										type="button"
-										class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors hover:bg-muted/40"
-										onclick={cancelEvent}
-									>
-										<Trash2 class="size-4 shrink-0 text-muted-foreground" />
-										<span>Cancel event</span>
-									</button>
-								{/if}
-							</div>
-						</div>
-					</Sheet.Content>
-				</Sheet.Root>
-			{/if}
 			<EmojiPicker
 				bind:open={reactionEmojiPickerOpen}
-				onPick={(code) => void chooseReaction(code)}
+				onPick={(code) => {
+					persistCustomReaction(code);
+					void chooseReaction(code);
+				}}
 			/>
 		</article>
 	{/if}
