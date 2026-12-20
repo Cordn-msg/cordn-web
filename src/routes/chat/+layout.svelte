@@ -8,7 +8,11 @@
 	import BatteryOptimizationBanner from '$lib/components/chat/BatteryOptimizationBanner.svelte';
 	import NativeGroupMetaSync from '$lib/components/chat/NativeGroupMetaSync.svelte';
 	import CallSurface from '$lib/components/chat/CallSurface.svelte';
-	import { isNativePlatform, initBackButtonHandler } from '$lib/services/nativeBridge';
+	import {
+		isNativePlatform,
+		initBackButtonHandler,
+		hasOpenEscapeOverlay
+	} from '$lib/services/nativeBridge';
 	import { onMount, untrack } from 'svelte';
 	import { get } from 'svelte/store';
 	import {
@@ -75,7 +79,11 @@
 				chatLayout.mobileSidebarOpen.set(false);
 				return true;
 			}
-			return false;
+			// Let an open dialog/menu consume Back first (generic Escape path in
+			// nativeBridge), then exit message selection before leaving the route.
+			if (hasOpenEscapeOverlay()) return false;
+			const consumeSelectionBack = get(chatLayout.selectionBackHandler);
+			return consumeSelectionBack?.() ?? false;
 		});
 	});
 

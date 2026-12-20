@@ -776,6 +776,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'Bots say so beside their name',
 		body: '- ✨ Profiles that identify as a bot — the NIP-24 bot flag in their kind 0 — now carry a small robot icon beside their name: on messages, chat titles, profiles, member lists, and the directory when starting a chat or inviting someone.\n- 🔄 The mark comes only from the profile’s own flag, and editing your profile in Cordn preserves it.'
+	},
+	{
+		id: 'cordn-news-2026-12-20-message-selection-composer',
+		createdAt: Date.UTC(2026, 11, 20),
+		version: 1,
+		title: 'Select several messages, and a calmer composer',
+		body: '- ✨ Long-press a message — or choose **Select** from its menu — to start selecting; tap other messages to add or remove them. The header becomes an action bar with copy, delete for your own selected messages (one confirmation covers the batch; messages from others stay), and for a single message the usual reply, react, pin, edit, event, download and info actions.\n- ✨ Reactions now share one picker in hover controls, message menus and the selection bar: six quick reactions, saved custom reactions, custom emoji from your packs, and a field to add a custom reaction.\n- 🔄 The composer is now one rounded pill: the attachment and emoji menu sits inside, with a round mic or send button beside it. It grows with the draft and collapsing a line no longer makes the chat jump.\n- 🔄 Reply and Pin are offered only on confirmed messages that have a stored event to target, so they no longer appear on a message that is still queued or failed.'
 	}
 ];
 

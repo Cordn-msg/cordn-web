@@ -5,11 +5,15 @@ const CHAT_LAYOUT_CONTEXT = Symbol('chat-layout-context');
 
 export type ChatLayoutContext = {
 	mobileSidebarOpen: Writable<boolean>;
+	/** Set by the open chat while message selection is active; returns true when
+	 *  it consumed a Back press by leaving selection mode. */
+	selectionBackHandler: Writable<(() => boolean) | null>;
 };
 
 export function createChatLayoutContext(): ChatLayoutContext {
 	return {
-		mobileSidebarOpen: writable(false)
+		mobileSidebarOpen: writable(false),
+		selectionBackHandler: writable(null)
 	};
 }
 

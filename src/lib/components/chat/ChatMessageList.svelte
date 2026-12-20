@@ -34,6 +34,10 @@
 		onOpenRich = () => {},
 		onPin = () => {},
 		onVote = () => Promise.resolve(false),
+		selectionMode = false,
+		selectedIds = new Set<string>(),
+		onSelectionStart = () => {},
+		onSelectionToggle = () => {},
 		unreadReferenceCount = 0,
 		unreadCount = 0,
 		onNavigateToReference = () => {}
@@ -68,7 +72,7 @@
 		/** Open the calendar event composer for an own event (same `d`). */
 		onEditEvent?: (message: ChatMessage) => void;
 		onCancelEvent?: (message: ChatMessage) => void | Promise<void>;
-		onDelete?: (message: ChatMessage) => void | Promise<void>;
+		onDelete?: (message: ChatMessage) => void | Promise<unknown>;
 		onRetrySend?: (message: ChatMessage) => void | Promise<void>;
 		onSendWithoutEmoji?: (message: ChatMessage) => void | Promise<void>;
 		onVisibleUnreadReference?: (message: ChatMessage) => void;
@@ -81,6 +85,10 @@
 		onPin?: (message: ChatMessage) => void;
 		/** Cast a poll vote (kind 1018): complete selection of option ids. */
 		onVote?: (message: ChatMessage, optionIds: string[]) => void | Promise<boolean>;
+		selectionMode?: boolean;
+		selectedIds?: ReadonlySet<string>;
+		onSelectionStart?: (message: ChatMessage) => void;
+		onSelectionToggle?: (message: ChatMessage) => void;
 	} = $props();
 	let container: HTMLDivElement | null = $state(null);
 	let highlightedMessageId = $state('');
@@ -929,6 +937,10 @@
 								{onOpenRich}
 								{onPin}
 								{onVote}
+								{selectionMode}
+								selected={selectedIds.has(message.id)}
+								{onSelectionStart}
+								{onSelectionToggle}
 								highlighted={highlightedMessageId === message.id}
 							/>
 						</div>

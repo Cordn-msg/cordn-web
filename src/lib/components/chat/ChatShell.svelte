@@ -2,11 +2,14 @@
 	import { untrack } from 'svelte';
 	import ChatComposer from './ChatComposer.svelte';
 	import ChatHeader from './ChatHeader.svelte';
+	import ChatSelectionBar from './ChatSelectionBar.svelte';
 	import ChatMessageList from './ChatMessageList.svelte';
 	import ChatPinnedRibbon from './ChatPinnedRibbon.svelte';
 	import ChatDetailSidebar from './ChatDetailSidebar.svelte';
 	import GroupSectionNav from './GroupSectionNav.svelte';
 	import * as Sheet from '$lib/components/ui/sheet';
+	import * as Dialog from '$lib/components/ui/dialog';
+	import { Button } from '$lib/components/ui/button';
 	import * as Resizable from '$lib/components/ui/resizable';
 	import { IsMobile } from '$lib/hooks/is-mobile.svelte';
 	import { page } from '$app/state';
@@ -41,6 +44,9 @@
 		clearMediaUploadProgress
 	} from '$lib/services/chatMediaStorage.svelte';
 	import { randomMediaFilename } from '$lib/services/mediaSniff';
+	import { downloadChatMessageMedia, hasDownloadableMessageMedia } from '$lib/chat/messageMedia';
+	import { getChatLayoutContext } from './chatLayoutContext';
+	import { hasOpenEscapeOverlay } from '$lib/services/nativeBridge';
 	import { type RecordingResult } from '$lib/services/voiceRecorder.svelte';
 	import { manager } from '$lib/services/accountManager.svelte';
 	import {
@@ -91,7 +97,7 @@
 	import { foldReactionMarkers } from './reactionMarkers';
 	import { getShowReactionMarkers } from '$lib/services/chatComposerSettings.svelte';
 	import { type StoredChatSystemMessageData } from '$lib/services/chatGroupMessages.svelte';
-	import { formatUnixTimestamp, normalizePubKey, samePubKey } from '$lib/utils';
+	import { copyToClipboard, formatUnixTimestamp, normalizePubKey, samePubKey } from '$lib/utils';
 	import {
 		ensureChatGroupWindow,
 		getChatGroup,
@@ -135,6 +141,17 @@
 		sendOutboxEntryWithoutEmoji
 	} from '$lib/services/chatOutboxQueue';
 	import { describeEmojiFailures } from '$lib/services/chatEmojiMedia';
+	import {
+		canCancelEventMessage,
+		canCopySelection,
+		canDeleteMessage,
+		canEditEventMessage,
+		canEditMessage,
+		canPinMessage,
+		canReplyMessage,
+		formatSelectedMessagesForCopy,
+		isSelectableMessage
+	} from '$lib/chat/messageSelection';
 
 	let {
 		groupId = 'general',
@@ -145,6 +162,7 @@
 	} = $props();
 
 	let draft = $state('');
+	const { selectionBackHandler } = getChatLayoutContext();
 
 	// Restore per-group composer state on mount and group change ONLY — the map
 	// reads are untracked on purpose. The save effect below writes these maps on
@@ -183,6 +201,9 @@
 	let editTarget = $state<MessageTarget | null>(null);
 	let editPreview = $state('');
 	let optimisticDeletes = $state<Record<string, boolean>>({});
+	let selectedMessageIds = $state<string[]>([]);
+	let bulkDeleting = $state(false);
+	let bulkDeleteConfirmOpen = $state(false);
 	// Pending reactions, keyed by target eventId → emojis (optimistic overlay, like
 	// optimisticDeletes: cleared on failure, superseded by the stored
 	// kind-Reaction message on success — the fold's author-set union makes the
@@ -360,6 +381,16 @@
 		optimisticDeletes = {};
 		optimisticReactions = {};
 		optimisticReactionRemovals = {};
+	});
+
+	$effect(() => {
+		void groupId;
+		void activePubkey;
+		untrack(() => {
+			selectedMessageIds = [];
+			bulkDeleteConfirmOpen = false;
+			bulkDeleting = false;
+		});
 	});
 
 	const storedMessages = $derived.by(() => listChatGroupMessages(groupId));
@@ -666,6 +697,37 @@
 				.sort(compareChatMessages)
 		);
 	});
+
+	const selectedIdSet = $derived(new Set(selectedMessageIds));
+	const selecting = $derived(selectedMessageIds.length > 0);
+	const selectedMessages = $derived.by(() => {
+		if (selectedMessageIds.length === 0) return [];
+		const ids = new Set(selectedMessageIds);
+		return messages.filter((message) => ids.has(message.id));
+	});
+	const singleSelectedMessage = $derived(
+		selectedMessages.length === 1 ? selectedMessages[0] : null
+	);
+	const canCopySelected = $derived(canCopySelection(selectedMessages));
+	const deletableSelectedMessages = $derived(selectedMessages.filter(canDeleteMessage));
+	const canReplySelected = $derived(
+		Boolean(singleSelectedMessage && canReplyMessage(singleSelectedMessage))
+	);
+	const canPinSelected = $derived(
+		Boolean(singleSelectedMessage && canPinMessage(singleSelectedMessage))
+	);
+	const canEditSelected = $derived(
+		Boolean(singleSelectedMessage && canEditMessage(singleSelectedMessage))
+	);
+	const canEditEventSelected = $derived(
+		Boolean(singleSelectedMessage && canEditEventMessage(singleSelectedMessage))
+	);
+	const canCancelEventSelected = $derived(
+		Boolean(singleSelectedMessage && canCancelEventMessage(singleSelectedMessage))
+	);
+	const canDownloadSelected = $derived(
+		Boolean(singleSelectedMessage && hasDownloadableMessageMedia(singleSelectedMessage))
+	);
 
 	// Ordered pin list for the top ribbon. Newest-pinned-first; resolves the
 	// derived pin set against the rendered view models so previews reuse the
@@ -1259,15 +1321,15 @@
 		composerFocusKey += 1;
 	}
 
-	async function handleDelete(message: ChatMessage) {
-		if (message.deleted) return;
+	async function handleDelete(message: ChatMessage): Promise<boolean> {
+		if (message.deleted) return false;
 
 		// Pending outbox bubbles have no stored message to send a kind-5 for —
 		// "delete" on a wedged/failed bubble discards the send intent instead
 		// (safe for ambiguous entries: a landed copy still arrives via ingest).
 		if (message.id.startsWith(OUTBOX_ID_PREFIX)) {
 			discardOutboxEntry(message.id);
-			return;
+			return true;
 		}
 
 		// Same rule for an edit held back by its emoji: discard the intent, keep
@@ -1275,11 +1337,11 @@
 		const heldEdit = heldEmojiEdit(message);
 		if (heldEdit) {
 			discardOutboxEntry(heldEdit.id);
-			return;
+			return true;
 		}
 
 		const storedMessage = messageMaps.byEventId.get(message.eventId);
-		if (!storedMessage || !samePubKey(storedMessage.sender, activePubkey)) return;
+		if (!storedMessage || !samePubKey(storedMessage.sender, activePubkey)) return false;
 
 		const deleteTarget: MessageTarget = {
 			id: storedMessage.id,
@@ -1288,9 +1350,99 @@
 		};
 
 		setOptimisticDelete(deleteTarget.id);
-		await sendGroupMessageAction(groupId, '', undefined, undefined, [], undefined, deleteTarget);
+		const sent = await sendGroupMessageAction(
+			groupId,
+			'',
+			undefined,
+			undefined,
+			[],
+			undefined,
+			deleteTarget
+		);
 		sendError = chatComposerActionsStore.error;
 		clearOptimisticDelete(deleteTarget.id);
+		return Boolean(sent);
+	}
+
+	function clearSelection() {
+		selectedMessageIds = [];
+		bulkDeleteConfirmOpen = false;
+	}
+
+	function startSelection(message: ChatMessage) {
+		if (bulkDeleting || !isSelectableMessage(message)) return;
+		if (selectedMessageIds.includes(message.id)) return;
+		selectedMessageIds = [...selectedMessageIds, message.id];
+	}
+
+	function toggleSelection(message: ChatMessage) {
+		if (bulkDeleting || !isSelectableMessage(message)) return;
+		if (selectedMessageIds.includes(message.id)) {
+			selectedMessageIds = selectedMessageIds.filter((id) => id !== message.id);
+		} else {
+			selectedMessageIds = [...selectedMessageIds, message.id];
+		}
+	}
+
+	function withSingleSelected(action: (message: ChatMessage) => void | Promise<void>) {
+		const message = singleSelectedMessage;
+		if (!message) return;
+		clearSelection();
+		void action(message);
+	}
+
+	function handleToggleReaction(message: ChatMessage, reaction: string) {
+		return message.reactions?.some((entry) => entry.emoji === reaction && entry.reactedByMe)
+			? handleUnreact(message, reaction)
+			: handleReact(message, reaction);
+	}
+
+	async function handleCopySelection() {
+		const text = formatSelectedMessagesForCopy(selectedMessages);
+		if (!text) return;
+		clearSelection();
+		await copyToClipboard(text);
+	}
+
+	function handleRequestDeleteSelection() {
+		if (bulkDeleting) return;
+		const targets = selectedMessages.filter(canDeleteMessage);
+		if (targets.length === 0) return;
+		if (selectedMessages.length > 1) {
+			bulkDeleteConfirmOpen = true;
+			return;
+		}
+		clearSelection();
+		void handleDelete(targets[0]);
+	}
+
+	async function confirmBulkDelete() {
+		bulkDeleteConfirmOpen = false;
+		const targets = selectedMessages.filter(canDeleteMessage);
+		if (targets.length === 0) return;
+		const startingGroupId = groupId;
+		bulkDeleting = true;
+		try {
+			let failureError = '';
+			for (const target of targets) {
+				if (groupId !== startingGroupId) break;
+				const ok = await handleDelete(target);
+				if (!ok) {
+					failureError =
+						chatComposerActionsStore.error || failureError || 'Failed to delete message';
+				}
+			}
+			if (groupId === startingGroupId) sendError = failureError;
+		} finally {
+			if (groupId === startingGroupId) {
+				bulkDeleting = false;
+				clearSelection();
+			}
+		}
+	}
+
+	async function downloadSelectedMessage(message: ChatMessage) {
+		await downloadChatMessageMedia(message);
 	}
 
 	async function handlePin(message: ChatMessage) {
@@ -1333,6 +1485,40 @@
 		if (!message.unreadReferenceCursor) return;
 		markChatGroupMentionsRead(groupId, message.unreadReferenceCursor);
 	}
+
+	$effect(() => {
+		if (bulkDeleting || selectedMessageIds.length === 0) return;
+		const byId = new Map(messages.map((message) => [message.id, message]));
+		const next = selectedMessageIds.filter((id) => {
+			const message = byId.get(id);
+			return Boolean(message && isSelectableMessage(message));
+		});
+		if (next.length !== selectedMessageIds.length) selectedMessageIds = next;
+	});
+
+	$effect(() => {
+		if (!selecting) {
+			selectionBackHandler.set(null);
+			return;
+		}
+		selectionBackHandler.set(() => {
+			if (bulkDeleting) return true;
+			clearSelection();
+			return true;
+		});
+		return () => selectionBackHandler.set(null);
+	});
+
+	$effect(() => {
+		if (!selecting) return;
+		const handleKeydown = (event: KeyboardEvent) => {
+			if (event.key !== 'Escape' || event.defaultPrevented) return;
+			if (bulkDeleting || hasOpenEscapeOverlay()) return;
+			clearSelection();
+		};
+		window.addEventListener('keydown', handleKeydown);
+		return () => window.removeEventListener('keydown', handleKeydown);
+	});
 
 	let selectedDetailEventId = $state<string | null>(null);
 	// File drag-and-drop onto the chat surface → staged in the composer for
@@ -1475,12 +1661,41 @@
 			composerRef?.addFiles(Array.from(event.dataTransfer?.files ?? []));
 		}}
 	>
-		<ChatHeader
-			{groupId}
-			title={displayTitle}
-			titlePubkey={titlePersonPubkey}
-			titleProfile={titlePersonPubkey ? groupProfileHints[titlePersonPubkey] : undefined}
-		/>
+		{#if selecting}
+			<ChatSelectionBar
+				count={selectedMessages.length}
+				single={singleSelectedMessage}
+				canCopy={canCopySelected}
+				deletableCount={deletableSelectedMessages.length}
+				canReact={canReplySelected}
+				canReply={canReplySelected}
+				canPin={canPinSelected}
+				canDownload={canDownloadSelected}
+				canEdit={canEditSelected}
+				canEditEvent={canEditEventSelected}
+				canCancelEvent={canCancelEventSelected}
+				deleting={bulkDeleting}
+				onCancel={clearSelection}
+				onCopy={handleCopySelection}
+				onDelete={handleRequestDeleteSelection}
+				onReply={() => withSingleSelected(handleReply)}
+				onReact={(reaction) =>
+					withSingleSelected((message) => handleToggleReaction(message, reaction))}
+				onPin={() => withSingleSelected(handlePin)}
+				onInfo={() => withSingleSelected((message) => handleOpenRich(message.eventId))}
+				onEdit={() => withSingleSelected(handleEdit)}
+				onEditEvent={() => withSingleSelected(handleEditEvent)}
+				onCancelEvent={() => withSingleSelected(handleCancelEvent)}
+				onDownload={() => withSingleSelected(downloadSelectedMessage)}
+			/>
+		{:else}
+			<ChatHeader
+				{groupId}
+				title={displayTitle}
+				titlePubkey={titlePersonPubkey}
+				titleProfile={titlePersonPubkey ? groupProfileHints[titlePersonPubkey] : undefined}
+			/>
+		{/if}
 		{#if hasCalendarEvents}
 			<GroupSectionNav {groupId} active="chat" />
 		{/if}
@@ -1527,6 +1742,10 @@
 					onOpenRich={handleOpenRich}
 					onPin={handlePin}
 					onVote={handleVote}
+					selectionMode={selecting}
+					selectedIds={selectedIdSet}
+					onSelectionStart={startSelection}
+					onSelectionToggle={toggleSelection}
 				/>
 			{/if}
 		</div>
@@ -1579,6 +1798,32 @@
 			onSave={saveEventRevision}
 		/>
 		<CalendarEventCancelDialog bind:open={eventCancelOpen} {groupId} card={eventCancelTarget} />
+
+		<Dialog.Root bind:open={bulkDeleteConfirmOpen}>
+			<Dialog.Content class="sm:max-w-sm">
+				<Dialog.Header>
+					<Dialog.Title>
+						{#if deletableSelectedMessages.length < selectedMessages.length}
+							Delete {deletableSelectedMessages.length} of {selectedMessages.length} messages?
+						{:else}
+							Delete {selectedMessages.length} messages?
+						{/if}
+					</Dialog.Title>
+					<Dialog.Description>
+						{#if deletableSelectedMessages.length < selectedMessages.length}
+							Only your selected messages can be deleted; messages from other people or events that
+							can't be deleted will stay. This can't be undone.
+						{:else}
+							They'll be removed for everyone in the group. This can't be undone.
+						{/if}
+					</Dialog.Description>
+				</Dialog.Header>
+				<div class="flex justify-end gap-2">
+					<Button variant="outline" onclick={() => (bulkDeleteConfirmOpen = false)}>Cancel</Button>
+					<Button variant="destructive" onclick={() => void confirmBulkDelete()}>Delete</Button>
+				</div>
+			</Dialog.Content>
+		</Dialog.Root>
 	</div>
 {/snippet}
 
