@@ -12,6 +12,7 @@
 	import ChatGroupUnreadChips from './ChatGroupUnreadChips.svelte';
 	import ChatGroupActions from './ChatGroupActions.svelte';
 	import PetnameMark from '$lib/components/PetnameMark.svelte';
+	import BotMark from '$lib/components/BotMark.svelte';
 	import { normalizePubKey } from '$lib/utils';
 	import {
 		getChatCoordinator,
@@ -107,13 +108,18 @@
 	// Presence, not attention: a live call is a badge on the avatar only. It stays out of
 	// the unread counts, sorting and notifications, which keep their own sources.
 	const callLive = $derived(liveCallCard(groupCallCards(group.id)) !== null);
-	const callWindowSignature = $derived(groupCallWindowSignature(group.id));
+	// Freeze the id so only the group's call-row signature can trigger a read;
+	// a parent re-render (group list rewrite, ledger bump) must not re-read IDB.
+	// Every caller keys its rows by group id, so the frozen id stays correct.
+	const callGroupId = untrack(() => group.id);
+	let loadedCallSignature: string | undefined;
 	$effect(() => {
 		// A close can leave the window before the durable read saw it: re-read on any
 		// change to the group's call rows so an ended call cannot reappear as live.
-		void callWindowSignature;
-		const id = group.id;
-		untrack(() => void loadGroupCalls(id, { force: true }));
+		const signature = groupCallWindowSignature(callGroupId);
+		if (signature === loadedCallSignature) return;
+		loadedCallSignature = signature;
+		untrack(() => void loadGroupCalls(callGroupId, { force: true }));
 	});
 
 	// Anchor is a sibling of the action button (not its parent) so the button
@@ -182,6 +188,10 @@
 						{/if}
 						<span class="truncate">{title}</span>
 						<PetnameMark pubkey={titlePersonPubkey} class="size-3.5" />
+						<BotMark
+							profile={titlePersonPubkey ? hints[titlePersonPubkey] : undefined}
+							class="size-3.5"
+						/>
 					</p>
 					{#if !isSidebar && group.metadata?.description}
 						<span class="hidden text-xs text-muted-foreground sm:inline">•</span>

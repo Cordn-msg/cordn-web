@@ -335,30 +335,65 @@ export interface ChatGroupNotificationIconContext {
 	profileHints?: ChatGroupProfileHints;
 }
 
+export type ChatGroupNotificationIconSource =
+	{ kind: 'emoji'; emoji: string; key: string } | { kind: 'image'; url: string; key: string };
+
 /**
- * Resolves the image URL to display as a chat group's notification icon.
+ * Resolves a chat group's notification icon source without rasterizing it.
  *
  * Precedence matches `ChatGroupAvatar.svelte`: explicit group image → emoji
- * icon → (for 1:1 chats) the other member's profile picture. Returns
- * `undefined` when no suitable image is available so callers can fall back to
- * the default favicon.
+ * icon → (for 1:1 chats) the other member's profile picture. The stable `key`
+ * identifies the source (emoji text or image URL) for change detection without
+ * paying for an emoji canvas render.
+ */
+export function getChatGroupNotificationIconSource(
+	group: StoredChatGroup,
+	ctx: ChatGroupNotificationIconContext = {}
+): ChatGroupNotificationIconSource | undefined {
+	if (group.metadata?.imageUrl) {
+		return { kind: 'image', url: group.metadata.imageUrl, key: `img:${group.metadata.imageUrl}` };
+	}
+	if (group.metadata?.icon) {
+		return { kind: 'emoji', emoji: group.metadata.icon, key: `emoji:${group.metadata.icon}` };
+	}
+	const representative = getRepresentativeMemberPubkey(group, ctx);
+	const picture = representative ? ctx.profileHints?.[representative]?.picture : undefined;
+	return picture ? { kind: 'image', url: picture, key: `img:${picture}` } : undefined;
+}
+
+/**
+ * Resolves the image URL/data-URL to display as a chat group's notification icon.
+ * Returns `undefined` when no suitable image is available so callers can fall
+ * back to the default favicon.
  */
 export function getChatGroupNotificationIcon(
 	group: StoredChatGroup,
 	ctx: ChatGroupNotificationIconContext = {}
 ): string | undefined {
-	if (group.metadata?.imageUrl) return group.metadata.imageUrl;
-	if (group.metadata?.icon) return emojiToNotificationIcon(group.metadata.icon);
-	const representative = getRepresentativeMemberPubkey(group, ctx);
-	return representative ? ctx.profileHints?.[representative]?.picture : undefined;
+	const source = getChatGroupNotificationIconSource(group, ctx);
+	if (!source) return undefined;
+	return source.kind === 'emoji' ? emojiToNotificationIcon(source.emoji) : source.url;
 }
+
+const NOTIFICATION_ICON_LOAD_TIMEOUT_MS = 10_000;
 
 function loadImageEl(src: string): Promise<HTMLImageElement> {
 	return new Promise((resolve, reject) => {
 		const img = new Image();
 		img.crossOrigin = 'anonymous';
-		img.onload = () => resolve(img);
-		img.onerror = () => reject(new Error('image load failed'));
+		const timer = setTimeout(() => {
+			img.onload = null;
+			img.onerror = null;
+			reject(new Error('image load timed out'));
+		}, NOTIFICATION_ICON_LOAD_TIMEOUT_MS);
+		img.onload = () => {
+			clearTimeout(timer);
+			resolve(img);
+		};
+		img.onerror = () => {
+			clearTimeout(timer);
+			reject(new Error('image load failed'));
+		};
 		img.src = src;
 	});
 }

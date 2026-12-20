@@ -77,7 +77,7 @@ test('a picture another avatar component warmed does not fade in again', async (
 		]
 	]);
 
-	// A group/list avatar loads it first (AvatarImage's own preload)…
+	// A group/list avatar loads it first (AvatarImage's visible <img>)…
 	const groupAvatar = mount(AvatarImage, { target, props: { src: GROUP_PICTURE }, context });
 	flushSync();
 	await vi.waitFor(() => expect(status).toBe('loaded'));

@@ -19,6 +19,11 @@ export function useNostrEvent(getPointer: () => EventPointer | AddressPointer | 
 	let boundKey = '';
 	let sub: { unsubscribe(): void } | undefined;
 
+	const pointerKey = (pointer: EventPointer | AddressPointer) =>
+		'id' in pointer
+			? `id:${pointer.id}`
+			: `addr:${pointer.kind}:${pointer.pubkey}:${pointer.identifier}`;
+
 	const bind = (pointer: EventPointer | AddressPointer | undefined) => {
 		if (!pointer) {
 			sub?.unsubscribe();
@@ -27,10 +32,7 @@ export function useNostrEvent(getPointer: () => EventPointer | AddressPointer | 
 			event = undefined;
 			return;
 		}
-		const key =
-			'id' in pointer
-				? `id:${pointer.id}`
-				: `addr:${pointer.kind}:${pointer.pubkey}:${pointer.identifier}`;
+		const key = pointerKey(pointer);
 		if (key === boundKey) return;
 		sub?.unsubscribe();
 		sub = undefined;
@@ -43,7 +45,16 @@ export function useNostrEvent(getPointer: () => EventPointer | AddressPointer | 
 		});
 	};
 
-	bind(getPointer());
+	// Synchronous cached read for the initial pointer; close it immediately so a
+	// component destroyed before its effects mount leaves no subscription behind.
+	const initialPointer = getPointer();
+	if (initialPointer) {
+		const seeded = eventStore.event(initialPointer).subscribe((next) => {
+			event = next;
+		});
+		seeded.unsubscribe();
+	}
+
 	$effect(() => {
 		bind(getPointer());
 		return () => {

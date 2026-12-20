@@ -107,13 +107,17 @@ export async function refreshMessageLedgersForGroups(
 		console.error('[chat-unread-ledger] storage unavailable', { error });
 		return;
 	}
+	let refreshed = false;
 	for (const groupId of groupIds) {
 		try {
 			await refreshMessageLedger(storage, groupId, me);
+			refreshed = true;
 		} catch (error) {
 			console.error('[chat-unread-ledger] refresh failed', { groupId, error });
 		}
 	}
+	// One epoch bump for the whole pass: deriveds re-run once instead of per group.
+	if (refreshed) ledgerEpoch += 1;
 }
 
 async function refreshMessageLedger(
@@ -165,5 +169,4 @@ async function refreshMessageLedger(
 		if (row.refTargetId) referenceTargets.set(row.cursor, row.refTargetId);
 	}
 	ledgers.set(groupId, { countableCursors, referenceTargets });
-	ledgerEpoch += 1;
 }

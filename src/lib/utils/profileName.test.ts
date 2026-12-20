@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'vitest';
-import { profileDisplayLabel, profileDisplayName, profileSelfName } from './profileName';
+import {
+	isBotProfile,
+	profileDisplayLabel,
+	profileDisplayName,
+	profileSelfName
+} from './profileName';
 import { clearChatPetname, setChatPetname } from '$lib/services/chatPetnames.svelte';
 
 const PUBKEY = 'c0'.repeat(32);
@@ -60,5 +65,17 @@ describe('profileDisplayName fallback order', () => {
 		expect(profileSelfName({ name: 'Alice' })).toBe('Alice');
 		expect(profileSelfName(undefined)).toBeUndefined();
 		clearPetname();
+	});
+});
+
+describe('isBotProfile', () => {
+	test('reads the NIP-24 bot flag as boolean or string', () => {
+		expect(isBotProfile({ bot: true })).toBe(true);
+		expect(isBotProfile({ bot: 'true' as unknown as boolean })).toBe(true);
+		expect(isBotProfile({ bot: false })).toBe(false);
+		expect(isBotProfile({ bot: 'false' as unknown as boolean })).toBe(false);
+		expect(isBotProfile({ bot: 'TRUE' as unknown as boolean })).toBe(false);
+		expect(isBotProfile({ name: 'Alice' })).toBe(false);
+		expect(isBotProfile(undefined)).toBe(false);
 	});
 });

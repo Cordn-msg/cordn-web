@@ -12,10 +12,10 @@ import { SvelteSet } from 'svelte/reactivity';
 export const AVATAR_STATUS_KEY = 'avatar-loading-status';
 
 /**
- * Pictures this session already painted, keyed by src and shared by every avatar
- * implementation: profile bubbles use `Avatar`, group/list/hover avatars use
- * `AvatarImage`. A remount then paints warm instead of replaying its load fade
- * (or a detached-preload round trip) for a picture the browser already has.
+ * Pictures this session already painted, keyed by src. `Avatar` (profile bubbles)
+ * reads it to skip its load fade on a warm remount. `AvatarImage` records loads
+ * here but never marks itself loaded from this set — only its visible <img>
+ * having pixels may hide the fallback.
  */
 export const loadedAvatarPictures = new SvelteSet<string>();
 

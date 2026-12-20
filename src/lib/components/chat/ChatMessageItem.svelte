@@ -14,6 +14,7 @@
 	} from '$lib/components/ui/tooltip';
 	import ProfileCard from '$lib/components/ProfileCard.svelte';
 	import PetnameMark from '$lib/components/PetnameMark.svelte';
+	import BotMark from '$lib/components/BotMark.svelte';
 	import Avatar from '$lib/components/Avatar.svelte';
 	import CustomEmoji from './CustomEmoji.svelte';
 	import EmojiPicker from './EmojiPicker.svelte';
@@ -876,6 +877,7 @@
 						>
 							<span class="min-w-0 truncate">{displayName}</span>
 							<PetnameMark pubkey={message.author} class="size-3" />
+							<BotMark {profile} class="size-3" />
 						</p>
 					{/if}
 

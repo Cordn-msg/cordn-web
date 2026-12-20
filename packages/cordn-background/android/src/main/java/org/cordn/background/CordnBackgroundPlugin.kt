@@ -20,6 +20,7 @@ import org.json.JSONArray
  *  - `configureDelivery` → set mode + interval, then apply (start/stop service + reschedule WM),
  *  - `seed`              → push the group set + watermark + per-coordinator routing,
  *  - `upsertGroupMeta`   → refresh one group's cached title, icon bytes and member labels,
+ *  - `getGroupMetaState` → read back each row's metadata-sync signature/icon state for reconcile,
  *  - `drain`             → pull+clear the sidecar for the foreground catch-up,
  *  - `isBatteryExempted` / `requestBatteryExemption` → Doze-exemption UX.
  */
@@ -99,8 +100,29 @@ class CordnBackgroundPlugin : Plugin() {
         // Member display labels as a JSON object string. Absent = leave the cache alone;
         // an explicit `{}` clears it (every label was removed).
         val displayNames = call.getObject("displayNames")?.toString()
-        BackgroundStore.get(getContext()).upsertMeta(gid, title, iconBytes, displayNames)
+        val metaSig = call.getString("metaSig")
+        val metaSyncedAt = call.getData().optLong("metaSyncedAt", 0L)
+        BackgroundStore.get(getContext())
+            .upsertMeta(gid, title, iconBytes, displayNames, metaSig, metaSyncedAt)
         call.resolve()
+    }
+
+    @PluginMethod
+    fun getGroupMetaState(call: PluginCall) {
+        val store = BackgroundStore.get(getContext())
+        val groups = JSArray()
+        for (row in store.getGroupMetaState()) {
+            val obj = JSObject()
+            obj.put("gid", row.gid)
+            row.metaSig?.let { obj.put("metaSig", it) }
+            obj.put("metaSyncedAt", row.metaSyncedAt)
+            obj.put("hasIcon", row.hasIcon)
+            groups.put(obj)
+        }
+        val result = JSObject()
+        store.getCurrentAccount()?.let { result.put("account", it) }
+        result.put("groups", groups)
+        call.resolve(result)
     }
 
     @PluginMethod

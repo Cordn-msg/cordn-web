@@ -1,70 +1,88 @@
 import { mount, unmount, flushSync } from 'svelte';
 import { afterEach, expect, test, vi } from 'vitest';
-import AvatarImage from './avatar-image.svelte';
-import { AVATAR_STATUS_KEY, type AvatarLoadingStatus } from './avatar-context.js';
+import AvatarImageTestHarness from './avatar-image.test-harness.svelte';
+import { loadedAvatarPictures } from './avatar-context.js';
 
 /**
- * Warm-remount redraw: a src that loaded earlier this session must report
- * `loaded` on the first render of a remount (group open/close, chat list
- * rebuild) — never a fallback-circle flash while a cached re-fetch happens.
- * The detached re-preload on remount is allowed (it's the master pipeline);
- * only the no-flash guarantee is asserted.
+ * Fallback stays painted until the visible <img> actually has pixels: a warm
+ * src in the session set must not mark the avatar loaded on mount (an evicted
+ * bitmap would leave a blank disc while the element re-fetches/decodes).
  */
 
-const harness = vi.hoisted(() => {
-	const constructed: Array<{ onload: (() => void) | null; onerror: (() => void) | null }> = [];
-	return {
-		constructed,
-		ImageStub: class {
-			onload: (() => void) | null = null;
-			onerror: (() => void) | null = null;
-			set src(_value: string) {
-				constructed.push(this);
-			}
-		}
-	};
-});
+const targets: HTMLElement[] = [];
 
-function mountImage(target: HTMLElement, src: string) {
-	let status: AvatarLoadingStatus = 'loading';
-	const context = new Map([
-		[
-			AVATAR_STATUS_KEY,
-			{
-				get status() {
-					return status;
-				},
-				set: (next: AvatarLoadingStatus) => {
-					status = next;
-				}
-			}
-		]
-	]);
-	const instance = mount(AvatarImage, { target, props: { src }, context });
-	return { instance, status: () => status };
-}
-
-afterEach(() => {
-	harness.constructed.length = 0;
-	vi.unstubAllGlobals();
-});
-
-test('a warm remount reports loaded on the first render (no fallback flash)', async () => {
-	vi.stubGlobal('Image', harness.ImageStub);
+function makeTarget() {
 	const target = document.createElement('div');
 	document.body.append(target);
-	const src = `https://img.example/avatar-${Math.random()}.png`;
+	targets.push(target);
+	return target;
+}
+
+function mountImage(target: HTMLElement, src: string | undefined) {
+	const instance = mount(AvatarImageTestHarness, { target, props: { src } });
+	const img = () => target.querySelector<HTMLImageElement>('[data-slot=avatar-image]')!;
+	const fallback = () => target.querySelector('[data-slot=avatar-fallback]');
+	const status = () => img().getAttribute('data-status');
+	return { instance, img, fallback, status };
+}
+
+const GIF_BYTES = Uint8Array.from(
+	atob('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'),
+	(c) => c.charCodeAt(0)
+);
+
+afterEach(() => {
+	for (const target of targets) target.remove();
+	targets.length = 0;
+});
+
+test('a warm src stays on the fallback until the visible img loads', async () => {
+	const src = URL.createObjectURL(new Blob([GIF_BYTES], { type: 'image/gif' }));
+	loadedAvatarPictures.add(src);
+	const target = makeTarget();
 
 	const first = mountImage(target, src);
 	flushSync();
 	expect(first.status()).toBe('loading');
-	harness.constructed[0].onload?.();
+	expect(first.img().style.display).toBe('none');
+	expect(first.fallback()).not.toBeNull();
+
 	await vi.waitFor(() => expect(first.status()).toBe('loaded'));
+	flushSync();
+	expect(first.img().style.display).toBe('block');
+	expect(first.fallback()).toBeNull();
 	await unmount(first.instance);
 
+	// A same-src remount resolves through the visible <img> again.
 	const second = mountImage(target, src);
 	flushSync();
-	expect(second.status()).toBe('loaded');
+	await vi.waitFor(() => expect(second.status()).toBe('loaded'));
 	await unmount(second.instance);
-	target.remove();
+
+	loadedAvatarPictures.delete(src);
+	URL.revokeObjectURL(src);
+});
+
+test('a failed image shows the fallback and drops the warm src', async () => {
+	const src = 'data:image/png;base64,AAAA';
+	loadedAvatarPictures.add(src);
+	const target = makeTarget();
+
+	const { instance, status, img, fallback } = mountImage(target, src);
+	flushSync();
+	await vi.waitFor(() => expect(status()).toBe('error'));
+	flushSync();
+	expect(img().style.display).toBe('none');
+	expect(fallback()).not.toBeNull();
+	expect(loadedAvatarPictures.has(src)).toBe(false);
+	await unmount(instance);
+});
+
+test('no src reports error so the fallback shows', async () => {
+	const target = makeTarget();
+	const { instance, status, fallback } = mountImage(target, undefined);
+	flushSync();
+	expect(status()).toBe('error');
+	expect(fallback()).not.toBeNull();
+	await unmount(instance);
 });

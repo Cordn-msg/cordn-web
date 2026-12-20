@@ -1689,7 +1689,12 @@
 				onDownload={() => withSingleSelected(downloadSelectedMessage)}
 			/>
 		{:else}
-			<ChatHeader {groupId} title={displayTitle} titlePubkey={titlePersonPubkey} />
+			<ChatHeader
+				{groupId}
+				title={displayTitle}
+				titlePubkey={titlePersonPubkey}
+				titleProfile={titlePersonPubkey ? groupProfileHints[titlePersonPubkey] : undefined}
+			/>
 		{/if}
 		{#if hasCalendarEvents}
 			<GroupSectionNav {groupId} active="chat" />
