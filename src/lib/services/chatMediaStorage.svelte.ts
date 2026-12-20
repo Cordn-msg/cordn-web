@@ -460,6 +460,11 @@ function revokeMedia(entry: ResolvedMedia): void {
 	if (entry.url.startsWith('blob:')) URL.revokeObjectURL(entry.url);
 }
 
+// The entry evicted by the previous insertion. Its URL is revoked one eviction
+// later, not on the spot, so a row that mounted with that URL moments ago still
+// finishes loading it. Holding one extra blob is the whole cost.
+let pendingRevoke: ResolvedMedia | null = null;
+
 /**
  * Spawn a one-shot media worker, transfer the ciphertext to it, and await the
  * decrypted plaintext (transferred back). One worker per decrypt — the cache
@@ -512,7 +517,8 @@ function cacheResolvedMedia(
 		const oldestKey = mediaCacheOrder.shift()!;
 		const oldest = mediaObjectUrlCache[oldestKey];
 		delete mediaObjectUrlCache[oldestKey];
-		if (oldest) revokeMedia(oldest);
+		if (pendingRevoke) revokeMedia(pendingRevoke);
+		pendingRevoke = oldest ?? null;
 	}
 	return resolved;
 }
