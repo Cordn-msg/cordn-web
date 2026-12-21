@@ -57,9 +57,10 @@ render layer becomes windowed.
    synchronously during render on purpose (an effect-set focus loses the race to the
    bottom-pin — see the comment at `initialFocusCursor`). When the first unread is
    inside the loaded window: unchanged synchronous path. When it is below the window
-   (unread backlog deeper than the window): compute the focus from the ledger cursor,
-   load the page around it before the list mounts (brief loading state), and match the
-   row by cursor (`data-cursor`), since the event id is unknown until the row is loaded.
+   (unread backlog deeper than the window): compute the focus from the read cursor
+   (`lastReadCursor + 1`), load the page around it before landing (brief loading state),
+   and match the first rendered row at or after that cursor, since the event id is
+   unknown until the row is loaded.
 7. **Ingest dedupe under partial history.** The dedupe set is the loaded window plus
    an IDB point check for out-of-window candidates. This matters: drop-recovery
    re-fetches *old* cursors and self-echoes dedupe by message id. Invariant: a cursor

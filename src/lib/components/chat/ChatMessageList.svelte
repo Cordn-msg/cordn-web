@@ -281,6 +281,18 @@
 		return null;
 	}
 
+	// A rejected page load must never escape a flight: an unsettled exit leaves
+	// suppressNextAutoScroll up and scrollRun > settledRun, which freezes the
+	// bottom-pin and visibility read-marking until some other flight settles.
+	// A failed load just means "the window is what it is" — land on that.
+	async function loadAroundCursor(cursor: number): Promise<void> {
+		try {
+			await ensureMessage?.(cursor);
+		} catch (error) {
+			console.warn('[chat] history page load failed', error);
+		}
+	}
+
 	// Open-at-first-unread: land with the first unread message (and its "New
 	// messages" marker) at the TOP of the viewport, WhatsApp-style. The final
 	// position comes from DOM geometry (not another scrollToIndex) so late
@@ -304,7 +316,7 @@
 			// scroll while the page loads.
 			wasAtBottom = false;
 			suppressNextAutoScroll = true;
-			await ensureMessage(focusCursor);
+			await loadAroundCursor(focusCursor);
 			await tick();
 			// Superseded: a newer flight owns the scroll now. Return TRUE so the
 			// caller skips its bottom-pin fallback — that fallback would take the
@@ -806,7 +818,7 @@
 				return;
 			}
 			suppressNextAutoScroll = true;
-			await ensureMessage(cursor);
+			await loadAroundCursor(cursor);
 			await tick();
 			if (run !== scrollRun) return; // superseded mid-load
 			messageIndex = messages.findIndex(
