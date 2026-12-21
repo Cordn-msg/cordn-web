@@ -22,6 +22,9 @@
 	// the fallback early (an evicted bitmap would leave a blank disc until it
 	// re-decodes). `complete` covers a same-src remount that decoded before the
 	// effect ran; otherwise the img's own load/error events drive the status.
+	// The picture itself is never gated on that status: it sits over the fallback
+	// and paints the moment the browser has pixels for it (decoded in the same
+	// frame, so a warm remount shows no fallback flash at all).
 	$effect(() => {
 		const currentSrc = src;
 		if (!currentSrc) {
@@ -43,9 +46,10 @@
 	{src}
 	data-slot="avatar-image"
 	data-status={avatar.status}
-	style:display={avatar.status === 'loaded' ? 'block' : 'none'}
+	style:display={avatar.status === 'error' ? 'none' : undefined}
 	{style}
-	class={cn('aspect-square size-full rounded-full object-cover', className)}
+	class={cn('absolute inset-0 rounded-full object-cover', className)}
+	decoding="sync"
 	onload={(event) => {
 		const loadedSrc = event.currentTarget.getAttribute('src');
 		if (loadedSrc) loadedAvatarPictures.add(loadedSrc);

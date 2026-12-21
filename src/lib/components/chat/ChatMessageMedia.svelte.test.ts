@@ -17,7 +17,13 @@ const harness = vi.hoisted(() => ({
 		add(hash: string): void;
 		delete(hash: string): void;
 	},
-	resolveCalls: 0
+	resolveCalls: 0,
+	cachedMedia: null as {
+		url: string;
+		mime: string;
+		filename: string;
+		plaintextHashHex: string;
+	} | null
 }));
 
 vi.mock('$lib/services/chatMediaStorage.svelte', async () => {
@@ -34,6 +40,7 @@ vi.mock('$lib/services/chatMediaStorage.svelte', async () => {
 			harness.resolveCalls++;
 			return Promise.reject(new Error('blob gone'));
 		},
+		peekResolvedMedia: () => harness.cachedMedia,
 		peekMessageMedia: () => ({
 			url: 'https://store.example/blobs/ab',
 			mime: 'image/png',
@@ -72,6 +79,20 @@ async function mountMedia() {
 
 afterEach(() => {
 	document.body.innerHTML = '';
+	harness.cachedMedia = null;
+});
+
+test('a remount paints the cached attachment on its first frame', async () => {
+	harness.cachedMedia = {
+		url: 'blob:cached',
+		mime: 'image/png',
+		filename: 'pic.png',
+		plaintextHashHex: REF_HASH
+	};
+	const first = await mountMedia();
+	expect(first.target.querySelector('img')?.getAttribute('src')).toBe('blob:cached');
+	expect(harness.resolveCalls).toBe(0); // the session cache already holds it
+	await unmount(first.component);
 });
 
 test('a dead media link resolves once and settles on the error card', async () => {

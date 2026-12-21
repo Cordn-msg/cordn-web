@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { browser } from '$app/environment';
+	import { untrack } from 'svelte';
 	import { Spinner } from '$lib/components/ui/spinner';
 	import {
 		cancelMediaUpload,
 		peekMessageMedia,
+		peekResolvedMedia,
 		resolveMessageMedia,
 		getMediaAutoLoad,
 		mediaUploadProgress,
@@ -62,7 +64,18 @@
 	const ref = $derived(message.tags ? peekMessageMedia(message.tags) : null);
 	const messageId = $derived(message.eventId ?? message.id ?? '');
 
-	let resolved = $state<ResolvedMedia | null>(null);
+	// Seed from the session media cache so a remounted row paints its picture on
+	// the first frame — no spinner flash or row-height shift while the effect
+	// below re-resolves what we already hold. Same gates as that effect: this
+	// runs before the first paint, an effect could not.
+	let resolved = $state<ResolvedMedia | null>(
+		untrack(() => {
+			if (optimistic || !ref || !message.mediaKeyBase64) return null;
+			if (!getMediaAutoLoad() && !isMessageMediaLoaded(messageId)) return null;
+			if (isMessageMediaFailed(ref.plaintextHashHex)) return null;
+			return peekResolvedMedia(ref.plaintextHashHex);
+		})
+	);
 	let loading = $state(false);
 	let failed = $state(false);
 	// The `<img>` failed to decode the bytes (e.g. a HEIC from old sends that
