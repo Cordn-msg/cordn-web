@@ -295,7 +295,11 @@
 		// successor's flag.
 		const run = ++scrollRun;
 		let index = messages.findIndex((message) => (message.cursor ?? 0) >= focusCursor);
-		if (index === -1 && ensureMessage) {
+		// The first loaded row matching the cursor can still be a stale floor:
+		// the idle tail window starts above the read boundary, so the gap start
+		// sits below what is loaded. Load its page before landing.
+		const boundaryBelowWindow = index === 0 && (messages[0]?.cursor ?? Infinity) > focusCursor;
+		if ((index === -1 || boundaryBelowWindow) && ensureMessage) {
 			// Hold the focus flight across the load: no bottom-pin may claim the
 			// scroll while the page loads.
 			wasAtBottom = false;

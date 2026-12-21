@@ -12,11 +12,13 @@
 	let {
 		initialMessages,
 		focusCursor,
-		initialUnreadCount = 0
+		initialUnreadCount = 0,
+		ensureMessage
 	}: {
 		initialMessages: ChatMessage[];
 		focusCursor: number;
 		initialUnreadCount?: number;
+		ensureMessage?: (cursor: number) => Promise<void>;
 	} = $props();
 
 	// Deliberately captures the initial value: the test drives updates through
@@ -44,6 +46,7 @@
 			groupId="harness-group"
 			initialFocusCursor={focusCursor}
 			{unreadCount}
+			{ensureMessage}
 		/>
 	</QueryClientProvider>
 </div>
