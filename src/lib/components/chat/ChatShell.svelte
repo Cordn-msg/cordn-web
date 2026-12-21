@@ -95,6 +95,7 @@
 	import CalendarEventCancelDialog from './CalendarEventCancelDialog.svelte';
 	import CalendarEventComposerDialog from './CalendarEventComposerDialog.svelte';
 	import { foldReactionMarkers } from './reactionMarkers';
+	import { resolveOpenFocusCursor } from './chatOpenFocus';
 	import { getShowReactionMarkers } from '$lib/services/chatComposerSettings.svelte';
 	import { type StoredChatSystemMessageData } from '$lib/services/chatGroupMessages.svelte';
 	import { copyToClipboard, formatUnixTimestamp, normalizePubKey, samePubKey } from '$lib/utils';
@@ -1571,23 +1572,12 @@
 			snapshotGroupId = groupId;
 			const lastReadCursor = getChatGroupLastReadCursor(groupId);
 			const unreadExists = Boolean(group && group.lastCursor > lastReadCursor);
-			if (page.url.searchParams.get('message') || !unreadExists) {
-				snapshotFocusCursor = 0;
-			} else {
-				const firstUnread = storedMessages.find(
-					(message) =>
-						message.cursor > lastReadCursor &&
-						message.kind !== SYSTEM_MESSAGE_KIND &&
-						!isStreamHiddenKind(message.kind) &&
-						isShownMessage(message)
-				);
-				const windowFloor = storedMessages[0]?.cursor ?? Infinity;
-				snapshotFocusCursor = firstUnread
-					? firstUnread.cursor
-					: windowFloor > lastReadCursor
-						? lastReadCursor + 1
-						: 0;
-			}
+			snapshotFocusCursor = resolveOpenFocusCursor({
+				messages: storedMessages,
+				lastReadCursor,
+				unreadExists,
+				deepLink: Boolean(page.url.searchParams.get('message'))
+			});
 		}
 		return snapshotFocusCursor;
 	});
