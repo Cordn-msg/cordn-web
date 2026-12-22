@@ -120,6 +120,59 @@ test('a window prepend after the focus landing keeps the landed row in place', a
 	target0.remove();
 });
 
+test('a focus cursor below the loaded tail window loads around it before landing', async () => {
+	// 100 unread, but the group opens with only the newest 50 rows loaded.
+	const tail = synthMessages(51, 100);
+	const target = synthMessage(1);
+
+	const target0 = document.createElement('div');
+	document.body.append(target0);
+	const harness = mount(Harness, {
+		target: target0,
+		props: {
+			initialMessages: tail,
+			focusCursor: 1,
+			ensureMessage: async () => {
+				harness.setMessages(synthMessages(1, 100));
+			}
+		}
+	});
+
+	expect(await waitForLanding(target.id)).toBe(true);
+
+	await unmount(harness);
+	target0.remove();
+});
+
+test('a failed page load still lands and keeps read-marking alive', async () => {
+	const tail = synthMessages(51, 100);
+	const floor = tail[0];
+	const reports: { cursor: number; atBottom: boolean }[] = [];
+
+	const target0 = document.createElement('div');
+	document.body.append(target0);
+	const harness = mount(Harness, {
+		target: target0,
+		props: {
+			initialMessages: tail,
+			focusCursor: 1,
+			ensureMessage: async () => {
+				throw new Error('storage unavailable');
+			},
+			onVisibleRead: (report: { cursor: number; atBottom: boolean }) => reports.push(report)
+		}
+	});
+
+	// The window is all it has: it lands on the loaded row above the cursor…
+	expect(await waitForLanding(floor.id)).toBe(true);
+	// …and the flight settled, so visibility read-marking runs (a stranded
+	// flight would freeze it until some other programmatic scroll).
+	expect(await waitFor(() => reports.length > 0)).toBe(true);
+
+	await unmount(harness);
+	target0.remove();
+});
+
 // Post-landing row growth: the landed row re-renders taller AFTER the focus
 // flight settles — markdown/mention parse caches filling, font swap re-wraps
 // — and the appended message is what makes the store write trip the effect
