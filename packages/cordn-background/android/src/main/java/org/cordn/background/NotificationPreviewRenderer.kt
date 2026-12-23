@@ -101,7 +101,7 @@ internal object NotificationPreviewRenderer {
 
     private fun prepare(context: Context): PreviewRequest? {
         val store = BackgroundStore.get(context)
-        if (!store.getNotificationPreviews()) return null
+        if (!store.notificationPreviewsEnabled()) return null
         val account = store.getCurrentAccount() ?: return null
         // Never decrypt a muted group's backlog just to keep a notification it may not
         // have (and must not get). Rows stay in the sidecar for the foreground drain.
@@ -234,6 +234,7 @@ internal object NotificationPreviewRenderer {
                 .put("accountPubkey", account)
                 .put("rows", rows)
                 .put("displayNames", displayNames)
+                .put("contentLevel", store.getNotificationContentLevel())
                 .toString()
         }
 
@@ -245,7 +246,7 @@ internal object NotificationPreviewRenderer {
                 val store = BackgroundStore.get(context)
                 if (
                     !CordnBackgroundPlugin.appForegrounded &&
-                    store.getNotificationPreviews() &&
+                    store.notificationPreviewsEnabled() &&
                     store.getCurrentAccount() == account
                 ) {
                     Notifications.applyPreviews(context, previews)

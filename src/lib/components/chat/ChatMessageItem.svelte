@@ -45,6 +45,8 @@
 	import Plus from '@lucide/svelte/icons/plus';
 	import { cn, copyToClipboard } from '$lib/utils';
 	import { openMessageLink } from '$lib/utils/groupShareLink';
+	import { publicWebOrigin } from '$lib/utils/appOrigin';
+	import { groupRouteId } from '$lib/services/chatGroupLinks.svelte';
 	import { resolve } from '$app/paths';
 	import type { ChatMessage } from './chat.types';
 	import ChatInlineBody from '$lib/chat/ChatInlineBody.svelte';
@@ -59,6 +61,7 @@
 		isSelectableMessage
 	} from '$lib/chat/messageSelection';
 	import { downloadChatMessageMedia, hasDownloadableMessageMedia } from '$lib/chat/messageMedia';
+	import { isPermanentSendFailureDetail } from '$lib/chat/sendFailureDetail';
 	import {
 		MESSAGE_LINK_WRAP_CLASS,
 		MESSAGE_PART_CONTAINER_CLASS,
@@ -314,6 +317,18 @@
 		if (message.deleted) return;
 		dismissActionSurfaces();
 		await copyToClipboard(message.text);
+	}
+
+	const canCopyMessageLink = $derived(Boolean(groupId) && /^[0-9a-f]{64}$/i.test(message.eventId));
+
+	async function handleCopyMessageLink() {
+		if (!groupId) return;
+		dismissActionSurfaces();
+		const path = resolve('/chat/[id]/e/[eventId]', {
+			id: groupRouteId(groupId),
+			eventId: message.eventId
+		});
+		await copyToClipboard(`${publicWebOrigin()}${path}`);
 	}
 
 	const hasDownloadableMedia = $derived(hasDownloadableMessageMedia(message));
@@ -805,6 +820,12 @@
 												<span>Copy</span>
 											</DropdownMenuItem>
 										{/if}
+										{#if canCopyMessageLink}
+											<DropdownMenuItem onSelect={handleCopyMessageLink} class="gap-2">
+												<Copy class="size-4" />
+												<span>Copy link</span>
+											</DropdownMenuItem>
+										{/if}
 										{#if isSelectableMessage(message)}
 											<DropdownMenuItem
 												onSelect={() => {
@@ -1050,17 +1071,19 @@
 										<Check class="size-3" />
 									</span>
 								{:else if message.isOwn && message.deliveryState === 'error'}
-									<button
-										type="button"
-										class="inline-flex items-center text-destructive hover:text-destructive/80"
-										aria-label={message.media ? 'Remove failed upload' : 'Retry send'}
-										title={message.media
-											? 'Upload failed — tap to remove'
-											: 'Failed to send — click to retry'}
-										onclick={() => onRetrySend(message)}
-									>
-										<X class="size-3" />
-									</button>
+									{#if !isPermanentSendFailureDetail(message.deliveryDetail)}
+										<button
+											type="button"
+											class="inline-flex items-center text-destructive hover:text-destructive/80"
+											aria-label={message.media ? 'Remove failed upload' : 'Retry send'}
+											title={message.media
+												? 'Upload failed — tap to remove'
+												: 'Failed to send — click to retry'}
+											onclick={() => onRetrySend(message)}
+										>
+											<X class="size-3" />
+										</button>
+									{/if}
 								{:else if message.isOwn && message.deliveryState === 'queued'}
 									<span
 										class="inline-flex items-center"
@@ -1075,7 +1098,23 @@
 								{/if}
 							</div>
 
-							{#if message.isOwn && message.emojiBlocked && message.deliveryState === 'error'}
+							{#if message.isOwn && message.deliveryState === 'error' && isPermanentSendFailureDetail(message.deliveryDetail)}
+								<div class="mt-1 flex items-center justify-end gap-1.5">
+									<span class="text-[10px] text-primary-foreground/80 sm:text-[11px]">
+										{message.deliveryDetail}
+									</span>
+									<button
+										type="button"
+										class="rounded-full px-2 py-0.5 text-[10px] font-medium text-primary-foreground/80 transition-colors hover:bg-primary-foreground/10 hover:text-primary-foreground sm:text-[11px]"
+										title="Discard this message"
+										onclick={() => void onDelete(message)}
+									>
+										Discard
+									</button>
+								</div>
+							{/if}
+
+							{#if message.isOwn && message.emojiBlocked && message.deliveryState === 'error' && !isPermanentSendFailureDetail(message.deliveryDetail)}
 								<div class="mt-1 flex items-center justify-end gap-1.5">
 									<button
 										type="button"

@@ -428,6 +428,9 @@
 	// window may briefly cover the tail during a focus jump.
 	function markVisibleUnreadReferences() {
 		if (!browser || !container) return;
+		// A hidden tab hasn't read the rows: wait for visibilitychange so new
+		// arrivals stay unread until the chat is actually on screen.
+		if (document.visibilityState !== 'visible') return;
 		if (scrollRun !== settledRun) return;
 		const containerRect = container.getBoundingClientRect();
 		let maxVisibleCursor = 0;
@@ -879,6 +882,18 @@
 				clearTimeout(highlightTimeout);
 			}
 		};
+	});
+
+	// Returning to the tab catches up read marks that were held back while hidden.
+	onMount(() => {
+		if (!browser) return;
+		const onVisibilityChange = () => {
+			if (document.visibilityState !== 'visible') return;
+			updateBottomState();
+			scheduleVisibleUnreadReferenceCheck();
+		};
+		document.addEventListener('visibilitychange', onVisibilityChange);
+		return () => document.removeEventListener('visibilitychange', onVisibilityChange);
 	});
 
 	$effect(() => {

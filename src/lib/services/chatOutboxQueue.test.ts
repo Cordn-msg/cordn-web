@@ -229,7 +229,33 @@ describe('offline outbox queue', () => {
 		expect(mocks.sendMock).not.toHaveBeenCalled();
 		const entries = await listEntries(storage);
 		expect(entries[0].state).toBe('failed');
+		const bubble = projection.getPendingMessages('g1')[0];
+		expect(bubble?.deliveryState).toBe('error');
+		expect(bubble?.deliveryDetail).toBe('Not sent · You can no longer post in this group.');
+		// Retrying a send that can never succeed is a no-op; the bubble is discard-only.
+		queue.retryOutboxEntry(`outbox:${entries[0].seq}`);
+		await settleDrain(queue);
+		expect(mocks.sendMock).not.toHaveBeenCalled();
 		expect(projection.getPendingMessages('g1')[0]?.deliveryState).toBe('error');
+	});
+
+	test('poisoned group fails entries but keeps them retryable after repair', async () => {
+		const { queue, storage, projection } = await freshModules();
+		mocks.poisonedMock.mockReturnValue(true);
+
+		queue.enqueueTextMessage({ groupId: 'g1', content: 'held' });
+		await settleDrain(queue);
+
+		const [entry] = await listEntries(storage);
+		expect(entry.state).toBe('failed');
+		expect(entry.lastError).not.toBe('Not sent · You can no longer post in this group.');
+		expect(projection.getPendingMessages('g1')[0]?.deliveryDetail).toContain('read-only');
+
+		mocks.poisonedMock.mockReturnValue(false);
+		queue.retryOutboxEntry(`outbox:${entry.seq}`);
+		await settleDrain(queue);
+		expect(mocks.sendMock).toHaveBeenCalledTimes(1);
+		expect(await listEntries(storage)).toHaveLength(0);
 	});
 
 	test('retryOutboxEntry resets backoff and re-attempts immediately', async () => {

@@ -88,7 +88,9 @@ vi.mock('$lib/services/chatGroupMutes.svelte', () => ({
 }));
 
 vi.mock('$lib/services/chatNotificationSettings', () => ({
-	getNotificationPreviewsEnabled: () => false
+	getNotificationContentLevel: () => 'none',
+	notificationBodyHiddenByLevel: (count: number) =>
+		count === 1 ? 'New message' : `${count} new messages`
 }));
 
 vi.mock('$lib/services/chatCoordinators.svelte', () => ({

@@ -46,9 +46,12 @@
 	import { getCoordinatorLabel } from '$lib/services/chatCoordinators.svelte';
 	import { hasJoinRequestBeenSent } from '$lib/services/chatJoinRequests.svelte';
 	import {
+		getAutoApproveCap,
 		isAutoApproveEnabled,
+		setAutoApproveCap,
 		setAutoApproveEnabled
 	} from '$lib/services/chatAutoApprove.svelte';
+	import { AUTO_APPROVE_CAP_CHOICES } from '$lib/services/chatAutoApprovePolicy';
 	import {
 		MAX_GREETING_LENGTH,
 		getGreetCustomText,
@@ -132,6 +135,7 @@
 	let metadataFormOpen = $state(false);
 	let lastMetadataSignature = $state('');
 	let showDeleteGroupDialog = $state(false);
+	let pendingRemovePubkey = $state<string | null>(null);
 	let editingGreeting = $state<string | null>(null);
 	let showGroupId = $state(false);
 	let flushingIssues = $state(false);
@@ -214,6 +218,7 @@
 	async function removeMember(pubkey: string) {
 		if (!group) return;
 		await removeGroupMemberAction(group.id, pubkey);
+		pendingRemovePubkey = null;
 	}
 
 	async function deleteGroup() {
@@ -761,6 +766,29 @@
 									}}
 								/>
 							</div>
+							{#if isAutoApproveEnabled(group.id)}
+								<div
+									class="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-border p-4"
+								>
+									<div class="min-w-0">
+										<Label for="auto-approve-cap" class="text-sm font-normal">Hourly limit</Label>
+										<p class="text-xs text-muted-foreground">
+											Past this many people an hour, requests wait for you to approve.
+										</p>
+									</div>
+									<select
+										id="auto-approve-cap"
+										class="h-10 rounded-md border border-input bg-background px-3 text-sm ring-offset-background focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+										value={getAutoApproveCap(group.id)}
+										onchange={(event) =>
+											setAutoApproveCap(group.id, Number(event.currentTarget.value))}
+									>
+										{#each AUTO_APPROVE_CAP_CHOICES as cap (cap)}
+											<option value={cap}>{cap} an hour</option>
+										{/each}
+									</select>
+								</div>
+							{/if}
 						</Card.Content>
 					</Card.Root>
 
@@ -883,7 +911,7 @@
 										<Button
 											type="button"
 											variant="outline"
-											onclick={() => removeMember(member.stablePubkey)}
+											onclick={() => (pendingRemovePubkey = member.stablePubkey)}
 											disabled={isRemovingMember}
 										>
 											{#if isRemovingMember}
@@ -1081,6 +1109,54 @@
 				</Collapsible.Root>
 			</div>
 		</ScrollArea.Root>
+
+		<Dialog.Root
+			open={pendingRemovePubkey !== null}
+			onOpenChange={(open) => {
+				if (!open && chatGroupInfoActionsStore.removeSubmitting !== pendingRemovePubkey) {
+					pendingRemovePubkey = null;
+				}
+			}}
+		>
+			<Dialog.Content class="sm:max-w-[425px]">
+				<Dialog.Header>
+					<Dialog.Title>Remove this member?</Dialog.Title>
+					<Dialog.Description>
+						They will lose access to this group. You can add them back later.
+					</Dialog.Description>
+				</Dialog.Header>
+				{#if pendingRemovePubkey}
+					<div class="rounded-2xl border border-border p-3">
+						<ProfileCard pubkey={pendingRemovePubkey} />
+					</div>
+				{/if}
+				<Dialog.Footer>
+					<Button
+						variant="outline"
+						onclick={() => (pendingRemovePubkey = null)}
+						disabled={Boolean(
+							pendingRemovePubkey &&
+							chatGroupInfoActionsStore.removeSubmitting === pendingRemovePubkey
+						)}
+					>
+						Cancel
+					</Button>
+					<Button
+						variant="destructive"
+						onclick={() => pendingRemovePubkey && removeMember(pendingRemovePubkey)}
+						disabled={Boolean(
+							pendingRemovePubkey &&
+							chatGroupInfoActionsStore.removeSubmitting === pendingRemovePubkey
+						)}
+					>
+						{#if pendingRemovePubkey && chatGroupInfoActionsStore.removeSubmitting === pendingRemovePubkey}
+							<Spinner class="mr-2 size-4" />
+						{/if}
+						Remove
+					</Button>
+				</Dialog.Footer>
+			</Dialog.Content>
+		</Dialog.Root>
 
 		<Dialog.Root bind:open={showDeleteGroupDialog}>
 			<Dialog.Content class="sm:max-w-[425px]">

@@ -6,9 +6,11 @@
 	 * happens here.
 	 */
 	import ChatMarkdownInline from './ChatMarkdownInline.svelte';
-	import { cn } from '$lib/utils';
+	import { cn, copyToClipboard } from '$lib/utils';
 	import { MESSAGE_TEXT_WRAP_CLASS } from '$lib/chat/messageTextClasses';
 	import type { MarkdownBlock } from '$lib/markdown/parseMarkdown';
+
+	let wrappedCodeBlocks = $state<Record<number, boolean>>({});
 
 	let {
 		blocks,
@@ -58,11 +60,49 @@
 				</ul>
 			{/if}
 		{:else if block.type === 'code'}
-			<pre
+			{@const wrapped = wrappedCodeBlocks[index] === true}
+			<div
 				class={cn(
-					'max-w-full overflow-x-auto rounded-lg p-2 text-xs leading-relaxed',
+					'max-w-full min-w-0 overflow-hidden rounded-lg',
 					isOwn ? 'bg-primary-foreground/10' : 'bg-muted'
-				)}><code class="block whitespace-pre">{block.text}</code></pre>
+				)}
+			>
+				<div
+					class={cn(
+						'flex items-center justify-end gap-1 border-b px-1.5 py-1',
+						isOwn ? 'border-primary-foreground/15' : 'border-border/60'
+					)}
+				>
+					<button
+						type="button"
+						class={cn(
+							'rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors',
+							isOwn
+								? 'text-primary-foreground/80 hover:bg-primary-foreground/10 hover:text-primary-foreground'
+								: 'text-muted-foreground hover:bg-background/70 hover:text-foreground'
+						)}
+						onclick={() => void copyToClipboard(block.text)}
+					>
+						Copy
+					</button>
+					<button
+						type="button"
+						class={cn(
+							'rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors',
+							isOwn
+								? 'text-primary-foreground/80 hover:bg-primary-foreground/10 hover:text-primary-foreground'
+								: 'text-muted-foreground hover:bg-background/70 hover:text-foreground'
+						)}
+						onclick={() => (wrappedCodeBlocks = { ...wrappedCodeBlocks, [index]: !wrapped })}
+					>
+						{wrapped ? 'No wrap' : 'Wrap'}
+					</button>
+				</div>
+				<pre class="max-w-full overflow-x-auto p-2 text-xs leading-relaxed"><code
+						class={cn('block', wrapped ? 'break-words whitespace-pre-wrap' : 'whitespace-pre')}
+						>{block.text}</code
+					></pre>
+			</div>
 		{:else if block.type === 'table'}
 			<!-- overflow-x-auto: wide tables scroll inside the bubble instead of
 			     blowing out the row/virtualizer width. -->
