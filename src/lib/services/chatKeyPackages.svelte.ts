@@ -51,6 +51,7 @@ import {
 } from '$lib/services/multiDevice';
 import {
 	hasUnpublishedLastResortChange,
+	isMultiDeviceActive,
 	onMetaStateChange
 } from '$lib/services/multiDevice.svelte';
 import { manager } from '$lib/services/accountManager.svelte';
@@ -236,6 +237,22 @@ export async function deleteChatKeyPackagesForOwner(ownerPubkey: string): Promis
 		(entry) => normalizePubKey(entry.ownerPubkey) !== normalizedOwner
 	);
 	setLastResortClaimBaseline(undefined, normalizedOwner);
+	const seen = loadForeignSeen();
+	if (seen[normalizedOwner]) {
+		delete seen[normalizedOwner];
+		saveForeignSeen();
+	}
+	const adopted = loadForeignAdopted();
+	if (adopted[normalizedOwner]) {
+		delete adopted[normalizedOwner];
+		if (browser) {
+			try {
+				localStorage.setItem(FOREIGN_ADOPTED_KEY, JSON.stringify(adopted));
+			} catch {
+				/* storage blocked */
+			}
+		}
+	}
 	const storage = await getChatStorage();
 	await storage.deleteKeyPackagesByOwner(normalizedOwner);
 }
@@ -662,6 +679,57 @@ export async function removeChatKeyPackage(
 		// retracts nothing — peers converge by observation instead (the §11.5
 		// resolution prunes claims once the coordinator no longer serves the ref).
 	}
+}
+
+/**
+ * Retract the account's last-resort claim from one coordinator only ("Stop
+ * publishing here"): keep the coordinator and its chats, drop the claim from
+ * the local record, retire automatic coverage there, refresh the meta document
+ * so linked devices converge, and ask the coordinator to remove the package
+ * best-effort.
+ */
+export async function retractLastResortFromCoordinator(coordinatorKey: string): Promise<void> {
+	const ownerPubkey = normalizePubKey(getActivePubkey());
+	const normalizedCoordinator = normalizePubKey(coordinatorKey);
+	const refs = chatKeyPackagesStore.keyPackages
+		.filter(
+			(entry) =>
+				normalizePubKey(entry.ownerPubkey) === ownerPubkey &&
+				entry.isLastResort &&
+				entry.publishedCoordinatorKeys.includes(normalizedCoordinator)
+		)
+		.map((entry) => entry.keyPackageRef);
+	retireAutoCoverage(ownerPubkey, [normalizedCoordinator]);
+	if (refs.length === 0) return;
+	await setKeyPackages(
+		chatKeyPackagesStore.keyPackages.map((entry) =>
+			normalizePubKey(entry.ownerPubkey) === ownerPubkey &&
+			entry.isLastResort &&
+			entry.publishedCoordinatorKeys.includes(normalizedCoordinator)
+				? {
+						...entry,
+						publishedCoordinatorKeys: entry.publishedCoordinatorKeys.filter(
+							(key) => key !== normalizedCoordinator
+						)
+					}
+				: entry
+		)
+	);
+	onMetaStateChange();
+	const account = requireActiveAccount('You must be logged in to manage key packages');
+	try {
+		await withCoordinatorClient(account, normalizedCoordinator, (client) =>
+			client.RemoveKeyPackages({ kp_refs: refs })
+		);
+	} catch (error) {
+		console.warn(
+			`[key-packages] stop publishing on ${getCoordinatorLabel(normalizedCoordinator)}: removal not confirmed`,
+			error instanceof Error ? error.message : error
+		);
+	}
+	void queryClient.invalidateQueries({
+		queryKey: chatQueryKeys.coordinators(account.pubkey)
+	});
 }
 
 let lastReconciledOwnerPubkey = '';
@@ -1179,6 +1247,65 @@ export function summarizeCoordinatorReachability(input: {
 	};
 }
 
+const FOREIGN_SEEN_KEY = 'cordn.foreignLastResortSeen';
+const FOREIGN_ADOPTED_KEY = 'cordn.foreignLastResortAdopted';
+/** A stray last-resort nobody links to within a day may be replaced by an install that is invitable nowhere. */
+const FOREIGN_ADOPTION_GRACE_MS = 24 * 60 * 60 * 1000;
+let foreignSeenByOwner: Record<string, Record<string, { ref: string; at: number }>> | null = null;
+let foreignAdoptedByOwner: Record<string, boolean> | null = null;
+
+function loadForeignSeen(): Record<string, Record<string, { ref: string; at: number }>> {
+	if (!foreignSeenByOwner) {
+		foreignSeenByOwner = {};
+		if (browser) {
+			try {
+				foreignSeenByOwner = JSON.parse(
+					localStorage.getItem(FOREIGN_SEEN_KEY) ?? '{}'
+				) as typeof foreignSeenByOwner;
+			} catch {
+				/* corrupted → start empty */
+			}
+		}
+	}
+	return foreignSeenByOwner!;
+}
+
+function saveForeignSeen() {
+	if (!browser || !foreignSeenByOwner) return;
+	try {
+		localStorage.setItem(FOREIGN_SEEN_KEY, JSON.stringify(foreignSeenByOwner));
+	} catch {
+		/* storage blocked: memory keeps the pass's view */
+	}
+}
+
+function loadForeignAdopted(): Record<string, boolean> {
+	if (!foreignAdoptedByOwner) {
+		foreignAdoptedByOwner = {};
+		if (browser) {
+			try {
+				foreignAdoptedByOwner = JSON.parse(
+					localStorage.getItem(FOREIGN_ADOPTED_KEY) ?? '{}'
+				) as typeof foreignAdoptedByOwner;
+			} catch {
+				/* corrupted → start empty */
+			}
+		}
+	}
+	return foreignAdoptedByOwner!;
+}
+
+function markForeignAdopted(ownerPubkey: string) {
+	loadForeignAdopted()[ownerPubkey] = true;
+	if (browser) {
+		try {
+			localStorage.setItem(FOREIGN_ADOPTED_KEY, JSON.stringify(foreignAdoptedByOwner));
+		} catch {
+			/* storage blocked: the once-per-session memory flag still bounds it */
+		}
+	}
+}
+
 let maintainReachabilityChain: Promise<void> = Promise.resolve();
 let lastMaintainAt = 0;
 let lastMaintainFingerprint = '';
@@ -1258,9 +1385,40 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 	// canonical this device has not adopted — minting here would evict it and
 	// strand invites citing it. The migration banner's link/restore flow
 	// resolves those; this pass only publishes material we already hold.
+	const now = Date.now();
+	const seen = loadForeignSeen()[ownerPubkey] ?? {};
+	for (const { coordinatorKey, summary } of observations) {
+		if (!summary) continue;
+		if (summary.lastResort && !summary.lastResort.held) {
+			const current = seen[coordinatorKey];
+			if (!current || current.ref !== summary.lastResort.ref) {
+				seen[coordinatorKey] = { ref: summary.lastResort.ref, at: now };
+			}
+		} else {
+			delete seen[coordinatorKey];
+		}
+	}
+	loadForeignSeen()[ownerPubkey] = seen;
+	saveForeignSeen();
+
 	const foreignObserved = observations.some(
 		(observation) => observation.summary?.lastResort && !observation.summary.lastResort.held
 	);
+	const groups = await (await getChatStorage()).listGroups(ownerPubkey);
+	const adoptingFleet =
+		publish &&
+		!loadForeignAdopted()[ownerPubkey] &&
+		!isMultiDeviceActive(ownerPubkey) &&
+		groups.length === 0 &&
+		!localKeyPackages.some(
+			(entry) => entry.isLastResort && entry.publishedCoordinatorKeys.length > 0
+		) &&
+		observations.some(({ coordinatorKey, summary }) => {
+			if (!summary?.lastResort || summary.lastResort.held) return false;
+			const first = seen[coordinatorKey];
+			return first?.ref === summary.lastResort.ref && now - first.at >= FOREIGN_ADOPTION_GRACE_MS;
+		});
+	let adoptedOne = false;
 	const stillUncovered = await Promise.all(
 		observations.map(async ({ coordinatorKey, summary }) => {
 			if (!summary) return undefined; // unverifiable: neither a trigger nor a target
@@ -1269,15 +1427,37 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 			// publish (and repair markers), which must never happen behind the
 			// user's back.
 			if (!publish) return uncovered ? coordinatorKey : undefined;
-			// Foreign last-resort: never take over automatically.
-			if (summary.lastResort && !summary.lastResort.held) return undefined;
-			if (!summary.lastResort && !holdsLastResort && foreignObserved) {
+			// Foreign last-resort: never taken over automatically — except a
+			// fresh install invitable nowhere after the stray stood a full day
+			// (the dead previous install's package).
+			if (summary.lastResort && !summary.lastResort.held) {
+				const first = seen[coordinatorKey];
+				if (
+					adoptingFleet &&
+					first?.ref === summary.lastResort.ref &&
+					now - first.at >= FOREIGN_ADOPTION_GRACE_MS
+				) {
+					try {
+						await takeOverLastResort(coordinatorKey);
+						adoptedOne = true;
+						return undefined;
+					} catch (error) {
+						console.warn(
+							`[key-packages] maintain: could not replace stray last-resort on ${getCoordinatorLabel(coordinatorKey)}`,
+							error instanceof Error ? error.message : error
+						);
+					}
+				}
+				return undefined;
+			}
+			if (!summary.lastResort && !holdsLastResort && foreignObserved && !adoptingFleet) {
 				return uncovered ? coordinatorKey : undefined;
 			}
 			try {
 				// Reuses (and re-marks on drift) a held last-resort, publishes
 				// where one is missing; refuses foreign ones on its own observation.
 				await ensureLastResortPublished(coordinatorKey);
+				if (adoptingFleet) adoptedOne = true;
 				return undefined;
 			} catch (error) {
 				console.warn(
@@ -1288,6 +1468,7 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 			}
 		})
 	);
+	if (adoptedOne && adoptingFleet) markForeignAdopted(ownerPubkey);
 	reachabilityStore.ownerPubkey = ownerPubkey;
 	reachabilityStore.uncoveredCoordinatorKeys = stillUncovered.filter(
 		(key): key is string => key !== undefined

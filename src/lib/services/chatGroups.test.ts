@@ -9,6 +9,7 @@ const createWorkingChatGroupSessionMock = vi.fn();
 const buildPersistedChatGroupMock = vi.fn();
 const enqueuePendingEpochOperationMock = vi.fn();
 const removeMemberFromGroupMock = vi.fn();
+const replaceMembersInGroupMock = vi.fn();
 const getCoordinatorClientMock = vi.fn();
 const pruneZombieKeyPackagesMock = vi.fn().mockResolvedValue(undefined);
 const createSelfUpdateCommitMock = vi.fn();
@@ -139,6 +140,7 @@ vi.mock('$lib/services/chatMlsUtils', async (importOriginal) => ({
 	getCordnGroupMetadataExtension: vi.fn(),
 	parseConsumedPublishedKeyPackage: vi.fn(),
 	removeMemberFromGroup: removeMemberFromGroupMock,
+	replaceMembersInGroup: replaceMembersInGroupMock,
 	SelfRemovalNotSupportedError: class SelfRemovalNotSupportedError extends Error {
 		constructor(groupId: string) {
 			super(`Removing the active member is not supported in group: ${groupId}`);
@@ -814,6 +816,38 @@ describe('inviteChatGroupMembers()', () => {
 
 		expect(greetNewMembersMock).not.toHaveBeenCalled();
 	});
+
+	test('re-adds an existing member with one atomic replace Commit, never a greeting', async () => {
+		const { inviteChatGroupMembers } = await import('./chatGroups.svelte');
+		const mls = await import('$lib/services/chatMlsUtils');
+		await setupHappyInvite();
+		vi.mocked(mls.findMemberLeafIndexByStablePubkey).mockReturnValue(4);
+		replaceMembersInGroupMock.mockReset().mockResolvedValue({
+			newState: {
+				groupContext: {
+					groupId: new Uint8Array([100]),
+					epoch: 3n,
+					treeHash: new Uint8Array([1]),
+					confirmedTranscriptHash: new Uint8Array([2])
+				}
+			},
+			commitMessageBase64: 'replace-commit',
+			welcome: {}
+		});
+
+		await inviteChatGroupMembers({
+			groupId: 'demo',
+			targets: [{ identifier: 'ref-1', expectedStablePubkey: carolPk }],
+			replaceExisting: true,
+			skipGreeting: true
+		});
+
+		expect(replaceMembersInGroupMock).toHaveBeenCalledWith(
+			expect.objectContaining({ removedLeafIndices: [4] })
+		);
+		expect(mls.addMembersToGroup).not.toHaveBeenCalled();
+		expect(greetNewMembersMock).not.toHaveBeenCalled();
+	});
 });
 
 describe('snapshot persistence', () => {
@@ -985,6 +1019,126 @@ describe('snapshot persistence', () => {
 		expect(loaded2!.snapshots).toBeUndefined();
 
 		await storage.deleteGroup(groupId);
+	});
+});
+
+describe('importChatGroups()', () => {
+	test('adds missing groups and leaves an existing group untouched', async () => {
+		const { importChatGroups } = await import('./chatGroups.svelte');
+		const { getChatStorage } = await import('$lib/storage/chatStorage');
+		const storage = await getChatStorage();
+		const existingId = 'import-existing';
+		const missingId = 'import-missing';
+		await storage.putGroup({
+			id: existingId,
+			ownerPubkey: 'aa'.repeat(32),
+			coordinatorKey: 'cc'.repeat(32),
+			createdAt: 1,
+			lastCursor: 9,
+			fetchCursor: 9,
+			status: 'active',
+			stateBytes: new Uint8Array([9]),
+			messages: [],
+			syncIssues: []
+		});
+		const base = {
+			ownerPubkey: 'aa'.repeat(32),
+			coordinatorKey: 'cc'.repeat(32),
+			createdAt: 2,
+			stateBase64: 'AQ==',
+			lastCursor: 1,
+			fetchCursor: 1,
+			messages: [],
+			syncIssues: [],
+			snapshots: [],
+			joinEpoch: 0n,
+			metadata: { name: 'from backup' }
+		};
+		try {
+			const added = await importChatGroups([
+				{ ...base, id: existingId },
+				{ ...base, id: missingId }
+			]);
+			expect(added).toBe(1);
+			expect((await storage.getGroup(existingId))?.stateBytes).toEqual(new Uint8Array([9]));
+			expect(await storage.getGroup(missingId)).toBeDefined();
+		} finally {
+			await storage.deleteGroup(existingId);
+			await storage.deleteGroup(missingId);
+		}
+	});
+});
+
+describe('delete during in-flight ingestion', () => {
+	test('an ingest batch finishing after delete does not resurrect the group', async () => {
+		const {
+			chatGroupsStore,
+			deleteChatGroup,
+			ensureGroupsLoaded,
+			ingestIncomingChatGroupMessages
+		} = await import('./chatGroups.svelte');
+		const sessions = await import('$lib/services/chatGroupSessions.svelte');
+		await ensureGroupsLoaded();
+		const groupId = 'delete-race';
+		const group = {
+			id: groupId,
+			ownerPubkey: 'aa'.repeat(32),
+			coordinatorKey: 'ee'.repeat(32),
+			createdAt: 1,
+			stateBase64: 'AA==',
+			lastCursor: 0,
+			fetchCursor: 0,
+			messages: [],
+			syncIssues: [],
+			snapshots: [],
+			joinEpoch: 0n,
+			metadata: { name: 'race' }
+		};
+		clientStateDecoderMock.mockReset().mockReturnValue([
+			{
+				groupContext: {
+					groupId: new Uint8Array([100]),
+					epoch: 1n,
+					treeHash: new Uint8Array([1]),
+					confirmedTranscriptHash: new Uint8Array([2])
+				},
+				ratchetTree: [],
+				groupActiveState: { kind: 'active' }
+			}
+		]);
+		requireActiveAccountMock.mockReset().mockReturnValue({ pubkey: 'aa'.repeat(32) });
+		createWorkingChatGroupSessionMock.mockReset().mockReturnValue({
+			messages: [],
+			syncIssues: [],
+			fetchCursor: 0,
+			lastCursor: 0
+		});
+		let release!: () => void;
+		vi.mocked(sessions.syncChatGroupMessages)
+			.mockReset()
+			.mockImplementation(
+				() =>
+					new Promise((resolve) => {
+						release = () =>
+							resolve({
+								workingGroup: { messages: [], syncIssues: [] },
+								received: [],
+								issues: []
+							} as never);
+					})
+			);
+		chatGroupsStore.groups = [group as StoredChatGroup];
+		getCoordinatorClientMock.mockReturnValue({});
+
+		const pending = ingestIncomingChatGroupMessages(groupId, [
+			{ cursor: 1, createdAt: 1, opaqueMessageBase64: 'echo' }
+		]);
+		await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+		deleteChatGroup(groupId);
+		release();
+		await pending;
+
+		expect(chatGroupsStore.groups.find((candidate) => candidate.id === groupId)).toBeUndefined();
 	});
 });
 

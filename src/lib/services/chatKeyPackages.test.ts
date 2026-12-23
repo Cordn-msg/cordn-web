@@ -88,6 +88,7 @@ vi.mock('$lib/services/chatMlsUtils', () => ({
 }));
 
 vi.mock('$lib/services/multiDevice.svelte', () => ({
+	isMultiDeviceActive: vi.fn(() => false),
 	onMetaStateChange: vi.fn(),
 	hasUnpublishedLastResortChange: hasUnpublishedLastResortChangeMock
 }));
@@ -96,7 +97,8 @@ vi.mock('$lib/services/chatStorage', () => ({
 	getChatStorage: vi.fn().mockResolvedValue({
 		putKeyPackages: vi.fn().mockResolvedValue(undefined),
 		listKeyPackages: vi.fn().mockResolvedValue([]),
-		deleteKeyPackagesByOwner: vi.fn().mockResolvedValue(undefined)
+		deleteKeyPackagesByOwner: vi.fn().mockResolvedValue(undefined),
+		listGroups: vi.fn().mockResolvedValue([])
 	})
 }));
 
@@ -899,6 +901,63 @@ describe('maintainReachability()', () => {
 			});
 			await sweepReachability();
 
+			expect(publishKeyPackageMock).toHaveBeenCalledTimes(2);
+		} finally {
+			nowSpy.mockRestore();
+		}
+	});
+});
+
+describe('retractLastResortFromCoordinator()', () => {
+	beforeEach(() => {
+		withCoordinatorClientMock.mockClear();
+		retireAutoCoverageMock.mockClear();
+	});
+
+	test('drops the claim only on that coordinator, keeps other claims, and refreshes the meta', async () => {
+		const { chatKeyPackagesStore, retractLastResortFromCoordinator } =
+			await import('./chatKeyPackages.svelte');
+		const { onMetaStateChange } = await import('$lib/services/multiDevice.svelte');
+		chatKeyPackagesStore.keyPackages = [
+			makeRecord('kp-own', [COORD_A, COORD_B], { isLastResort: true }),
+			makeRecord('kp-one-time', [COORD_A])
+		];
+
+		await retractLastResortFromCoordinator(COORD_A);
+
+		const lastResort = chatKeyPackagesStore.keyPackages.find((entry) => entry.isLastResort)!;
+		expect(lastResort.publishedCoordinatorKeys).toEqual([COORD_B]);
+		expect(retireAutoCoverageMock).toHaveBeenCalledWith(OWNER, [COORD_A]);
+		expect(onMetaStateChange).toHaveBeenCalled();
+		expect(withCoordinatorClientMock).toHaveBeenCalledTimes(1);
+		expect(withCoordinatorClientMock.mock.calls[0]?.[1]).toBe(COORD_A);
+		expect(
+			chatKeyPackagesStore.keyPackages.find((entry) => entry.keyPackageRef === 'kp-one-time')!
+				.publishedCoordinatorKeys
+		).toEqual([COORD_A]);
+	});
+});
+
+describe('dead last-resort adoption after a day', () => {
+	test('replaces a foreign last-resort only after the 24h grace and only once', async () => {
+		const { chatKeyPackagesStore, maintainReachability } = await import('./chatKeyPackages.svelte');
+		publishKeyPackageMock.mockClear();
+		chatKeyPackagesStore.keyPackages = [makeRecord('kp-own', [], { isLastResort: true })];
+		listKnownCoordinatorKeysMock.mockReturnValue([COORD_A, COORD_B]);
+		fetchQueryMock.mockReset().mockImplementation((opts: { queryKey: string[] }) => {
+			const coordinatorKey = coordinatorKeyFromQueryKey(opts.queryKey);
+			return Promise.resolve([
+				{ pk: OWNER, kp_ref: `kp-dead-${coordinatorKey.slice(0, 4)}`, last_resort: true, at: 1 }
+			]);
+		});
+		const baseNow = Date.now();
+		const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow);
+		try {
+			await maintainReachability();
+			expect(publishKeyPackageMock).not.toHaveBeenCalled();
+
+			nowSpy.mockReturnValue(baseNow + 25 * 60 * 60 * 1000);
+			await maintainReachability();
 			expect(publishKeyPackageMock).toHaveBeenCalledTimes(2);
 		} finally {
 			nowSpy.mockRestore();

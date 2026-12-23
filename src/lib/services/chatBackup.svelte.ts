@@ -503,7 +503,7 @@ export async function importClientData(
 
 	// Persist groups to storage first so the active-account subscriber's reload
 	// (fired when we activate below) reads them into the in-memory store.
-	await importChatGroups(doc.groups.map(groupFromBackup));
+	const addedGroups = await importChatGroups(doc.groups.map(groupFromBackup));
 	importChatCoordinators(doc.coordinators);
 
 	const identityCount = mergeRestoredAccounts(doc.accounts, doc.activeAccountId);
@@ -519,7 +519,7 @@ export async function importClientData(
 	return {
 		accounts: identityCount,
 		coordinators: doc.coordinators.length,
-		groups: doc.groups.length,
+		groups: addedGroups,
 		encrypted: isEncrypted
 	};
 }

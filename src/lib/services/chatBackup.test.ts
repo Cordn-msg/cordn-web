@@ -31,7 +31,7 @@ vi.mock('$lib/services/chatGroups.svelte', () => ({
 	ensureGroupsLoaded: async () => {},
 	listChatGroups: () => [],
 	reloadChatGroupsForOwner: async () => {},
-	importChatGroups: async () => {}
+	importChatGroups: async () => 0
 }));
 vi.mock('$lib/services/chatKeyPackages.svelte', () => ({
 	getLastResortKeyPackageEntry: () => ({

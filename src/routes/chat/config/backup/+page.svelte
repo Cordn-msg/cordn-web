@@ -373,9 +373,9 @@
 						<Card.Header>
 							<Card.Title>Restore backup</Card.Title>
 							<Card.Description>
-								Import a backup file. Groups are upserted by id. Accounts already present on this
-								device (same pubkey) keep their working sign-in method; the backup only adds
-								identities not yet here.
+								Import a backup file. Groups you do not already have are added; existing groups are
+								left as they are. Accounts already present on this device (same pubkey) keep their
+								working sign-in method; the backup only adds identities not yet here.
 							</Card.Description>
 						</Card.Header>
 						<Card.Content class="space-y-4">
@@ -494,8 +494,8 @@
 				<Dialog.Title>Restore this backup?</Dialog.Title>
 				<Dialog.Description>
 					This activates the backup's account (using the local sign-in method if that identity is
-					already on this device) and adds its groups and coordinators. Existing groups with
-					matching ids are upserted.
+					already on this device) and adds its groups and coordinators. Existing groups are left as
+					they are.
 				</Dialog.Description>
 			</Dialog.Header>
 			<div class="flex justify-end gap-2 pt-4">

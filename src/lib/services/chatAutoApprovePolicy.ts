@@ -5,8 +5,8 @@ import { normalizePubKey } from '$lib/utils';
  * every rule is unit-testable without MLS state or a coordinator.
  *
  * The feature exists to save admins a tap, not to make membership decisions for
- * them: anything that could undo a deliberate act (a removal) or duplicate an
- * existing member stays manual.
+ * them: a removed person stays manual, and an existing member's repair is
+ * rate-limited to one automatic replace per person per day.
  */
 
 /** Keep each MLS Commit bounded; the runner drains larger backlogs in serial batches. */
@@ -19,6 +19,9 @@ export const MAX_AUTO_APPROVE_ATTEMPTS = 3;
 export const DEFAULT_AUTO_APPROVE_HOURLY_CAP = 10;
 export const AUTO_APPROVE_CAP_CHOICES = [2, 5, 10, 25, 50] as const;
 export const AUTO_APPROVE_CAP_WINDOW_MS = 60 * 60 * 1000;
+
+/** At most one automatic repair re-add per person per chat in this window. */
+export const AUTO_REPAIR_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** A stored cap read safely: anything outside the offered choices falls back to the default. */
 export function normalizeAutoApproveCap(value: unknown): number {

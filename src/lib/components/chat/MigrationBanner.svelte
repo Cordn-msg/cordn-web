@@ -53,6 +53,9 @@
 			<Button size="sm" variant="outline" href={`${resolve('/chat/config/backup')}?tab=restore`}>
 				Restore backup
 			</Button>
+			<Button size="sm" variant="ghost" href={resolve('/chat/config/key-packages')}>
+				Review keys
+			</Button>
 			<button
 				type="button"
 				class="grid size-7 place-items-center rounded-full text-muted-foreground transition-opacity hover:opacity-100"

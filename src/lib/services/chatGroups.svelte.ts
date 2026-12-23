@@ -29,6 +29,7 @@ import {
 	getCordnGroupMetadataExtension,
 	parseConsumedPublishedKeyPackage,
 	removeMemberFromGroup,
+	replaceMembersInGroup,
 	updateGroupMetadataExtension,
 	SelfRemovalNotSupportedError,
 	type CordnGroupMetadata
@@ -829,11 +830,22 @@ export function reloadChatGroupsForOwner(ownerPubkey?: string) {
  * The in-memory store is repopulated by the caller via the active-account
  * reload, or directly via reloadChatGroupsForOwner for the active owner.
  */
-export async function importChatGroups(groups: StoredChatGroup[]): Promise<void> {
+/**
+ * Add missing groups from a backup. A group this device already has is left
+ * exactly as it is (never rolled back to the backup's older state); returns
+ * how many groups were actually added.
+ */
+export async function importChatGroups(groups: StoredChatGroup[]): Promise<number> {
 	const storage = await getChatStorage();
+	const existingIds = new Set((await storage.listGroups()).map((group) => group.id));
+	let added = 0;
 	for (const group of groups) {
+		if (existingIds.has(group.id)) continue;
 		await storage.putGroup(toStoredGroupData(group));
+		existingIds.add(group.id);
+		added += 1;
 	}
+	return added;
 }
 
 function encodeState(state: ClientState): string {
@@ -1975,6 +1987,8 @@ const KEY_PACKAGE_CONSUME_CONCURRENCY = 8;
 export async function inviteChatGroupMembers(input: {
 	groupId: string;
 	targets: ChatGroupInviteTarget[];
+	/** Re-add existing members in the same Commit (Remove + Add) instead of refusing them. */
+	replaceExisting?: boolean;
 	/** A repair re-add of an existing member: never greeted as a newcomer. */
 	skipGreeting?: boolean;
 }): Promise<ChatGroupInviteResult> {
@@ -1993,6 +2007,7 @@ export async function inviteChatGroupMembers(input: {
 			targetStablePubkey: string;
 			keyPackageReference: string;
 			keyPackage: KeyPackage;
+			replaceLeafIndex?: number;
 		}> = [];
 
 		// Consume in bounded batches: each call targets a distinct identity, so there
@@ -2030,8 +2045,16 @@ export async function inviteChatGroupMembers(input: {
 					);
 				}
 				const targetStablePubkey = consumedPk;
-				if (findMemberLeafIndexByStablePubkey(state, targetStablePubkey) >= 0) {
-					throw new Error('This identity is already a group member. Reinvites are not supported.');
+				const existingLeafIndex = findMemberLeafIndexByStablePubkey(state, targetStablePubkey);
+				if (existingLeafIndex >= 0) {
+					if (!input.replaceExisting) {
+						throw new Error(
+							'This identity is already a group member. Reinvites are not supported.'
+						);
+					}
+					if (targetStablePubkey === normalizePubKey(account.pubkey)) {
+						throw new SelfRemovalNotSupportedError(group.id);
+					}
 				}
 				const memberKeyPackage = await parseConsumedPublishedKeyPackage({
 					stablePubkey: consumedPk,
@@ -2040,7 +2063,8 @@ export async function inviteChatGroupMembers(input: {
 				targets.push({
 					targetStablePubkey,
 					keyPackageReference: consumeResult.keyPackage.kp_ref,
-					keyPackage: memberKeyPackage
+					keyPackage: memberKeyPackage,
+					...(existingLeafIndex >= 0 ? { replaceLeafIndex: existingLeafIndex } : {})
 				});
 			} catch (error) {
 				failures.push({
@@ -2072,10 +2096,20 @@ export async function inviteChatGroupMembers(input: {
 			return { group, failures };
 		}
 
-		const commitResult = await addMembersToGroup({
-			state,
-			memberKeyPackages: uniqueTargets.map((target) => target.keyPackage)
-		});
+		const removedLeafIndices = uniqueTargets
+			.map((target) => target.replaceLeafIndex)
+			.filter((leaf): leaf is number => leaf !== undefined);
+		const commitResult =
+			removedLeafIndices.length > 0
+				? await replaceMembersInGroup({
+						state,
+						removedLeafIndices,
+						memberKeyPackages: uniqueTargets.map((target) => target.keyPackage)
+					})
+				: await addMembersToGroup({
+						state,
+						memberKeyPackages: uniqueTargets.map((target) => target.keyPackage)
+					});
 
 		const sealedAddCommit = await sealForPosting({
 			state,
@@ -2197,7 +2231,10 @@ export async function inviteChatGroupMembers(input: {
 		nextGroup.snapshots = replaceTentativeSnapshot(nextGroup.snapshots, tentativeSnapshot);
 
 		replaceGroup(group.id, nextGroup);
-		if (!input.skipGreeting) {
+		if (
+			!input.skipGreeting &&
+			uniqueTargets.some((target) => target.replaceLeafIndex === undefined)
+		) {
 			// Fire-and-forget: a greeting that cannot be queued must not fail the invite.
 			void greetNewMembers(nextGroup.id, nextGroup.metadata?.name ?? '').catch(() => {});
 		}
@@ -2212,11 +2249,13 @@ export async function inviteChatGroupMember(input: {
 	groupId: string;
 	identifier: string;
 	expectedStablePubkey: string;
+	replaceExisting?: boolean;
 	skipGreeting?: boolean;
 }): Promise<StoredChatGroup> {
 	const result = await inviteChatGroupMembers({
 		groupId: input.groupId,
 		targets: [{ identifier: input.identifier, expectedStablePubkey: input.expectedStablePubkey }],
+		replaceExisting: input.replaceExisting,
 		skipGreeting: input.skipGreeting
 	});
 	if (result.failures.length > 0) {
@@ -2636,6 +2675,12 @@ async function applyIncomingChatGroupMessages(
 		// were proven unopenable — record it so the fetch never repeats. Only on
 		// a SUCCESSFUL fetch: an unreachable coordinator must retry next pass.
 		workingGroup.syncIssues = markDropIssuesRecovered(workingGroup.syncIssues);
+	}
+
+	// The ingest awaited network/decrypt work; a delete that won the race must
+	// not be undone by writing this group back (nor record issues/repairs for it).
+	if (!getChatGroup(group.id)) {
+		return { group, received: [], issues: [], poisoned: false };
 	}
 
 	const nextGroup = buildPersistedChatGroup({

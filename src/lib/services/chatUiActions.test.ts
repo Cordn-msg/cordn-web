@@ -2,18 +2,20 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 const {
 	acceptChatWelcome,
-	createChatKeyPackage,
+	ensureLastResortPublished,
 	fetchCoordinatorAvailableKeyPackages,
 	goto,
+	promptForeignLastResort,
 	repairChatGroup,
 	storeJoinRequest,
 	toastInfo,
 	toastSuccess
 } = vi.hoisted(() => ({
 	acceptChatWelcome: vi.fn(),
-	createChatKeyPackage: vi.fn(),
+	ensureLastResortPublished: vi.fn(),
 	fetchCoordinatorAvailableKeyPackages: vi.fn(),
 	goto: vi.fn(),
+	promptForeignLastResort: vi.fn(),
 	repairChatGroup: vi.fn(),
 	storeJoinRequest: vi.fn(),
 	toastInfo: vi.fn(),
@@ -79,10 +81,9 @@ vi.mock('$lib/services/multiDevice.svelte', () => ({
 	isMultiDeviceActive: () => false
 }));
 vi.mock('$lib/services/chatKeyPackages.svelte', () => ({
-	createChatKeyPackage,
-	ensureLastResortPublished: vi.fn()
+	ensureLastResortPublished
 }));
-vi.mock('$lib/services/lastResortConflict.svelte', () => ({ promptForeignLastResort: vi.fn() }));
+vi.mock('$lib/services/lastResortConflict.svelte', () => ({ promptForeignLastResort }));
 vi.mock('$lib/services/chatCoordinators.svelte', () => ({
 	getDefaultChatCoordinator: () => undefined
 }));
@@ -147,18 +148,16 @@ describe('refreshAvailableKeyPackagesAction', () => {
 describe('requestGroupRepairAction', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		createChatKeyPackage.mockResolvedValue({ record: { keyPackageRef: 'repair-kp' } });
+		ensureLastResortPublished.mockResolvedValue({ kind: 'ready', keyPackageRef: 'shared-kp' });
+		promptForeignLastResort.mockResolvedValue(null);
 		storeJoinRequest.mockResolvedValue(undefined);
 		sentJoinRequestsStore.entries = [];
 	});
 
-	test('publishes a one-time package on the group coordinator and keeps a pending request', async () => {
+	test('asks on the account shared last-resort key instead of minting a one-time package', async () => {
 		expect(await requestGroupRepairAction('repair-gid')).toBe(true);
-		expect(createChatKeyPackage).toHaveBeenCalledWith({
-			label: 'Rejoin Broken chat',
-			publishCoordinatorKey: COORDINATOR
-		});
-		expect(storeJoinRequest).toHaveBeenCalledWith(COORDINATOR, 'repair-gid', 'repair-kp');
+		expect(ensureLastResortPublished).toHaveBeenCalledWith(COORDINATOR);
+		expect(storeJoinRequest).toHaveBeenCalledWith(COORDINATOR, 'repair-gid', 'shared-kp');
 		expect(sentJoinRequestsStore.entries[0]).toMatchObject({
 			gid: 'repair-gid',
 			coordinatorKey: COORDINATOR,
@@ -167,11 +166,26 @@ describe('requestGroupRepairAction', () => {
 	});
 
 	test('force sends a fresh request while the first is still pending', async () => {
-		createChatKeyPackage.mockResolvedValue({ record: { keyPackageRef: 'repair-kp-2' } });
+		ensureLastResortPublished.mockResolvedValue({
+			kind: 'ready',
+			keyPackageRef: 'shared-kp-2'
+		});
 		sentJoinRequestsStore.entries = [{ gid: 'repair-gid', coordinatorKey: COORDINATOR, at: 1 }];
 
 		expect(await requestGroupRepairAction('repair-gid', { force: true })).toBe(true);
-		expect(storeJoinRequest).toHaveBeenCalledWith(COORDINATOR, 'repair-gid', 'repair-kp-2');
+		expect(storeJoinRequest).toHaveBeenCalledWith(COORDINATOR, 'repair-gid', 'shared-kp-2');
+	});
+
+	test('sends nothing when a foreign last-resort prompt is left unresolved', async () => {
+		ensureLastResortPublished.mockResolvedValue({
+			kind: 'foreign',
+			keyPackageRef: 'other-kp',
+			coordinatorKey: COORDINATOR
+		});
+		promptForeignLastResort.mockResolvedValue(null);
+
+		expect(await requestGroupRepairAction('repair-gid')).toBe(false);
+		expect(storeJoinRequest).not.toHaveBeenCalled();
 	});
 });
 
