@@ -797,6 +797,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'Avatars and photos stay put when you move around',
 		body: '- 🐛 Avatars in the chat list and chat header no longer flash their colored circle and initial before the picture appears when you open a chat or go back to the list: an already-seen picture is painted straight away.\n- 🐛 Photos you have already viewed no longer flash a loading box and resize when you scroll back to them or reopen a chat.\n- 🔄 The pictures you have looked at most recently now stay in memory first, so scrolling back in a photo-heavy chat reuses what you just saw instead of loading and unlocking it again.\n- 🐛 A photo that drops out of that memory while it is still appearing no longer turns into a broken image when you scroll fast.'
+	},
+	{
+		id: 'cordn-news-2026-12-23-safer-chats',
+		createdAt: Date.UTC(2026, 11, 23),
+		version: 1,
+		title: 'Safer chats, clearer notifications, and fewer surprises',
+		body: '- 🐛 A background tab or hidden app no longer marks messages as read on its own, so new arrivals stay unread until the chat is actually in front of you — and returning to the tab catches the read marks up.\n- ✨ Removing a member now asks first, in a dialog that names the person.\n- ✨ Every message can be copied as a link from its menu, and code blocks got their own **Copy** and **Wrap** buttons.\n- 🔄 **Auto-approve join requests** now stops at an hourly limit — 10 people by default, adjustable from 2 to 50 in the group’s info page. Requests past the limit wait for you to approve, and Cordn tells you once an hour while any are waiting.\n- 🔄 Notifications can show **Full** text, **Sender only** (who wrote, without the words), or **Nothing** (just Cordn and the count). When a group invitation names a single admin, the notification now says who invited you.\n- 🐛 Very large images are scaled down instead of risking a crash, and animated WebP pictures stay animated instead of being flattened to one frame.\n- 🐛 A message that failed because you are no longer in the group now says so plainly and offers only **Discard**, instead of a retry that could never work.\n- ✨ If a chat cannot be saved on this device, a banner says so and offers **Retry**; Settings → Backup & recovery also shows whether the browser has granted persistent storage and lets you ask for it.\n- 🔒 Relay lists supplied by other people or apps can no longer point Cordn at localhost or private network addresses.'
 	}
 ];
 
