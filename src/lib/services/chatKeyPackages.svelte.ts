@@ -829,8 +829,10 @@ function pickLastResortRecord(ownerPubkey: string): StoredKeyPackageRecord | und
 	return candidates[publishedIdx] ?? candidates[0];
 }
 
-export function getLastResortKeyPackageEntry(): LastResortKeyPackageEntry | undefined {
-	const record = pickLastResortRecord(normalizePubKey(getActivePubkey()));
+export function getLastResortKeyPackageEntry(
+	ownerPubkey?: string
+): LastResortKeyPackageEntry | undefined {
+	const record = pickLastResortRecord(normalizePubKey(ownerPubkey ?? getActivePubkey()));
 	if (!record) return undefined;
 	return {
 		keyPackage: record.keyPackageBase64,

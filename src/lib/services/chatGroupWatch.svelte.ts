@@ -64,6 +64,15 @@ import { loadChatAutoApproveForOwner } from '$lib/services/chatAutoApprove.svelt
 import { loadChatGreetForOwner } from '$lib/services/chatGreet.svelte';
 import { loadChatPetnamesForOwner } from '$lib/services/chatPetnames.svelte';
 import { loadEmojiPacksForOwner } from '$lib/services/chatEmojiPacks.svelte';
+import {
+	pullReadMarksNow,
+	startReadMarkSyncForOwner,
+	stopReadMarkSync
+} from '$lib/services/chatReadSync.svelte';
+import {
+	startEmojiPackSyncForOwner,
+	stopEmojiPackSync
+} from '$lib/services/chatEmojiPackSync.svelte';
 import { ensureEmojiCollectionLoaded } from '$lib/services/chatEmojiCollection.svelte';
 import { loadWelcomeNotificationsForOwner } from '$lib/services/chatWelcomeNotifications.svelte';
 import { loadJoinRequestsForOwner } from '$lib/services/chatJoinRequests.svelte';
@@ -1259,6 +1268,13 @@ if (browser) {
 		loadChatGreetForOwner(nextOwnerPubkey);
 		loadChatPetnamesForOwner(nextOwnerPubkey);
 		loadEmojiPacksForOwner(nextOwnerPubkey);
+		if (nextOwnerPubkey) {
+			startReadMarkSyncForOwner(nextOwnerPubkey);
+			startEmojiPackSyncForOwner(nextOwnerPubkey);
+		} else {
+			stopReadMarkSync();
+			stopEmojiPackSync();
+		}
 		void ensureEmojiCollectionLoaded();
 		loadWelcomeNotificationsForOwner(nextOwnerPubkey);
 		loadJoinRequestsForOwner(nextOwnerPubkey);
@@ -1271,6 +1287,7 @@ if (browser) {
 			// previous owner's reconcile promise + subscription, then let the
 			// tick's §10.6 gate re-reconcile for this owner (no-op when MD is off).
 			resetMultiDeviceSession();
+			pullReadMarksNow();
 			if (account) {
 				void requestTick('active account changed');
 			}

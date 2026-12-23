@@ -120,6 +120,13 @@ function randomBytes(len: number): Uint8Array {
 	return crypto.getRandomValues(new Uint8Array(len));
 }
 
+function hexToBytes(hex: string): Uint8Array {
+	if (!/^[0-9a-fA-F]{64}$/.test(hex)) throw new Error('Invalid backup key');
+	const out = new Uint8Array(hex.length / 2);
+	for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+	return out;
+}
+
 scope.onmessage = async (event: MessageEvent<BackupWorkerRequest>) => {
 	const req = event.data;
 	try {
@@ -135,6 +142,15 @@ scope.onmessage = async (event: MessageEvent<BackupWorkerRequest>) => {
 				iv: bytesToBase64(iv),
 				ciphertext: bytesToBase64(ciphertext)
 			};
+		} else if (req.op === 'encrypt-with-key') {
+			const iv = randomBytes(IV_BYTES);
+			const key = hexToBytes(req.keyHex);
+			const ciphertext = await aesEncrypt(key, iv, new TextEncoder().encode(req.plaintext));
+			res = { ok: true, iv: bytesToBase64(iv), ciphertext: bytesToBase64(ciphertext) };
+		} else if (req.op === 'decrypt-with-key') {
+			const key = hexToBytes(req.keyHex);
+			const plaintext = await aesDecrypt(key, base64ToBytes(req.iv), base64ToBytes(req.ciphertext));
+			res = { ok: true, plaintext: new TextDecoder().decode(plaintext) };
 		} else {
 			const key = await deriveKey(req.passphrase, base64ToBytes(req.salt));
 			// Both crypto.subtle.decrypt and @noble gcm.decrypt throw on GCM tag

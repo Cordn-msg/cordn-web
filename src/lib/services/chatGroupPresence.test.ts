@@ -33,8 +33,10 @@ import {
 	listUnreadChatGroupReferenceTargets,
 	markAllChatGroupsRead,
 	markChatGroupMentionsRead,
-	markChatGroupRead
+	markChatGroupRead,
+	applyRemoteChatReadMarks
 } from './chatGroupPresence.svelte';
+import { onChatReadCleared } from './chatReadCleared';
 import { getChatStorage } from '$lib/storage/chatStorage';
 import { refreshMessageLedgersForGroups } from '$lib/services/chatUnreadLedger.svelte';
 
@@ -144,6 +146,41 @@ describe('chat group presence unread scans', () => {
 		expect(getUnreadChatGroupMessageCount('presence-all-2')).toBe(0);
 		expect(listUnreadChatGroupReferenceTargets('presence-all-1', MENTIONED)).toEqual([]);
 		expect(listUnreadChatGroupReferenceTargets('presence-all-2', MENTIONED)).toEqual([]);
+	});
+
+	test('applying remote read marks is forward-only and lifts the mention cursor', () => {
+		const id = 'presence-remote';
+		seedGroup(id, [10, 20, 30]);
+		expect(getUnreadChatGroupMessageCount(id)).toBe(3);
+		expect(listUnreadChatGroupReferenceTargets(id, MENTIONED)).toHaveLength(1);
+		expect(applyRemoteChatReadMarks(new Map([[id, 20]]))).toBe(1);
+		expect(getChatGroupLastReadCursor(id)).toBe(20);
+		expect(getUnreadChatGroupMessageCount(id)).toBe(1);
+		expect(listUnreadChatGroupReferenceTargets(id, MENTIONED)).toHaveLength(0);
+		// A lower remote cursor never moves a mark backwards.
+		expect(applyRemoteChatReadMarks(new Map([[id, 10]]))).toBe(0);
+		expect(getChatGroupLastReadCursor(id)).toBe(20);
+	});
+
+	test('a local read that clears unread announces it for read-sync; a no-op read does not', () => {
+		const id = 'presence-trigger';
+		seedGroup(id, [10, 20, 30]);
+		let cleared = 0;
+		const unsubscribe = onChatReadCleared(() => {
+			cleared++;
+		});
+		try {
+			markChatGroupMentionsRead(id, 1);
+			expect(cleared).toBe(0);
+			markChatGroupRead(id, 20);
+			expect(cleared).toBe(1);
+			markChatGroupRead(id, 20);
+			expect(cleared).toBe(1);
+			markChatGroupRead(id, 30);
+			expect(cleared).toBe(2);
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	test('omitted read marks cover stored messages above the ingest counter', () => {

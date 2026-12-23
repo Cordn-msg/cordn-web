@@ -9,7 +9,9 @@
  *
  * Key packages, welcome/join notifications, presence, and sent-join-requests
  * are intentionally excluded: all regenerable (key packages via coordinator
- * reconcile, the rest re-fetched on re-stream).
+ * reconcile, the rest re-fetched on re-stream). The shared last-resort key
+ * package is the exception: it rides the `staircase` extension so Staircase can
+ * restore the key invitations were sealed to.
  *
  * Security: the document carries nsec private keys and group secrets, so the
  * passphrase-encrypted envelope (PBKDF2 + AES-GCM) is the default. The crypto
@@ -25,13 +27,21 @@ import type { SerializedAccount } from 'applesauce-accounts';
 import {
 	PBKDF2_HASH,
 	PBKDF2_ITERATIONS,
+	type BackupLockInfo,
 	type BackupWorkerRequest,
 	type BackupWorkerResponse,
 	type DecryptRequest,
 	type DecryptResponse,
+	type DecryptWithKeyRequest,
 	type EncryptRequest,
 	type EncryptResponse,
-	type ErrorResponse
+	type EncryptWithKeyRequest,
+	type EncryptWithKeyResponse,
+	type ErrorResponse,
+	keyHexFromUnwrapped,
+	parseBackupLockText,
+	signerLockRefusal,
+	validateSignerEnvelope
 } from '$lib/services/chatBackupCrypto';
 
 import { manager } from '$lib/services/accountManager.svelte';
@@ -49,6 +59,10 @@ import {
 } from '$lib/services/chatCoordinators.svelte';
 import { requireActiveAccount } from '$lib/services/chatRuntime';
 import { normalizePubKey } from '$lib/utils';
+import { getMultiDeviceConfig, buildConnectionString } from '$lib/services/multiDevice.svelte';
+import { getLastResortKeyPackageEntry } from '$lib/services/chatKeyPackages.svelte';
+import type { LastResortKeyPackageEntry } from '$lib/services/multiDevice';
+import { bytesToHex } from 'nostr-tools/utils';
 
 const BACKUP_MAGIC = 'cordn-web-backup';
 const BACKUP_SCHEMA_VERSION = 1;
@@ -71,15 +85,23 @@ export interface BackupManifest {
 	encrypted: false;
 }
 
+/** Top-level Staircase-only extension: lets Staircase restore our link + shared key. */
+export interface StaircaseBackupExtension {
+	formatVersion: 1;
+	multiDevice: { connection: string; blossomServers: string[] } | null;
+	lastResortKeyPackage?: LastResortKeyPackageEntry;
+}
+
 export interface BackupDocument {
 	manifest: BackupManifest;
 	accounts: SerializedAccount[];
 	activeAccountId: string | null;
 	coordinators: StoredCoordinator[];
 	groups: BackupGroup[];
+	staircase?: StaircaseBackupExtension;
 }
 
-export interface EncryptedEnvelope {
+export interface PassphraseEnvelope {
 	magic: typeof BACKUP_MAGIC;
 	encrypted: true;
 	kdf: {
@@ -95,9 +117,28 @@ export interface EncryptedEnvelope {
 	ciphertext: string;
 }
 
+export interface SignerEnvelope {
+	magic: typeof BACKUP_MAGIC;
+	encrypted: true;
+	kdf: {
+		algorithm: 'nip44';
+		pubkey: string;
+		wrappedKey: string;
+	};
+	cipher: {
+		algorithm: 'AES-GCM';
+		iv: string;
+	};
+	ciphertext: string;
+}
+
+export type EncryptedEnvelope = PassphraseEnvelope | SignerEnvelope;
+
 export interface ExportOptions {
 	includeMessages?: boolean;
 	passphrase?: string | null;
+	/** Lock the file to the active account's NIP-44 signer instead of a passphrase. */
+	signerLock?: boolean;
 }
 
 export interface ImportOptions {
@@ -158,7 +199,11 @@ function groupFromBackup(group: BackupGroup): StoredChatGroup {
  * separate chunk, so @noble never lands in the main bundle.
  */
 function runBackupWorker(req: EncryptRequest): Promise<EncryptResponse>;
+function runBackupWorker(
+	req: EncryptWithKeyRequest
+): Promise<EncryptWithKeyResponse | ErrorResponse>;
 function runBackupWorker(req: DecryptRequest): Promise<DecryptResponse | ErrorResponse>;
+function runBackupWorker(req: DecryptWithKeyRequest): Promise<DecryptResponse | ErrorResponse>;
 function runBackupWorker(req: BackupWorkerRequest): Promise<BackupWorkerResponse> {
 	return new Promise((resolve, reject) => {
 		const worker = new Worker(new URL('./chatBackupWorker.ts', import.meta.url), {
@@ -198,8 +243,42 @@ async function encryptDocument(doc: BackupDocument, passphrase: string): Promise
 	return JSON.stringify(envelope, null, 2);
 }
 
+/** Lock with a random AES-256 file key wrapped to the account pubkey through NIP-44. */
+async function encryptDocumentWithSigner(
+	doc: BackupDocument,
+	account: NonNullable<ReturnType<typeof manager.getActive>>
+): Promise<string> {
+	const pubkey = normalizePubKey(account.pubkey);
+	if (!account.nip44) {
+		throw new BackupError('This signer cannot encrypt a backup (no NIP-44 support)');
+	}
+	const fileKeyHex = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+	let wrappedKey: string;
+	try {
+		wrappedKey = await account.nip44.encrypt(pubkey, fileKeyHex);
+	} catch (error) {
+		throw new BackupError(
+			`The signer could not wrap the backup's key: ${error instanceof Error ? error.message : String(error)}`
+		);
+	}
+	const res = await runBackupWorker({
+		op: 'encrypt-with-key',
+		keyHex: fileKeyHex,
+		plaintext: JSON.stringify(doc)
+	});
+	if (!res.ok) throw new BackupError(res.message || 'Backup encryption failed');
+	const envelope: SignerEnvelope = {
+		magic: BACKUP_MAGIC,
+		encrypted: true,
+		kdf: { algorithm: 'nip44', pubkey, wrappedKey },
+		cipher: { algorithm: 'AES-GCM', iv: res.iv },
+		ciphertext: res.ciphertext
+	};
+	return JSON.stringify(envelope, null, 2);
+}
+
 async function decryptEnvelope(
-	envelope: EncryptedEnvelope,
+	envelope: PassphraseEnvelope,
 	passphrase: string
 ): Promise<BackupDocument> {
 	if (envelope.kdf?.algorithm !== 'PBKDF2' || envelope.cipher?.algorithm !== 'AES-GCM') {
@@ -231,6 +310,76 @@ async function decryptEnvelope(
 	}
 }
 
+async function decryptSignerEnvelope(envelope: SignerEnvelope): Promise<BackupDocument> {
+	const validated = validateSignerEnvelope(envelope);
+	if (!validated.ok) throw new BackupError(validated.message);
+	const { pubkey: fileFor, wrappedKey, iv, ciphertext } = validated;
+	const active = manager.getActive();
+	const refusal = signerLockRefusal(fileFor, active?.pubkey);
+	if (refusal) throw new BackupError(refusal);
+	if (!active?.nip44) {
+		throw new BackupError('This signer cannot open backups (no NIP-44 support)');
+	}
+	let unwrapped: string;
+	try {
+		unwrapped = await active.nip44.decrypt(normalizePubKey(fileFor), wrappedKey);
+	} catch (error) {
+		throw new BackupError(
+			`The signer could not unwrap the backup's key: ${error instanceof Error ? error.message : String(error)}`
+		);
+	}
+	const keyHex = keyHexFromUnwrapped(unwrapped);
+	if (!keyHex) {
+		throw new BackupError("The backup's key did not unwrap to 32 bytes");
+	}
+	let plaintext: string;
+	try {
+		const res = await runBackupWorker({
+			op: 'decrypt-with-key',
+			keyHex,
+			iv,
+			ciphertext
+		});
+		if (!res.ok) {
+			throw new BackupError('The backup did not open with that key — the file may be corrupted');
+		}
+		plaintext = res.plaintext;
+	} catch (error) {
+		throw error instanceof BackupError
+			? error
+			: new BackupError('The backup did not open with that key — the file may be corrupted');
+	}
+	try {
+		return JSON.parse(plaintext) as BackupDocument;
+	} catch {
+		throw new BackupError('Decrypted backup is not valid JSON');
+	}
+}
+
+function buildStaircaseExtension(ownerPubkey: string): StaircaseBackupExtension {
+	const config = getMultiDeviceConfig(ownerPubkey);
+	const lastResort = getLastResortKeyPackageEntry(ownerPubkey);
+	return {
+		formatVersion: 1,
+		multiDevice: config
+			? {
+					connection: buildConnectionString(config),
+					blossomServers: [...config.blossomServers]
+				}
+			: null,
+		...(lastResort ? { lastResortKeyPackage: lastResort } : {})
+	};
+}
+
+/** Read a file's lock header without unlocking it (how restore knows whether to ask for a passphrase). */
+export async function readBackupLock(file: File): Promise<BackupLockInfo> {
+	try {
+		return parseBackupLockText(await file.text());
+	} catch {
+		return { kind: 'none' };
+	}
+}
+
 /**
  * Serialize the backup document. Returns the JSON text (not a Blob) so the native save path can
  * hand the string straight to the platform save-picker without the Blob→base64 re-encoding that
@@ -238,7 +387,7 @@ async function decryptEnvelope(
  */
 export async function exportClientData(options: ExportOptions = {}): Promise<string> {
 	if (!browser) throw new BackupError('Backup can only run in the browser');
-	const { includeMessages = true, passphrase = null } = options;
+	const { includeMessages = true, passphrase = null, signerLock = false } = options;
 	const account = requireActiveAccount('Log in to export a backup');
 	const ownerPubkey = normalizePubKey(account.pubkey);
 
@@ -263,6 +412,10 @@ export async function exportClientData(options: ExportOptions = {}): Promise<str
 		})
 	);
 
+	if (normalizePubKey(manager.getActive()?.pubkey ?? '') !== ownerPubkey) {
+		throw new BackupError('Active account changed during export — try again');
+	}
+
 	const doc: BackupDocument = {
 		manifest: {
 			magic: BACKUP_MAGIC,
@@ -276,11 +429,13 @@ export async function exportClientData(options: ExportOptions = {}): Promise<str
 		accounts: manager.toJSON(),
 		activeAccountId: manager.getActive()?.id ?? null,
 		coordinators: chatCoordinatorsStore.coordinators.map((c) => ({ ...c })),
-		groups
+		groups,
+		staircase: buildStaircaseExtension(ownerPubkey)
 	};
 
-	const serialized =
-		passphrase && passphrase.length > 0
+	const serialized = signerLock
+		? await encryptDocumentWithSigner(doc, account)
+		: passphrase && passphrase.length > 0
 			? await encryptDocument(doc, passphrase)
 			: JSON.stringify(doc, null, 2);
 
@@ -306,10 +461,17 @@ export async function importClientData(
 
 	let doc: BackupDocument;
 	if (isEncrypted) {
-		if (!passphrase || passphrase.length === 0) {
-			throw new BackupError('This backup is encrypted — provide a passphrase');
+		const algorithm = (envelope as { kdf?: { algorithm?: unknown } }).kdf?.algorithm;
+		if (algorithm === 'nip44') {
+			doc = await decryptSignerEnvelope(envelope as SignerEnvelope);
+		} else if (algorithm === 'PBKDF2') {
+			if (!passphrase || passphrase.length === 0) {
+				throw new BackupError('This backup is encrypted — provide a passphrase');
+			}
+			doc = await decryptEnvelope(envelope as PassphraseEnvelope, passphrase);
+		} else {
+			throw new BackupError('Unsupported encryption parameters in backup');
 		}
-		doc = await decryptEnvelope(envelope as EncryptedEnvelope, passphrase);
 	} else {
 		doc = parsed as BackupDocument;
 	}

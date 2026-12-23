@@ -13,8 +13,24 @@ import { manager } from '$lib/services/accountManager.svelte';
 import { listEmojiCollection } from '$lib/services/chatEmojiCollection.svelte';
 import { parseChatProfileMentions } from '$lib/services/chatMentions';
 import { safeNormalizePubKey } from '$lib/utils';
+import { notifyEmojiPacksChanged } from '$lib/services/chatEmojiSyncEvents';
+import { syncDeviceTag, type Lww } from '$lib/services/syncDocLww';
+import {
+	addedPackEntries,
+	decodeEmojiPackDoc,
+	encodeEmojiPackDoc,
+	encodeEmojiRows,
+	emptyPackDoc,
+	mergeEmojiPackDocs,
+	packEntryToPack,
+	pruneEmojiPackDoc,
+	putEmojiPack,
+	removeEmojiPackFromDoc,
+	type PackDoc
+} from '$lib/services/emojiPackDoc';
 
 const STORAGE_KEY = 'cordn-chat-emoji-packs';
+const DOC_STORAGE_KEY = 'cordn-chat-emoji-pack-doc';
 
 export interface EmojiPackSource {
 	name: string;
@@ -40,10 +56,20 @@ export const EMOJI_PACK_ERRORS: Record<EmojiPackError, string> = {
 	'signed-out': 'Log in to add emoji packs.'
 };
 
-const store = $state<{ owner: string; packs: EmojiPack[] }>({ owner: '', packs: [] });
+const store = $state<{
+	owner: string;
+	packs: EmojiPack[];
+	doc: PackDoc;
+	relayHints: Record<string, string[]>;
+}>({ owner: '', packs: [], doc: emptyPackDoc(), relayHints: {} });
+let docPersisted = false;
 
 function storageKey(ownerPubkey: string): string {
 	return `${STORAGE_KEY}:${ownerPubkey}`;
+}
+
+function docStorageKey(ownerPubkey: string): string {
+	return `${DOC_STORAGE_KEY}:${ownerPubkey}`;
 }
 
 function activeOwner(): string {
@@ -73,7 +99,7 @@ function isStoredPack(value: unknown): value is EmojiPack {
 	);
 }
 
-function readEmojiPacksForOwner(ownerPubkey: string): EmojiPack[] {
+function readLegacyPacks(ownerPubkey: string): EmojiPack[] {
 	if (!browser || !ownerPubkey) return [];
 	try {
 		const raw = localStorage.getItem(storageKey(ownerPubkey));
@@ -84,10 +110,89 @@ function readEmojiPacksForOwner(ownerPubkey: string): EmojiPack[] {
 	}
 }
 
+function hintsFromPacks(packs: EmojiPack[]): Record<string, string[]> {
+	const hints: Record<string, string[]> = {};
+	for (const pack of packs) {
+		if (pack.relays?.length) hints[pack.coordinate] = [...pack.relays];
+	}
+	return hints;
+}
+
+function docFromLegacyPacks(packs: EmojiPack[], nowSeconds: number, by: string): PackDoc {
+	const stamp = { at: nowSeconds, by };
+	const seen = new Set<string>();
+	const entries = [];
+	for (const pack of packs) {
+		if (seen.has(pack.coordinate)) continue;
+		seen.add(pack.coordinate);
+		const title: Lww<string> = { value: pack.title, stamp };
+		entries.push({
+			coordinate: pack.coordinate,
+			title,
+			emoji: { value: encodeEmojiRows(pack.emoji), stamp },
+			removed: { value: false, stamp }
+		});
+	}
+	return { packs: entries };
+}
+
+function projectPacks(doc: PackDoc, hints: Record<string, string[]>): EmojiPack[] {
+	return addedPackEntries(doc).map((entry) => {
+		const pack = packEntryToPack(entry);
+		const relays = hints[entry.coordinate];
+		return relays?.length ? { ...pack, relays: [...relays] } : pack;
+	});
+}
+
+function readPackStateForOwner(ownerPubkey: string): {
+	doc: PackDoc;
+	hints: Record<string, string[]>;
+} {
+	if (!browser || !ownerPubkey) return { doc: emptyPackDoc(), hints: {} };
+	const legacy = readLegacyPacks(ownerPubkey);
+	const hints = hintsFromPacks(legacy);
+	let docRaw: string | null;
+	try {
+		docRaw = localStorage.getItem(docStorageKey(ownerPubkey));
+	} catch {
+		docRaw = null;
+	}
+	if (docRaw !== null) {
+		return { doc: decodeEmojiPackDoc(docRaw), hints };
+	}
+	return {
+		doc: docFromLegacyPacks(legacy, Math.floor(Date.now() / 1000), syncDeviceTag()),
+		hints
+	};
+}
+
+function readEmojiPacksForOwner(ownerPubkey: string): EmojiPack[] {
+	if (!browser || !ownerPubkey) return [];
+	const { doc, hints } = readPackStateForOwner(ownerPubkey);
+	return projectPacks(doc, hints);
+}
+
 /** Load the active account's packs. Must run outside a derived/template read. */
 export function loadEmojiPacksForOwner(ownerPubkey?: string): void {
 	store.owner = ownerPubkey ? safeNormalizePubKey(ownerPubkey) : '';
-	store.packs = readEmojiPacksForOwner(store.owner);
+	if (!store.owner) {
+		docPersisted = false;
+		store.doc = emptyPackDoc();
+		store.relayHints = {};
+		store.packs = [];
+		return;
+	}
+	let hadDoc: boolean;
+	try {
+		hadDoc = localStorage.getItem(docStorageKey(store.owner)) !== null;
+	} catch {
+		hadDoc = false;
+	}
+	const { doc, hints } = readPackStateForOwner(store.owner);
+	docPersisted = hadDoc;
+	store.doc = doc;
+	store.relayHints = hints;
+	store.packs = projectPacks(doc, hints);
 }
 
 function ensureEmojiPacksForActiveAccount(): void {
@@ -101,19 +206,55 @@ export function listEmojiPacks(): EmojiPack[] {
 	return owner === store.owner ? store.packs : readEmojiPacksForOwner(owner);
 }
 
-function save(packs: EmojiPack[]): void {
-	store.packs = [...packs].sort(
+function saveDoc(doc: PackDoc): void {
+	store.doc = doc;
+	store.packs = projectPacks(doc, store.relayHints).sort(
 		(a, b) =>
 			a.title.toLowerCase().localeCompare(b.title.toLowerCase()) ||
 			a.coordinate.localeCompare(b.coordinate)
 	);
 	if (browser && store.owner) {
 		try {
+			localStorage.setItem(docStorageKey(store.owner), encodeEmojiPackDoc(doc));
+			docPersisted = true;
+			// Keep the legacy per-owner array in step for compatibility/rollback.
 			localStorage.setItem(storageKey(store.owner), JSON.stringify(store.packs));
 		} catch {
 			// Storage full/blocked: the list still works for this session.
 		}
 	}
+}
+
+/** Current LWW document for sync (loads the active owner if needed). */
+export function getEmojiPackDocForSync(): PackDoc {
+	ensureEmojiPacksForActiveAccount();
+	return store.doc;
+}
+
+/**
+ * Merge a document another device published into the local copy, prune stale
+ * tombstones, and persist only when something changed. Returns true when local
+ * changed. Mirrors Staircase's EmojiPackService.mergeIn.
+ */
+export function mergeEmojiPackDocFromRemote(theirs: PackDoc, nowSeconds: number): boolean {
+	const owner = activeOwner();
+	if (!owner) return false;
+	ensureEmojiPacksForActiveAccount();
+	if (store.owner !== owner) return false;
+	const merged = pruneEmojiPackDoc(mergeEmojiPackDocs(theirs, store.doc), nowSeconds);
+	const changed = encodeEmojiPackDoc(merged) !== encodeEmojiPackDoc(store.doc);
+	if (!changed) {
+		if (!docPersisted) saveDoc(merged);
+		return false;
+	}
+	const liveCoordinates = new Set(merged.packs.map((entry) => entry.coordinate));
+	const hints: Record<string, string[]> = {};
+	for (const [coordinate, relays] of Object.entries(store.relayHints)) {
+		if (liveCoordinates.has(coordinate)) hints[coordinate] = relays;
+	}
+	store.relayHints = hints;
+	saveDoc(merged);
+	return true;
 }
 
 /** The emoji of every active pack plus the collected ones, by shortcode. A
@@ -194,12 +335,22 @@ export function addEmojiPackSnapshot(pack: EmojiPack): AddEmojiPackResult {
 	const owner = activeOwner();
 	if (!owner) return { error: 'signed-out' };
 	ensureEmojiPacksForActiveAccount();
-	const packs = listEmojiPacks();
-	if (packs.some((candidate) => candidate.coordinate === pack.coordinate)) {
+	const added = addedPackEntries(store.doc);
+	if (added.some((entry) => entry.coordinate === pack.coordinate)) {
 		return { error: 'exists' };
 	}
-	if (packs.length >= MAX_EMOJI_PACKS) return { error: 'full' };
-	save([...packs, pack]);
+	if (added.length >= MAX_EMOJI_PACKS) return { error: 'full' };
+	const next = putEmojiPack(
+		store.doc,
+		{ coordinate: pack.coordinate, title: pack.title, emoji: pack.emoji },
+		Math.floor(Date.now() / 1000),
+		syncDeviceTag()
+	);
+	if (!next) return { error: 'full' };
+	if (pack.relays?.length)
+		store.relayHints = { ...store.relayHints, [pack.coordinate]: [...pack.relays] };
+	saveDoc(next);
+	notifyEmojiPacksChanged();
 	return { pack };
 }
 
@@ -280,15 +431,30 @@ export async function addEmojiPack(input: string): Promise<AddEmojiPackResult> {
 
 export function removeEmojiPack(coordinate: string): void {
 	ensureEmojiPacksForActiveAccount();
-	save(listEmojiPacks().filter((pack) => pack.coordinate !== coordinate));
+	const next = removeEmojiPackFromDoc(
+		store.doc,
+		coordinate,
+		Math.floor(Date.now() / 1000),
+		syncDeviceTag()
+	);
+	if (next === store.doc) return;
+	const hints = { ...store.relayHints };
+	delete hints[coordinate];
+	store.relayHints = hints;
+	saveDoc(next);
+	notifyEmojiPacksChanged();
 }
 
 export function deleteEmojiPacksForOwner(ownerPubkey: string): void {
 	if (!browser) return;
 	const owner = safeNormalizePubKey(ownerPubkey);
 	localStorage.removeItem(storageKey(owner));
+	localStorage.removeItem(docStorageKey(owner));
 	if (store.owner === owner) {
 		store.owner = '';
 		store.packs = [];
+		store.doc = emptyPackDoc();
+		store.relayHints = {};
+		docPersisted = false;
 	}
 }
