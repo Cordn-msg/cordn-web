@@ -811,6 +811,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'Read states and emoji packs follow you, and backups can lock to your signer',
 		body: '- ✨ With multi-device on, reading a chat on one device now clears its unread messages and mentions on your other linked devices. While the app is open it follows along live, and it catches up when you come back.\n- ✨ The emoji packs you add or remove now travel between linked devices too: pack names, shortcodes and links to their pictures cross over, while the pictures themselves and your saved collection stay on each device.\n- ✨ Backups can now be locked to your account’s signer instead of a passphrase — where the signer supports NIP-44 — and the same account’s signer on either Cordn or Staircase opens it. A file locked to another account says whose signer it needs.\n- ✨ A backup now also carries your multi-device connection and shared last-resort key package in the Staircase part of the file, so Staircase can restore the link and open invitations sealed to you. cordn-web backups keep restoring as before.\n- 🔄 Read states and emoji pack lists stay on this device until multi-device is on, and a read only goes out once it has actually cleared something. Folders still stay on this device.\n- 🔄 Backups now warn that the file carries the multi-device connection key and last-resort key package alongside your identity.'
+	},
+	{
+		id: 'cordn-news-2026-12-23-folders-and-mutes-follow-you',
+		createdAt: Date.UTC(2026, 11, 23),
+		version: 1,
+		title: 'Folders, mutes, auto-approve and greetings follow you too',
+		body: '- ✨ With multi-device on, your custom folders now travel between linked devices: folder names, chat membership and order stay in step. Cordn can keep a chat in more than one folder, while Staircase sees its main folder.\n- ✨ Notification mutes travel too, including a new folder mute in the folder edit dialog — muting a folder mutes every chat filed in it, and deleting the folder leaves them unmuted.\n- 🔄 Auto-approve join requests and Greet new people — their switches, the hourly approval limit and the custom greeting — now follow your linked devices instead of staying on this one.\n- 🔄 Folder names can now be up to 40 characters. Existing folders and settings on this device are moved into the shared document once, automatically.'
 	}
 ];
 
