@@ -14,6 +14,7 @@
 	import {
 		exportClientData,
 		importClientData,
+		readBackupLock,
 		CrossAccountRestoreError,
 		type ImportResult
 	} from '$lib/services/chatBackup.svelte';
@@ -39,10 +40,18 @@
 	let exportMessages = $state(true);
 	let exportEncrypted = $state(true);
 	let exportPassphrase = $state('');
+	let exportSigner = $state(false);
+	// Switching to a signer without NIP-44 must not leave the hidden switch
+	// locking export to a signer that cannot seal it.
+	const signerLockActive = $derived(
+		exportEncrypted && exportSigner && Boolean($activeAccount?.nip44)
+	);
 
 	// Import controls
 	let importEncrypted = $state(true);
 	let importPassphrase = $state('');
+	let importSignerLock = $state(false);
+	let importLockPubkey = $state('');
 	let importFile = $state<File | null>(null);
 	let confirmOpen = $state(false);
 	// Set when import was blocked because the active pubkey isn't in the backup;
@@ -63,7 +72,7 @@
 	async function handleExport() {
 		if (!$activeAccount) return;
 		const pubkey = $activeAccount.pubkey;
-		if (exportEncrypted && !exportPassphrase) {
+		if (exportEncrypted && !signerLockActive && !exportPassphrase) {
 			toast.error('Enter a passphrase to encrypt the backup');
 			return;
 		}
@@ -75,7 +84,8 @@
 		try {
 			const payload = await exportClientData({
 				includeMessages: exportMessages,
-				passphrase: exportEncrypted ? exportPassphrase : null
+				passphrase: exportEncrypted && !signerLockActive ? exportPassphrase : null,
+				signerLock: signerLockActive
 			});
 			const saved = await downloadBlob(payload);
 			if (!saved) {
@@ -85,7 +95,7 @@
 			} else {
 				// The file carries the account key, so the chat-home prompt can stop asking.
 				markBackupConfirmed(pubkey);
-				const detail = `${exportEncrypted ? ' (encrypted)' : ''}${exportMessages ? '' : ', messages excluded'}`;
+				const detail = `${exportEncrypted ? (signerLockActive ? ' (locked to signer)' : ' (encrypted)') : ''}${exportMessages ? '' : ', messages excluded'}`;
 				toast.success(isNativePlatform() ? `Backup saved${detail}` : `Backup created${detail}`);
 			}
 		} catch (error) {
@@ -95,15 +105,32 @@
 		}
 	}
 
-	function onFileChosen(event: Event) {
+	async function onFileChosen(event: Event) {
 		const target = event.target as HTMLInputElement;
 		importFile = target.files?.[0] ?? null;
 		importResult = null;
+		importSignerLock = false;
+		importLockPubkey = '';
+		if (!importFile) {
+			return;
+		}
+		const file = importFile;
+		const lock = await readBackupLock(file);
+		if (importFile !== file) return;
+		if (lock.kind === 'nip44') {
+			importEncrypted = true;
+			importSignerLock = true;
+			importLockPubkey = lock.pubkey;
+		} else if (lock.kind === 'passphrase') {
+			importEncrypted = true;
+		} else {
+			importEncrypted = false;
+		}
 	}
 
 	async function runImport(confirmCrossAccount = false) {
 		if (!importFile) return;
-		if (importEncrypted && !importPassphrase) {
+		if (importEncrypted && !importSignerLock && !importPassphrase) {
 			toast.error('Enter the backup passphrase');
 			return;
 		}
@@ -112,7 +139,7 @@
 		await new Promise((resolve) => setTimeout(resolve));
 		try {
 			importResult = await importClientData(importFile, {
-				passphrase: importEncrypted ? importPassphrase : null,
+				passphrase: importEncrypted && !importSignerLock ? importPassphrase : null,
 				confirmCrossAccount
 			});
 			crossAccount = null;
@@ -235,20 +262,36 @@
 							</div>
 
 							{#if exportEncrypted}
-								<div class="space-y-2">
-									<Label for="export-passphrase">Passphrase</Label>
-									<Input
-										id="export-passphrase"
-										type="password"
-										bind:value={exportPassphrase}
-										placeholder="Choose a strong passphrase"
-										autocomplete="new-password"
-									/>
-									<p class="text-xs text-muted-foreground">
-										Use at least 8 characters; longer is better. There is no recovery if you forget
-										it.
-									</p>
-								</div>
+								{#if $activeAccount?.nip44}
+									<div
+										class="flex items-center justify-between rounded-lg border border-border p-3"
+									>
+										<div>
+											<p class="text-sm font-medium">Lock with this account's signer</p>
+											<p class="text-xs text-muted-foreground">
+												Opens with the same account's signer on either client — no passphrase to
+												remember.
+											</p>
+										</div>
+										<Switch bind:checked={exportSigner} />
+									</div>
+								{/if}
+								{#if !signerLockActive}
+									<div class="space-y-2">
+										<Label for="export-passphrase">Passphrase</Label>
+										<Input
+											id="export-passphrase"
+											type="password"
+											bind:value={exportPassphrase}
+											placeholder="Choose a strong passphrase"
+											autocomplete="new-password"
+										/>
+										<p class="text-xs text-muted-foreground">
+											Use at least 8 characters; longer is better. There is no recovery if you
+											forget it.
+										</p>
+									</div>
+								{/if}
 							{/if}
 
 							<div class="flex items-center justify-between rounded-lg border border-border p-3">
@@ -303,7 +346,13 @@
 								<Switch bind:checked={importEncrypted} />
 							</div>
 
-							{#if importEncrypted}
+							{#if importSignerLock}
+								<p class="text-sm text-muted-foreground">
+									Locked to signer
+									<span class="font-mono">{importLockPubkey.slice(0, 16)}…</span> — sign in as that account
+									to restore.
+								</p>
+							{:else if importEncrypted}
 								<div class="space-y-2">
 									<Label for="import-passphrase">Passphrase</Label>
 									<Input
@@ -353,7 +402,9 @@
 						<p class="font-medium">Keep backups safe</p>
 						<p class="text-muted-foreground">
 							An unencrypted backup, or anyone with the passphrase, fully controls your identity and
-							can read all group history. Store it like a private key.
+							can read all group history. The file also carries your multi-device connection key
+							(when multi-device is on) and your last-resort key package (when held), which let
+							another install open invitations sent to you. Store it like a private key.
 						</p>
 					</div>
 				</div>

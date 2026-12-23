@@ -21,6 +21,7 @@ import {
 	type MessageLedger
 } from '$lib/services/chatUnreadLedger.svelte';
 import { pruneChatGroupFolders } from '$lib/services/chatGroupFolders.svelte';
+import { notifyChatReadCleared } from '$lib/services/chatReadCleared';
 
 const STORAGE_KEY = 'cordn-chat-group-presence';
 
@@ -143,6 +144,7 @@ export function markChatGroupRead(groupId: string, cursor?: number) {
 	const nextCursor = cursor ?? getChatGroupStoredHighWater(group);
 	const previous = getChatGroupLastReadCursor(groupId);
 	if (nextCursor <= previous) return;
+	const beforeUnread = getUnreadChatGroupMessageCount(groupId);
 
 	chatGroupPresenceStore.groups = {
 		...chatGroupPresenceStore.groups,
@@ -155,6 +157,9 @@ export function markChatGroupRead(groupId: string, cursor?: number) {
 	// Reading dismisses the group's notifications right away — the shade must never outlive
 	// the content it points at (platform guidance: drop stale notifications immediately).
 	void clearShownNotifications([groupId]);
+	if (beforeUnread > 0 && getUnreadChatGroupMessageCount(groupId) < beforeUnread) {
+		notifyChatReadCleared();
+	}
 }
 
 function getChatGroupLastReadMentionCursor(groupId: string): number {
@@ -167,6 +172,8 @@ export function markChatGroupMentionsRead(groupId: string, cursor?: number) {
 	const nextCursor = cursor ?? getChatGroupStoredHighWater(getChatGroup(groupId));
 	const previous = getChatGroupLastReadMentionCursor(groupId);
 	if (nextCursor <= previous) return;
+	const activePubkey = manager.active?.pubkey;
+	const beforeUnread = activePubkey ? getUnreadChatGroupReferenceCount(groupId, activePubkey) : 0;
 
 	chatGroupPresenceStore.groups = {
 		...chatGroupPresenceStore.groups,
@@ -177,6 +184,41 @@ export function markChatGroupMentionsRead(groupId: string, cursor?: number) {
 		}
 	};
 	scheduleSavePresence();
+	if (
+		beforeUnread > 0 &&
+		activePubkey &&
+		getUnreadChatGroupReferenceCount(groupId, activePubkey) < beforeUnread
+	) {
+		notifyChatReadCleared();
+	}
+}
+
+/**
+ * Apply read marks learned from another linked device: forward-only, moving the
+ * message cursor and lifting the mention cursor with it so both unread and
+ * mention badges clear. Does not publish (the marks came from the wire).
+ */
+export function applyRemoteChatReadMarks(marks: Map<string, number>): number {
+	if (marks.size === 0) return 0;
+	const nextGroups = { ...chatGroupPresenceStore.groups };
+	const changed: string[] = [];
+	for (const [groupId, cursor] of marks) {
+		if (!Number.isFinite(cursor) || cursor <= 0) continue;
+		const existing = nextGroups[groupId];
+		const current = existing?.lastReadCursor ?? 0;
+		if (cursor <= current) continue;
+		nextGroups[groupId] = {
+			...(existing ?? { lastReadCursor: 0 }),
+			lastReadCursor: cursor,
+			lastReadMentionCursor: Math.max(existing?.lastReadMentionCursor ?? 0, cursor)
+		};
+		changed.push(groupId);
+	}
+	if (changed.length === 0) return 0;
+	chatGroupPresenceStore.groups = nextGroups;
+	scheduleSavePresence();
+	void clearShownNotifications(changed);
+	return changed.length;
 }
 
 /** Mark every local group fully read (messages + mentions), across all

@@ -55,6 +55,7 @@ import {
 import { createWorkingChatGroupSession } from '$lib/services/chatGroupSessions.svelte';
 import { appendHealthySnapshot } from '$lib/services/chatGroupSnapshots';
 import { errorMessage, normalizePubKey } from '$lib/utils';
+import { notifyDocSyncRoutesChanged } from '$lib/services/docSyncEvents';
 import { base64ToBytes, clientStateDecoder, type ClientState } from 'ts-mls';
 import {
 	DocumentUnsealError,
@@ -490,6 +491,7 @@ export function enableMultiDevice(
 	if (relays && relays.length) config.relays = relays;
 	if (blossomServers && blossomServers.length) config.blossomServers = blossomServers;
 	saveConfig(config);
+	notifyDocSyncRoutesChanged();
 	dbg('enableMultiDevice done', { dTag: config.dTag.slice(0, 8) });
 	noteActivity(
 		config,
@@ -521,6 +523,7 @@ export function clearMultiDeviceConfig(ownerPubkey: string): void {
 	delete all[normalizePubKey(ownerPubkey)];
 	delete multiDeviceActivity[normalizePubKey(ownerPubkey)];
 	writeAllConfigs(all);
+	notifyDocSyncRoutesChanged();
 }
 
 /**
@@ -565,6 +568,7 @@ export async function rotateMultiDeviceKey(
 		blossomServers ?? existing?.blossomServers
 	);
 	saveConfig(fresh);
+	notifyDocSyncRoutesChanged();
 	// Spec §11: rotation = mint a fresh ephemeral keypair + `d`, publish a new
 	// tip, re-share. Without this republish the new (pubkey, d) has no tip event
 	// until an unrelated trigger fires — leaving devices linked with the new
@@ -579,6 +583,7 @@ export function setMultiDeviceRelays(relays: string[]): void {
 	if (!config) throw new Error('Enable multi-device before setting relays');
 	config.relays = relays;
 	saveConfig(config);
+	notifyDocSyncRoutesChanged();
 	startTipSubscription();
 	scheduleRepublish({ resealGroups: [], resealMeta: false });
 }
@@ -2285,6 +2290,7 @@ async function startMultiDevice(): Promise<void> {
 	]);
 	const relaysMigrated = adoptDefaultRelays(getMultiDeviceConfig() ?? config);
 	startTipSubscription();
+	notifyDocSyncRoutesChanged();
 	if (relaysMigrated) scheduleRepublish({ resealGroups: [], resealMeta: false });
 	// Host default migration runs after the reconcile (so it re-uploads any state
 	// just adopted) and queues its full republish in the same tick as
@@ -3694,6 +3700,7 @@ export async function linkDeviceFromConnectionString(connection: string): Promis
 		}
 		// Live subscription reconciles on every subsequent tip move (spec §6).
 		startTipSubscription();
+		notifyDocSyncRoutesChanged();
 		// Mark the session reconciled: link just applied the tip directly, so the
 		// watch's §10.6 gate (awaitMultiDeviceReconciled) should not re-run it.
 		mdReconcilePromise = Promise.resolve();

@@ -9,7 +9,11 @@ import {
 	KEY_BYTES,
 	PBKDF2_HASH,
 	PBKDF2_ITERATIONS,
-	SALT_BYTES
+	SALT_BYTES,
+	keyHexFromUnwrapped,
+	parseBackupLockText,
+	signerLockRefusal,
+	validateSignerEnvelope
 } from '$lib/services/chatBackupCrypto';
 
 /**
@@ -105,5 +109,65 @@ describe('backup crypto: crypto.subtle <-> @noble interop', () => {
 		// decrypt path surfaces "wrong passphrase" rather than silent garbage.
 		const wrongKey = crypto.getRandomValues(new Uint8Array(KEY_BYTES)).fill(0);
 		expect(() => gcm(wrongKey, iv).decrypt(subtleCiphertext)).toThrow();
+	});
+});
+
+describe('backup lock header and signer refusal wording', () => {
+	const pubkey = '4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa';
+
+	test('reads the lock kind from the envelope before unlocking', () => {
+		expect(parseBackupLockText('{"hello":1}')).toEqual({ kind: 'none' });
+		expect(parseBackupLockText('not json')).toEqual({ kind: 'none' });
+		expect(parseBackupLockText('{"magic":"cordn-web-backup","encrypted":false}')).toEqual({
+			kind: 'none'
+		});
+		expect(
+			parseBackupLockText(
+				JSON.stringify({
+					magic: 'cordn-web-backup',
+					encrypted: true,
+					kdf: { algorithm: 'PBKDF2', salt: 'x' }
+				})
+			)
+		).toEqual({ kind: 'passphrase' });
+		expect(
+			parseBackupLockText(
+				JSON.stringify({
+					magic: 'cordn-web-backup',
+					encrypted: true,
+					kdf: { algorithm: 'nip44', pubkey, wrappedKey: 'w' }
+				})
+			)
+		).toEqual({ kind: 'nip44', pubkey });
+	});
+
+	test('refuses a signer-locked file for another account by name', () => {
+		expect(signerLockRefusal(pubkey, pubkey.toUpperCase())).toBeNull();
+		expect(signerLockRefusal(pubkey, null)).toBe(
+			`This backup is locked to ${pubkey} — sign in as that account to open it`
+		);
+		expect(signerLockRefusal(pubkey, '22'.repeat(32))).toBe(
+			`This backup is locked to ${pubkey} — sign in as that account to open it`
+		);
+	});
+
+	test('validates signer envelope parameters and unwrapped key length', () => {
+		expect(
+			validateSignerEnvelope({
+				kdf: { algorithm: 'PBKDF2' },
+				cipher: { algorithm: 'AES-GCM', iv: 'iv' },
+				ciphertext: 'ct'
+			})
+		).toEqual({ ok: false, message: 'Unsupported encryption parameters in backup' });
+		expect(
+			validateSignerEnvelope({
+				kdf: { algorithm: 'nip44', pubkey, wrappedKey: 'w' },
+				cipher: { algorithm: 'AES-GCM', iv: 'iv' },
+				ciphertext: 'ct'
+			})
+		).toEqual({ ok: true, pubkey, wrappedKey: 'w', iv: 'iv', ciphertext: 'ct' });
+		expect(keyHexFromUnwrapped('ab'.repeat(32))).toBe('ab'.repeat(32));
+		expect(keyHexFromUnwrapped('ab'.repeat(31))).toBeNull();
+		expect(keyHexFromUnwrapped(null)).toBeNull();
 	});
 });

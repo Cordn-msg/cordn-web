@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { flushReadMarks } from '$lib/services/chatReadSync.svelte';
 	import { untrack } from 'svelte';
 	import ChatComposer from './ChatComposer.svelte';
 	import ChatHeader from './ChatHeader.svelte';
@@ -1593,6 +1594,13 @@
 		if (atBottom) markChatGroupRead(groupId);
 		else markChatGroupRead(groupId, cursor);
 	}
+
+	// Leaving this chat (or switching to another) flushes a read still waiting on
+	// its settle/floor window to the read-marks document.
+	$effect(() => {
+		void groupId;
+		return () => flushReadMarks();
+	});
 
 	$effect(() => {
 		const targetMessage = page.url.searchParams.get('message') ?? '';

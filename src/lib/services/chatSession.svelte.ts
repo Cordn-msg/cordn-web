@@ -25,6 +25,8 @@ import { disconnectCoordinatorClients } from '$lib/services/chatRuntime';
 import { clearMultiDeviceConfig } from '$lib/services/multiDevice.svelte';
 import { normalizePubKey } from '$lib/utils';
 import { leaveChatCall } from '$lib/services/chatCalls.svelte';
+import { stopReadMarkSync } from '$lib/services/chatReadSync.svelte';
+import { stopEmojiPackSync } from '$lib/services/chatEmojiPackSync.svelte';
 
 export async function cleanupActiveAccountChatData(): Promise<void> {
 	const account = manager.getActive();
@@ -32,6 +34,8 @@ export async function cleanupActiveAccountChatData(): Promise<void> {
 
 	const ownerPubkey = normalizePubKey(account.pubkey);
 	await leaveChatCall();
+	stopReadMarkSync();
+	stopEmojiPackSync();
 	await stopWatchingGroup(undefined, 'logout and clean account data');
 	await disconnectCoordinatorClients(account);
 	queryClient.removeQueries({ queryKey: chatQueryKeys.account(ownerPubkey) });
