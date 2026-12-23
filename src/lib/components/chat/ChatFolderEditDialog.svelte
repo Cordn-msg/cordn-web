@@ -18,6 +18,14 @@
 	import { metadataRelays } from '$lib/services/relay-pool';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
 	import { normalizePubKey } from '$lib/utils';
+	import {
+		CHAT_GROUP_MUTE_ALWAYS,
+		CHAT_GROUP_MUTE_OPTIONS,
+		getChatGroupFolderMuteLabel,
+		isChatGroupFolderMuted,
+		muteChatGroupFolder,
+		unmuteChatGroupFolder
+	} from '$lib/services/chatGroupMutes.svelte';
 	import Search from '@lucide/svelte/icons/search';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
 
@@ -44,6 +52,8 @@
 	let error = $state('');
 	let confirmingDelete = $state(false);
 	let query = $state('');
+	let muteChoice = $state('none');
+	let initialMuteChoice = $state('none');
 
 	// Snapshot the folder once per open (not per keystroke) — otherwise a
 	// concurrent folder write would clobber the in-editor edits.
@@ -58,6 +68,8 @@
 			error = '';
 			confirmingDelete = false;
 			query = '';
+			muteChoice = folderId && isChatGroupFolderMuted(folderId) ? 'current' : 'none';
+			initialMuteChoice = muteChoice;
 		}
 		wasOpen = open;
 	});
@@ -128,6 +140,14 @@
 			error = result.error;
 			return;
 		}
+		if (folderId && muteChoice !== initialMuteChoice) {
+			if (muteChoice === 'none') {
+				unmuteChatGroupFolder(folderId);
+			} else {
+				const option = CHAT_GROUP_MUTE_OPTIONS.find((entry) => String(entry.ms) === muteChoice);
+				if (option) muteChatGroupFolder(folderId, option.ms);
+			}
+		}
 		open = false;
 	}
 
@@ -144,8 +164,8 @@
 		<Dialog.Header class="shrink-0">
 			<Dialog.Title>{folderId ? 'Edit folder' : 'New folder'}</Dialog.Title>
 			<Dialog.Description>
-				Folders are lists of chats kept on this device. Chats are never moved or deleted — they stay
-				in All too.
+				Folders are lists of chats. With multi-device on they travel to your linked devices; chats
+				are never moved or deleted — they stay in All too.
 			</Dialog.Description>
 		</Dialog.Header>
 		<div class="shrink-0 space-y-1.5">
@@ -160,6 +180,26 @@
 				<p class="text-xs text-destructive" role="alert">{error}</p>
 			{/if}
 		</div>
+		{#if folderId}
+			<div class="shrink-0 space-y-1.5">
+				<label class="text-sm font-medium" for="chat-folder-mute">Mute notifications</label>
+				<select
+					id="chat-folder-mute"
+					class="h-10 w-full rounded-md border border-input bg-background px-3 text-sm ring-offset-background focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+					bind:value={muteChoice}
+				>
+					{#if initialMuteChoice === 'current'}
+						<option value="current">{getChatGroupFolderMuteLabel(folderId) || 'Muted'}</option>
+					{/if}
+					<option value="none">Not muted</option>
+					{#each CHAT_GROUP_MUTE_OPTIONS as option (option.ms)}
+						<option value={String(option.ms)}>
+							{option.ms === CHAT_GROUP_MUTE_ALWAYS ? 'Until I unmute' : `For ${option.label}`}
+						</option>
+					{/each}
+				</select>
+			</div>
+		{/if}
 		<div class="flex min-h-0 flex-1 flex-col gap-1.5">
 			<div class="flex shrink-0 items-center justify-between gap-2">
 				<p class="text-sm font-medium">Chats</p>

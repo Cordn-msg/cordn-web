@@ -1,14 +1,24 @@
 import { browser } from '$app/environment';
+import {
+	deleteFolderDocForOwner,
+	editFolderDoc,
+	getFolderDoc,
+	loadFolderDocForOwner
+} from '$lib/services/chatFolderDoc.svelte';
+import {
+	FOLDER_MAX_GREETING,
+	greetOf,
+	greetTextOf,
+	setGreet,
+	setGreetText as setDocGreetText
+} from '$lib/services/folderDoc';
 
 /**
- * Per-group "Greet new people" switches, device-local and never synced (same
- * model as chatAutoApprove). When on, a commit from this device that adds new
- * members sends one plain chat message welcoming them, so it is the first
- * thing a newcomer can read (their fetch starts `after` the add commit, so
- * they see none of the pre-join history).
+ * Per-group "Greet new people" switches, carried in the synced folder document.
+ * When on, a commit from this device that adds new members sends one plain
+ * chat message welcoming them, so it is the first thing a newcomer can read.
  */
-const STORAGE_KEY = 'cordn-chat-greet';
-export const MAX_GREETING_LENGTH = 500;
+export const MAX_GREETING_LENGTH = FOLDER_MAX_GREETING;
 
 export interface GreetSettings {
 	on: boolean;
@@ -16,74 +26,31 @@ export interface GreetSettings {
 	text?: string;
 }
 
-type GreetMap = Record<string, GreetSettings>;
-
-let activeStorageKey = getStorageKey();
-let greetMap = $state<GreetMap>({});
-
-function getStorageKey(ownerPubkey?: string) {
-	return ownerPubkey ? `${STORAGE_KEY}:${ownerPubkey}` : STORAGE_KEY;
-}
-
-function saveMap() {
-	if (!browser) return;
-	localStorage.setItem(activeStorageKey, JSON.stringify(greetMap));
-}
-
 export function loadChatGreetForOwner(ownerPubkey?: string) {
 	if (!browser) return;
-	activeStorageKey = getStorageKey(ownerPubkey);
-	try {
-		const raw = localStorage.getItem(activeStorageKey);
-		const parsed = raw ? (JSON.parse(raw) as Record<string, GreetSettings>) : {};
-		const next: GreetMap = {};
-		if (parsed && typeof parsed === 'object') {
-			for (const [groupId, value] of Object.entries(parsed)) {
-				if (!value || typeof value !== 'object') continue;
-				next[groupId] = {
-					on: value.on === true,
-					text: typeof value.text === 'string' ? value.text : undefined
-				};
-			}
-		}
-		greetMap = next;
-	} catch {
-		greetMap = {};
-	}
+	loadFolderDocForOwner(ownerPubkey);
 }
 
 export function deleteChatGreetForOwner(ownerPubkey: string) {
 	if (!browser) return;
-	const storageKey = getStorageKey(ownerPubkey);
-	localStorage.removeItem(storageKey);
-	if (activeStorageKey === storageKey) {
-		activeStorageKey = getStorageKey();
-		greetMap = {};
-	}
+	deleteFolderDocForOwner(ownerPubkey);
 }
 
 export function isGreetEnabled(groupId: string): boolean {
-	return greetMap[groupId]?.on === true;
+	return greetOf(getFolderDoc(), groupId);
 }
 
 export function getGreetCustomText(groupId: string): string {
-	return greetMap[groupId]?.text ?? '';
-}
-
-function update(groupId: string, patch: Partial<GreetSettings>) {
-	const current = greetMap[groupId] ?? { on: false };
-	const nextEntry: GreetSettings = { ...current, ...patch };
-	greetMap = { ...greetMap, [groupId]: nextEntry };
-	saveMap();
+	return greetTextOf(getFolderDoc(), groupId);
 }
 
 export function setGreetEnabled(groupId: string, enabled: boolean) {
-	update(groupId, { on: enabled });
+	editFolderDoc((doc, nowSeconds, by) => setGreet(doc, groupId, enabled, nowSeconds, by));
 }
 
 /** Empty text goes back to the default naming the group. */
 export function setGreetText(groupId: string, text: string) {
-	update(groupId, { text: text.trim().slice(0, MAX_GREETING_LENGTH) });
+	editFolderDoc((doc, nowSeconds, by) => setDocGreetText(doc, groupId, text, nowSeconds, by));
 }
 
 export function defaultGreetingText(groupName: string): string {

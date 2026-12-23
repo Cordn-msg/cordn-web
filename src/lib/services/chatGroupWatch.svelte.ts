@@ -73,6 +73,7 @@ import {
 	startEmojiPackSyncForOwner,
 	stopEmojiPackSync
 } from '$lib/services/chatEmojiPackSync.svelte';
+import { startFolderDocSyncForOwner, stopFolderDocSync } from '$lib/services/chatFolderSync.svelte';
 import { ensureEmojiCollectionLoaded } from '$lib/services/chatEmojiCollection.svelte';
 import { loadWelcomeNotificationsForOwner } from '$lib/services/chatWelcomeNotifications.svelte';
 import { loadJoinRequestsForOwner } from '$lib/services/chatJoinRequests.svelte';
@@ -1271,9 +1272,11 @@ if (browser) {
 		if (nextOwnerPubkey) {
 			startReadMarkSyncForOwner(nextOwnerPubkey);
 			startEmojiPackSyncForOwner(nextOwnerPubkey);
+			startFolderDocSyncForOwner(nextOwnerPubkey);
 		} else {
 			stopReadMarkSync();
 			stopEmojiPackSync();
+			stopFolderDocSync();
 		}
 		void ensureEmojiCollectionLoaded();
 		loadWelcomeNotificationsForOwner(nextOwnerPubkey);

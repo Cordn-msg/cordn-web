@@ -35,6 +35,7 @@
 	import {
 		CHAT_GROUP_MUTE_ALWAYS,
 		CHAT_GROUP_MUTE_OPTIONS,
+		getChatGroupMuteFolderName,
 		isChatGroupMuted,
 		muteChatGroup,
 		unmuteChatGroup
@@ -64,6 +65,7 @@
 	const submitting = $derived(chatGroupInfoActionsStore.deleteSubmitting);
 	const pinned = $derived(isChatGroupPinned(group.id));
 	const muted = $derived(isChatGroupMuted(group.id));
+	const muteFolderName = $derived(getChatGroupMuteFolderName(group.id));
 	const folders = $derived(listChatGroupFolders());
 
 	async function chooseMute(option: (typeof CHAT_GROUP_MUTE_OPTIONS)[number]) {
@@ -143,7 +145,12 @@
 				<CheckCheck class="size-4" />
 				<span>Mark as read</span>
 			</DropdownMenu.Item>
-			{#if muted}
+			{#if muted && muteFolderName}
+				<DropdownMenu.Item disabled class="gap-2">
+					<Bell class="size-4" />
+					<span class="truncate">Muted by {muteFolderName}</span>
+				</DropdownMenu.Item>
+			{:else if muted}
 				<DropdownMenu.Item onclick={unmute} class="gap-2">
 					<Bell class="size-4" />
 					<span>Unmute notifications</span>

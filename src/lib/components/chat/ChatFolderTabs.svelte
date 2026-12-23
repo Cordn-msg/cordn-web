@@ -13,6 +13,8 @@
 		type ChatFolderSelection
 	} from '$lib/services/chatGroupFolders.svelte';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
+	import { isChatGroupFolderMuted } from '$lib/services/chatGroupMutes.svelte';
+	import BellOff from '@lucide/svelte/icons/bell-off';
 	import Check from '@lucide/svelte/icons/check';
 	import Pencil from '@lucide/svelte/icons/pencil';
 	import Plus from '@lucide/svelte/icons/plus';
@@ -61,6 +63,7 @@
 		const custom = folders.map((folder) => ({
 			key: `folder:${folder.id}` as ChatFolderSelection,
 			label: folder.name,
+			muted: isChatGroupFolderMuted(folder.id),
 			...summarizeChatFolderUnread(folder.groupIds, summaries)
 		}));
 		return [...fixed, ...custom];
@@ -85,6 +88,9 @@
 				>
 					{#if active}
 						<Check class="size-3" aria-hidden="true" />
+					{/if}
+					{#if 'muted' in tab && tab.muted}
+						<BellOff class="size-3 shrink-0" aria-hidden="true" />
 					{/if}
 					<span class="truncate">{tab.label}</span>
 					{#if tab.unreadCount > 0}
