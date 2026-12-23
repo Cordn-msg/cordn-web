@@ -146,7 +146,8 @@ export interface CordnBackgroundNotificationPreview {
 }
 
 export interface CordnBackgroundPreviewPreference {
-	enabled: boolean;
+	/** How much a notification may show: full text, sender only, or nothing. */
+	level: 'full' | 'sender' | 'none';
 }
 
 export interface CordnBackgroundBatteryResult {

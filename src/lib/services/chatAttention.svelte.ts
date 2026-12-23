@@ -10,6 +10,7 @@ import {
 	getChatGroupDisplayTitle,
 	getChatGroupNotificationIcon,
 	formatChatNotificationLine,
+	formatChatNotificationSenderLine,
 	getRepresentativeMemberPubkey,
 	type ChatGroupProfileHints
 } from '$lib/components/chat/chatGroupDisplay';
@@ -20,7 +21,10 @@ import {
 	getUnreadChatGroupReferenceCount
 } from '$lib/services/chatGroupPresence.svelte';
 import { SYSTEM_MESSAGE_KIND, isShownMessage } from '$lib/chat/kinds';
-import { getNotificationPreviewsEnabled } from '$lib/services/chatNotificationSettings';
+import {
+	getNotificationContentLevel,
+	notificationBodyHiddenByLevel
+} from '$lib/services/chatNotificationSettings';
 import { getChatGroupMuteCutoff, isChatGroupMuted } from '$lib/services/chatGroupMutes.svelte';
 import {
 	getUnreadWelcomeNotificationCount,
@@ -279,7 +283,7 @@ export async function notifyForUnreadChatMessages() {
 		});
 		if (eligible.length === 0) continue;
 
-		const previews = getNotificationPreviewsEnabled();
+		const contentLevel = getNotificationContentLevel();
 		const memberPubkeys = listChatGroupMembers(group.id).map((member) => member.stablePubkey);
 		const representative = getRepresentativeMemberPubkey(group, { activePubkey, memberPubkeys });
 		// The title/icon need the 1:1 peer; the thread lines need every sender. All
@@ -287,7 +291,8 @@ export async function notifyForUnreadChatMessages() {
 		// case stays the single 1.5s timeout rather than one per pubkey.
 		const profilePubkeys = new Set<string>();
 		if (representative) profilePubkeys.add(representative);
-		if (previews) for (const message of eligible.slice(-6)) profilePubkeys.add(message.sender);
+		if (contentLevel !== 'none')
+			for (const message of eligible.slice(-6)) profilePubkeys.add(message.sender);
 		const profileHints: ChatGroupProfileHints = {};
 		const hints = await Promise.all(
 			[...profilePubkeys].map(async (pubkey) => [pubkey, await resolveProfileHint(pubkey)] as const)
@@ -308,24 +313,31 @@ export async function notifyForUnreadChatMessages() {
 			DEFAULT_FAVICON;
 
 		for (const message of eligible) rememberNotifiedMessage(message.id);
-		const messages = previews
-			? eligible.slice(-6).map((message) => ({
-					text: formatChatNotificationLine(message, {
-						representativePubkey: representative,
-						profileHints
-					}),
-					at: message.createdAt
-				}))
-			: undefined;
+		const messages =
+			contentLevel === 'none'
+				? undefined
+				: eligible.slice(-6).map((message) => ({
+						text:
+							contentLevel === 'sender'
+								? formatChatNotificationSenderLine(message, { profileHints })
+								: formatChatNotificationLine(message, {
+										representativePubkey: representative,
+										profileHints
+									}),
+						at: message.createdAt
+					}));
 		const latest = messages ? messages[messages.length - 1] : undefined;
 		const extra = eligible.length - 1;
-		const body = latest
-			? latest.text + (extra > 0 ? ` (+${extra} more)` : '')
-			: extra > 0
-				? `${eligible.length} new messages`
-				: 'New message';
+		const body =
+			contentLevel === 'none'
+				? notificationBodyHiddenByLevel(eligible.length)
+				: latest
+					? latest.text + (extra > 0 ? ` (+${extra} more)` : '')
+					: extra > 0
+						? `${eligible.length} new messages`
+						: 'New message';
 		await showLocalNotification({
-			title: title || 'Cordn',
+			title: contentLevel === 'none' ? 'Cordn' : title || 'Cordn',
 			body,
 			count: eligible.length,
 			messages,
@@ -475,6 +487,31 @@ export async function notifyForJoinRequests(coordinatorKey?: string): Promise<vo
 }
 
 /**
+ * Tell the admin once an hour that auto-approve reached a chat's hourly cap
+ * with people still waiting: those requests wait in the join-request list for
+ * a human, and silence would make the cap look like a lost request.
+ */
+export async function notifyForAutoApproveCaps(
+	notices: Array<{ groupId: string; cap: number; waiting: number }>
+): Promise<void> {
+	if (!browser || notices.length === 0) return;
+	if (isAttended()) return;
+	if (!(await ensureNotificationPermission())) return;
+	for (const { groupId, cap, waiting } of notices) {
+		if (isChatGroupMuted(groupId)) continue;
+		const group = getChatGroup(groupId);
+		if (!group) continue;
+		await postAttentionNotification({
+			title: group.metadata?.name?.trim() || 'Join requests',
+			body: `Auto-approve paused at ${cap}/hour — ${waiting} waiting to join`,
+			count: waiting,
+			groupId,
+			openNotifications: true
+		});
+	}
+}
+
+/**
  * Notify that the admin's own auto-approve setting let someone in. One per
  * request, replacing the pending "wants to join" announcement for it.
  */
@@ -529,9 +566,17 @@ export async function notifyForWelcomes(coordinatorKey?: string): Promise<void> 
 		// so the next pass retries once the preview resolves.
 		const gid = entry.preview?.gid;
 		if (!gid) continue;
+		const activePubkey = manager.active?.pubkey;
+		const admins = (entry.preview?.adminPubkeys ?? [])
+			.map((pubkey) => safeNormalizePubKey(pubkey))
+			.filter((pubkey) => pubkey && (!activePubkey || !samePubKey(pubkey, activePubkey)));
+		const inviter = admins.length === 1 ? admins[0] : undefined;
+		const inviterLabel = inviter
+			? profileDisplayLabel(await resolveProfileHint(inviter), inviter)
+			: undefined;
 		await postAttentionNotification({
 			title: entry.preview?.name?.trim() || 'Group invitation',
-			body: 'You have been invited to join',
+			body: inviterLabel ? `${inviterLabel} invited you to join` : 'You have been invited to join',
 			count: 1,
 			groupId: gid
 		});

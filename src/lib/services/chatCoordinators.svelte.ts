@@ -3,6 +3,7 @@ import { untrack } from 'svelte';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { ProfileModel } from 'applesauce-core/models';
 import { manager } from '$lib/services/accountManager.svelte';
+import { isPublicRelayUrl } from '$lib/utils/relayUrl';
 import { eventStore } from '$lib/services/eventStore';
 import { ensureProfileLoaded } from '$lib/queries/chatProfileQueries';
 import { listChatGroups } from '$lib/services/chatGroups.svelte';
@@ -371,7 +372,8 @@ export function setDefaultChatCoordinator(pubkey: string) {
  */
 export function markCoordinatorRelaysResolved(pubkey: string, relays: string[]): void {
 	const normalized = normalizePubKey(pubkey);
-	const resolved = normalizeRelays(relays);
+	// SDK-resolved relays are remote-provided: keep only public hosts.
+	const resolved = normalizeRelays(relays.filter(isPublicRelayUrl));
 	if (!resolved.length) return;
 	const existing = getChatCoordinator(normalized);
 	if (existing && !existing.relays.length) {
@@ -408,7 +410,8 @@ export function markCoordinatorRelaysChecked(pubkey: string): void {
 export function markCoordinatorUsed(pubkey: string, relayHints?: string[]) {
 	const normalized = normalizePubKey(pubkey);
 	const existing = getChatCoordinator(normalized);
-	const hints = normalizeRelays(relayHints);
+	// Hints travel in a remote document: never adopt loopback/LAN relays from it.
+	const hints = normalizeRelays((relayHints ?? []).filter(isPublicRelayUrl));
 	if (!existing || (!existing.relays.length && hints.length)) {
 		// relays: hints is fill-only by the guard: omitted/empty hints on a new
 		// entry normalize to [] (same as before), and an entry with relays never

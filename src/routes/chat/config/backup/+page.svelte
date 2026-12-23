@@ -20,6 +20,13 @@
 	} from '$lib/services/chatBackup.svelte';
 	import { ensureGroupsLoaded, listChatGroups } from '$lib/services/chatGroups.svelte';
 	import { markBackupConfirmed } from '$lib/services/onboarding.svelte';
+	import {
+		refreshStoragePersistence,
+		requestPersistentStorage,
+		storagePersistenceStore
+	} from '$lib/services/storagePersistence.svelte';
+	import { onMount } from 'svelte';
+	import HardDrive from '@lucide/svelte/icons/hard-drive';
 	import { toast } from 'svelte-sonner';
 	import { nip19 } from 'nostr-tools';
 	import { isNativePlatform, saveBlob } from '$lib/services/nativeShims';
@@ -59,6 +66,23 @@
 	let crossAccount = $state<CrossAccountRestoreError | null>(null);
 
 	const groupCount = $derived(listChatGroups().length);
+
+	onMount(() => void refreshStoragePersistence());
+
+	let requestingStorage = $state(false);
+	async function askPersistentStorage() {
+		requestingStorage = true;
+		try {
+			const granted = await requestPersistentStorage();
+			toast.success(
+				granted
+					? 'This browser will keep your data'
+					: 'The browser did not grant persistent storage'
+			);
+		} finally {
+			requestingStorage = false;
+		}
+	}
 
 	async function downloadBlob(payload: string): Promise<boolean> {
 		const pubkey = $activeAccount?.pubkey ?? 'account';
@@ -240,6 +264,35 @@
 						Restore
 					</button>
 				</div>
+
+				<Card.Root>
+					<Card.Header>
+						<Card.Title>Device storage</Card.Title>
+						<Card.Description>
+							{#if storagePersistenceStore.persisted === true}
+								This browser has granted persistent storage, so your local chats and keys are less
+								likely to be cleared when space runs low.
+							{:else if storagePersistenceStore.supported === false}
+								This browser does not report storage persistence. Keep a backup to be safe.
+							{:else}
+								The browser may clear Cordn's local data when storage runs low. Back up your
+								account, or ask the browser to keep it.
+							{/if}
+						</Card.Description>
+					</Card.Header>
+					{#if storagePersistenceStore.persisted !== true && storagePersistenceStore.supported !== false}
+						<Card.Content>
+							<Button variant="outline" onclick={askPersistentStorage} disabled={requestingStorage}>
+								{#if requestingStorage}
+									<Spinner class="mr-2 size-4" />
+								{:else}
+									<HardDrive class="mr-2 size-4" />
+								{/if}
+								Ask browser to keep data
+							</Button>
+						</Card.Content>
+					{/if}
+				</Card.Root>
 
 				{#if tab === 'backup'}
 					<Card.Root>

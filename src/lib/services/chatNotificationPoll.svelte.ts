@@ -5,10 +5,14 @@ import { welcomeNotificationsQueryOptions } from '$lib/queries/chatWelcomeQuerie
 import { manager } from '$lib/services/accountManager.svelte';
 import {
 	notifyForApprovedJoinRequests,
+	notifyForAutoApproveCaps,
 	notifyForJoinRequests,
 	notifyForWelcomes
 } from '$lib/services/chatAttention.svelte';
-import { autoApproveJoinRequests } from '$lib/services/chatAutoApprove.svelte';
+import {
+	autoApproveJoinRequests,
+	drainAutoApproveCapNotices
+} from '$lib/services/chatAutoApprove.svelte';
 import {
 	getCoordinatorLabel,
 	listKnownCoordinatorKeys
@@ -136,7 +140,9 @@ async function runJoinRequestLeg(stablePubkey: string, coordinatorKey: string): 
 	// A failed read still gets its pass: the requests are already durable, and the
 	// guardrails (enabled switch, membership, removals) are re-checked there.
 	const approved = await autoApproveJoinRequests(coordinatorKey).catch(() => []);
+	const capNotices = drainAutoApproveCapNotices();
 	await notifyForApprovedJoinRequests(approved).catch(() => {});
+	await notifyForAutoApproveCaps(capNotices).catch(() => {});
 	await notifyForJoinRequests(coordinatorKey).catch(() => {});
 	return failure;
 }

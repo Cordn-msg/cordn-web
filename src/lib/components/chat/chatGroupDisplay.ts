@@ -133,6 +133,15 @@ export function formatChatNotificationLine(
 	return sender ? `${sender}: ${text}` : text;
 }
 
+/** Sender-only notification line: who wrote stays, what they wrote does not. */
+export function formatChatNotificationSenderLine(
+	message: StoredChatMessage,
+	context: ChatNotificationLineContext = {}
+): string {
+	const sender = profileDisplayLabel(context.profileHints?.[message.sender], message.sender);
+	return sender ? `${sender}: New message` : 'New message';
+}
+
 function getMediaPreviewLabel(media: MediaReference): string {
 	// MIME owns the media type: `duration` is valid metadata for video and audio.
 	if (media.mime.startsWith('image/')) return '📷 Photo';

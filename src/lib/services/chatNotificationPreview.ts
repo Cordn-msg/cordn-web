@@ -3,6 +3,7 @@ import type { CordnBackgroundNotificationPreview, StagedMessage } from 'cordn-ba
 
 import {
 	formatChatNotificationLine,
+	formatChatNotificationSenderLine,
 	getChatGroupDisplayTitle,
 	getRepresentativeMemberPubkey,
 	type ChatGroupProfileHints
@@ -14,7 +15,10 @@ import {
 	type StoredChatMessage
 } from '$lib/services/chatGroupMessages.svelte';
 import { getCordnGroupMetadataExtension } from '$lib/services/chatMlsUtils';
-import { getNotificationPreviewsEnabled } from '$lib/services/chatNotificationSettings';
+import {
+	getNotificationContentLevel,
+	type NotificationContentLevel
+} from '$lib/services/chatNotificationSettings';
 import { selectNotificationPreview } from '$lib/services/chatNotificationPreviewText';
 import { getChatStorage } from '$lib/storage/chatStorage';
 
@@ -33,6 +37,8 @@ interface ColdPreviewRequest {
 	 * the only name source it has; a missing group simply yields unlabelled lines.
 	 */
 	displayNames?: Record<string, Record<string, string>>;
+	/** Set by the native worker so the hidden WebView uses the same level as the app. */
+	contentLevel?: NotificationContentLevel;
 }
 
 interface ColdPreviewBridge {
@@ -76,13 +82,14 @@ function lastReadCursor(ownerPubkey: string, groupId: string): number {
 export async function runColdNotificationPreviews(): Promise<void> {
 	const bridge = (window as PreviewWindow).CordnPreviewBridge;
 	if (!bridge) return;
-	if (!getNotificationPreviewsEnabled()) {
-		bridge.postResult(JSON.stringify({ previews: [] }));
-		return;
-	}
 	try {
 		const request = JSON.parse(bridge.getRequest()) as ColdPreviewRequest;
-		const previews = await generateNotificationPreviews(request);
+		const contentLevel = request.contentLevel ?? getNotificationContentLevel();
+		if (contentLevel === 'none') {
+			bridge.postResult(JSON.stringify({ previews: [] }));
+			return;
+		}
+		const previews = await generateNotificationPreviews({ ...request, contentLevel });
 		bridge.postResult(JSON.stringify({ previews }));
 	} catch (error) {
 		bridge.fail(error instanceof Error ? error.message : String(error));
@@ -104,9 +111,11 @@ export async function generateNotificationPreviews(input: {
 	accountPubkey: string;
 	rows: StagedMessage[];
 	displayNames?: Record<string, Record<string, string>>;
+	contentLevel?: NotificationContentLevel;
 }): Promise<CordnBackgroundNotificationPreview[]> {
 	const ownerPubkey = input.accountPubkey.trim().toLowerCase();
-	if (!ownerPubkey || input.rows.length === 0) return [];
+	const contentLevel = input.contentLevel ?? getNotificationContentLevel();
+	if (!ownerPubkey || input.rows.length === 0 || contentLevel === 'none') return [];
 
 	const rowsByGroup = new Map<string, PreviewMessage[]>();
 	for (const row of input.rows) {
@@ -205,10 +214,13 @@ export async function generateNotificationPreviews(input: {
 				profileHints
 			});
 			const messages = thread.map((message) => ({
-				text: formatChatNotificationLine(message, {
-					representativePubkey: representative,
-					profileHints
-				}),
+				text:
+					contentLevel === 'sender'
+						? formatChatNotificationSenderLine(message, { profileHints })
+						: formatChatNotificationLine(message, {
+								representativePubkey: representative,
+								profileHints
+							}),
 				at: message.createdAt
 			}));
 			const latest = messages[messages.length - 1]!;

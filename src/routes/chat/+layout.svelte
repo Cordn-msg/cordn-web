@@ -4,6 +4,7 @@
 	import MediaLightbox from '$lib/components/chat/MediaLightbox.svelte';
 	import LastResortConflictDialog from '$lib/components/chat/LastResortConflictDialog.svelte';
 	import MigrationBanner from '$lib/components/chat/MigrationBanner.svelte';
+	import StorageFailureBanner from '$lib/components/chat/StorageFailureBanner.svelte';
 	import SignerCapabilityBanner from '$lib/components/chat/SignerCapabilityBanner.svelte';
 	import BatteryOptimizationBanner from '$lib/components/chat/BatteryOptimizationBanner.svelte';
 	import NativeGroupMetaSync from '$lib/components/chat/NativeGroupMetaSync.svelte';
@@ -34,6 +35,7 @@
 	import { chatReconnectStatusStore } from '$lib/services/chatReconnectStatus.svelte';
 	import { signerReadinessStore } from '$lib/services/signerReadiness.svelte';
 	import { listChatGroups } from '$lib/services/chatGroups.svelte';
+	import { ensurePersistentStorageRequested } from '$lib/services/storagePersistence.svelte';
 	import {
 		startWatchingAllGroups,
 		watchableGroupsSignature
@@ -56,6 +58,9 @@
 
 	// Stale-notification hygiene: clear shown notifications when the tab is attended again.
 	onMount(initNotificationClearOnForeground);
+
+	// Best-effort persistent-storage request once per browser; the backup page shows the outcome.
+	onMount(() => void ensurePersistentStorageRequested());
 
 	// Join request + welcome polling lives here, not in the notifications dialog: it
 	// must keep running on routes without the tab bar (conversations) and raise
@@ -256,6 +261,7 @@
 			</div>
 		{/if}
 
+		<StorageFailureBanner />
 		<MigrationBanner />
 		<SignerCapabilityBanner />
 		<BatteryOptimizationBanner />

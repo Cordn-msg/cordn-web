@@ -2,7 +2,6 @@
 	import { resolve } from '$app/paths';
 	import * as Card from '$lib/components/ui/card';
 	import { Button } from '$lib/components/ui/button';
-	import { Switch } from '$lib/components/ui/switch';
 	import ChatMobileSidebarButton from '$lib/components/chat/ChatMobileSidebarButton.svelte';
 	import {
 		isNativePlatform,
@@ -11,8 +10,9 @@
 		type DeliveryConfig
 	} from '$lib/services/nativeBridge';
 	import {
-		getNotificationPreviewsEnabled,
-		setNotificationPreviewsEnabled
+		getNotificationContentLevel,
+		setNotificationContentLevel,
+		type NotificationContentLevel
 	} from '$lib/services/chatNotificationSettings';
 	import { CordnBackground, type DeliveryMode } from 'cordn-background';
 	import { App } from '@capacitor/app';
@@ -23,7 +23,16 @@
 	import Check from '@lucide/svelte/icons/check';
 
 	let config = $state<DeliveryConfig>(getDeliveryConfig());
-	let previews = $state(getNotificationPreviewsEnabled());
+	let contentLevel = $state<NotificationContentLevel>(getNotificationContentLevel());
+	const contentChoices: { level: NotificationContentLevel; label: string; desc: string }[] = [
+		{ level: 'full', label: 'Full', desc: 'Chat name and the message text.' },
+		{
+			level: 'sender',
+			label: 'Sender only',
+			desc: 'Chat name and who wrote it — not what they wrote.'
+		},
+		{ level: 'none', label: 'Nothing', desc: 'Just “Cordn” and “New message”.' }
+	];
 	let exempted = $state<boolean | null>(null); // null = unknown (not yet queried)
 
 	const modes: { mode: DeliveryMode; label: string; desc: string }[] = [
@@ -59,9 +68,9 @@
 		await setDeliveryConfig(config);
 	}
 
-	function setPreviews(enabled: boolean) {
-		previews = enabled;
-		setNotificationPreviewsEnabled(enabled);
+	function pickContent(level: NotificationContentLevel) {
+		contentLevel = level;
+		setNotificationContentLevel(level);
 	}
 
 	async function refreshExempted() {
@@ -225,26 +234,37 @@
 
 				<Card.Root>
 					<Card.Header>
-						<Card.Title>Show message previews</Card.Title>
+						<Card.Title>Notification content</Card.Title>
 						<Card.Description>
-							Decrypt recent messages on this device so notifications can show their text.
+							How much a message notification may show. Previews are built on-device from a
+							temporary copy of the group state; your saved messages and encryption state are not
+							changed.
 						</Card.Description>
 					</Card.Header>
-					<Card.Content class="space-y-3">
-						<div class="flex items-center justify-between gap-4">
-							<p class="text-sm">
-								Previews are built on-device from a temporary copy of the group state; your saved
-								messages and encryption state are not changed.
-							</p>
-							<Switch
-								checked={previews}
-								onCheckedChange={setPreviews}
-								aria-label="Show message previews"
-							/>
+					<Card.Content class="space-y-2">
+						<div class="flex flex-col gap-2">
+							{#each contentChoices as choice (choice.level)}
+								<button
+									type="button"
+									class="flex items-start gap-3 rounded-xl border p-3 text-left transition-colors {contentLevel ===
+									choice.level
+										? 'border-primary bg-primary/5'
+										: 'border-border hover:bg-muted/40'}"
+									onclick={() => pickContent(choice.level)}
+									aria-pressed={contentLevel === choice.level}
+								>
+									<span class="min-w-0 flex-1">
+										<span class="block text-sm font-medium">{choice.label}</span>
+										<span class="block text-xs text-muted-foreground">{choice.desc}</span>
+									</span>
+									{#if contentLevel === choice.level}
+										<Check class="mt-0.5 size-4 shrink-0" />
+									{/if}
+								</button>
+							{/each}
 						</div>
 						<p class="text-xs text-muted-foreground">
-							On a locked screen only the app name and count are shown. Turn this off to keep
-							notifications count-only.
+							On a locked screen only the app name and count are shown.
 						</p>
 					</Card.Content>
 				</Card.Root>

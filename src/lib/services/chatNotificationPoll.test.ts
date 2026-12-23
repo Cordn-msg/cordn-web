@@ -41,6 +41,7 @@ vi.mock('$lib/services/chatAttention.svelte', () => ({
 		h.approvedNotifications.push(approved);
 		return Promise.resolve();
 	},
+	notifyForAutoApproveCaps: () => Promise.resolve(),
 	notifyForJoinRequests: (key: string) => {
 		h.joinNotifications.push(key);
 		return Promise.resolve();
@@ -55,7 +56,8 @@ vi.mock('$lib/services/chatAutoApprove.svelte', () => ({
 	autoApproveJoinRequests: (key: string) => {
 		h.approved.push(key);
 		return Promise.resolve([]);
-	}
+	},
+	drainAutoApproveCapNotices: () => []
 }));
 
 vi.mock('$lib/services/chatCoordinators.svelte', () => ({

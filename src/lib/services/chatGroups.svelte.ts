@@ -10,6 +10,11 @@ import {
 } from 'ts-mls';
 import { markCoordinatorUsed } from '$lib/services/chatCoordinators.svelte';
 import {
+	clearChatGroupPersistFailures,
+	noteChatGroupPersistFailure,
+	noteChatGroupPersistSuccess
+} from '$lib/services/chatStorageStatus.svelte';
+import {
 	onGroupStateAdvance,
 	isMultiDeviceActive,
 	reconcileMultiDeviceNow,
@@ -654,6 +659,9 @@ async function loadAndNormalizeChatGroup(
 async function loadGroups(ownerPubkey?: string) {
 	const startedAt = performance.now();
 	await persistGroupsPromise;
+	// Failed writes belonged to the previous owner/session; a reload is a fresh baseline.
+	failedGroupPersists.clear();
+	clearChatGroupPersistFailures();
 	// Re-baseline the in-memory pending store for this owner: every group record
 	// carries its own not-yet-finalized ops, so a reload no longer strands a
 	// pending Welcome (the next watch sync finalizes + delivers it).
@@ -749,6 +757,8 @@ interface PendingGroupPersist {
 	waiters: Array<() => void>;
 }
 const pendingGroupPersists = new Map<string, PendingGroupPersist>();
+/** Groups whose last write failed; kept so the "Not saved on this device" banner can retry them. */
+const failedGroupPersists = new Map<string, StoredChatGroup>();
 
 function persistSingleGroup(group: StoredChatGroup): Promise<void> {
 	const existing = pendingGroupPersists.get(group.id);
@@ -779,15 +789,32 @@ async function drainPendingGroupPersists(): Promise<void> {
 		if (storage) {
 			try {
 				await storage.putGroup(toStoredGroupData(entry.group));
+				failedGroupPersists.delete(groupId);
+				noteChatGroupPersistSuccess(groupId);
 			} catch (error) {
 				// Surface, never throw: persistence failure must not crash a flow, but
 				// silent loss here is what turned a transient race into permanent
-				// divergence (report 05: frozen history + reload rollback).
+				// divergence (report 05: frozen history + reload rollback). The banner
+				// reports it and can retry the same group.
 				console.error('[chat-storage] failed to persist group', { groupId, error });
+				failedGroupPersists.set(groupId, entry.group);
+				noteChatGroupPersistFailure(groupId);
 			}
+		} else {
+			failedGroupPersists.set(groupId, entry.group);
+			noteChatGroupPersistFailure(groupId);
 		}
 		for (const resolve of entry.waiters) resolve();
 	}
+}
+
+/** Re-attempt every group write that failed, for the storage banner's Retry. */
+export async function retryFailedChatGroupPersists(): Promise<void> {
+	const groups = [...failedGroupPersists.keys()]
+		.map((groupId) => getChatGroup(groupId) ?? failedGroupPersists.get(groupId))
+		.filter((group): group is StoredChatGroup => Boolean(group));
+	if (groups.length === 0) return;
+	await Promise.all(groups.map((group) => persistSingleGroup(group)));
 }
 
 export function reloadChatGroupsForOwner(ownerPubkey?: string) {
@@ -3342,6 +3369,8 @@ export async function recoverPoisonedChatGroup(groupId: string): Promise<boolean
 function dropPendingGroupPersist(groupId: string): void {
 	const entry = pendingGroupPersists.get(groupId);
 	pendingGroupPersists.delete(groupId);
+	failedGroupPersists.delete(groupId);
+	noteChatGroupPersistSuccess(groupId);
 	for (const resolve of entry?.waiters ?? []) resolve();
 }
 

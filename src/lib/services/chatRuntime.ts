@@ -19,7 +19,7 @@ import { cordnClient, type coordinatorClient } from '$lib/services/coordinatorCl
 import { createUserRelayListByPubkeyLoader } from '$lib/services/loaders.svelte';
 import { eventStore } from '$lib/services/eventStore';
 import { defaultRelays, metadataRelays } from '$lib/services/relay-pool';
-import { isRelayReachableHere } from '$lib/utils/relayUrl';
+import { isPublicRelayUrl, isRelayReachableHere } from '$lib/utils/relayUrl';
 import { queryClient } from '$lib/query-client';
 import { chatQueryKeys } from '$lib/queries/chatQueryKeys';
 import { errorMessage, normalizePubKey } from '$lib/utils';
@@ -257,7 +257,8 @@ function announcedRelayUrls(pubkey: string): string[] {
 	for (const tag of event.tags) {
 		if (tag[0] !== 'r' || typeof tag[1] !== 'string') continue;
 		const url = tag[1].trim();
-		if (/^wss?:\/\//.test(url)) urls.add(url);
+		// A published list must not point this client at localhost or the LAN.
+		if (/^wss?:\/\//.test(url) && isPublicRelayUrl(url)) urls.add(url);
 	}
 	return [...urls];
 }

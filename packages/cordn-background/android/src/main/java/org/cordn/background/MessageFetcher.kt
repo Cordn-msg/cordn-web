@@ -167,9 +167,10 @@ internal object MessageFetcher {
                     "CordnBg",
                     "staged ${toStage.size} rows across ${countByGid.size} group(s); notifying"
                 )
+                val contentLevel = store.getNotificationContentLevel()
                 for ((gid, count) in countByGid) {
                     val g = groupByGid[gid]
-                    notifyGroup(context, gid, count, g?.title, g?.iconBytes)
+                    notifyGroup(context, gid, count, g?.title, g?.iconBytes, contentLevel)
                 }
                 stagedAny = true
             } else {
@@ -211,7 +212,8 @@ internal object MessageFetcher {
         gid: String,
         count: Int,
         title: String?,
-        iconBytes: String?
+        iconBytes: String?,
+        contentLevel: String
     ) {
         // Foreground suppression — the missing half of the design's attention split: a
         // foregrounded app surfaces new messages in-app (unread dots, sidecar drain), so a
@@ -223,7 +225,8 @@ internal object MessageFetcher {
             android.util.Log.i("CordnBg", "notify suppressed (app foregrounded) gid=$gid count=$count")
             return
         }
-        val name = title?.takeIf { it.isNotBlank() } ?: "Cordn"
+        // "Nothing" hides even the chat name: app name + generic count only.
+        val name = if (contentLevel == "none") "Cordn" else title?.takeIf { it.isNotBlank() } ?: "Cordn"
         val body = if (count == 1) "New message" else "$count new messages"
         // Shared renderer — identical icon/channel/format to the live foreground path.
         Notifications.postMessageNotification(

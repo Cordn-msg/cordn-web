@@ -1591,6 +1591,9 @@
 	// been scrolled past anyway.
 	function handleVisibleRead({ cursor, atBottom }: { cursor: number; atBottom: boolean }) {
 		if (!groupId) return;
+		// A hidden tab or backgrounded app hasn't read anything: new arrivals
+		// must stay unread until the chat is actually in front of the person.
+		if (document.visibilityState !== 'visible') return;
 		if (atBottom) markChatGroupRead(groupId);
 		else markChatGroupRead(groupId, cursor);
 	}
