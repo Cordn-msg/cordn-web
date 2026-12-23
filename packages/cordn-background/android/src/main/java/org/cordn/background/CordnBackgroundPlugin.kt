@@ -45,7 +45,9 @@ class CordnBackgroundPlugin : Plugin() {
 
     @PluginMethod
     fun setNotificationPreviews(call: PluginCall) {
-        BackgroundStore.get(getContext()).setNotificationPreviews(call.getBoolean("enabled") ?: true)
+        val level = call.getString("level")
+            ?: if (call.getBoolean("enabled") == false) "none" else "full"
+        BackgroundStore.get(getContext()).setNotificationContentLevel(level)
         call.resolve()
     }
 

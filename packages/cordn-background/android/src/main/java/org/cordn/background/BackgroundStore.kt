@@ -113,10 +113,20 @@ internal class BackgroundStore private constructor(context: Context) : SQLiteOpe
     fun getDeliveryIntervalMinutes(default: Long): Long =
         get(KV_DELIVERY_INTERVAL)?.toLongOrNull() ?: default
 
-    /** Decrypted notification text is on unless explicitly opted out. */
-    fun setNotificationPreviews(enabled: Boolean) = put(KV_NOTIFICATION_PREVIEWS, if (enabled) "1" else "0")
+    /**
+     * How much notifications may show: "full" (chat + text, default), "sender"
+     * (chat + names, no text), "none" (app name + "New message"). Legacy "1"/"0"
+     * values are read as full/none.
+     */
+    fun setNotificationContentLevel(level: String) = put(KV_NOTIFICATION_PREVIEWS, level)
 
-    fun getNotificationPreviews(): Boolean = get(KV_NOTIFICATION_PREVIEWS) != "0"
+    fun getNotificationContentLevel(): String = when (get(KV_NOTIFICATION_PREVIEWS)) {
+        "none", "sender", "full" -> get(KV_NOTIFICATION_PREVIEWS)!!
+        "0" -> "none"
+        else -> "full"
+    }
+
+    fun notificationPreviewsEnabled(): Boolean = getNotificationContentLevel() != "none"
 
     /**
      * Track gids with a live message notification (any poster). The seeded-gid set alone can't

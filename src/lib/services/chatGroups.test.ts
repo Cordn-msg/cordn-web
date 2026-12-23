@@ -1526,6 +1526,34 @@ describe('single-group persist coalescing (latest-wins)', () => {
 		}
 	});
 
+	test('a failed persist is surfaced and retry clears it; deleting does too', async () => {
+		const { getChatStorage } = await import('$lib/storage/chatStorage');
+		const { chatGroupsStore, deleteChatGroup, replaceGroup, retryFailedChatGroupPersists } =
+			await import('./chatGroups.svelte');
+		const { chatStorageStatusStore } = await import('./chatStorageStatus.svelte');
+		const storage = await getChatStorage();
+		const putSpy = vi.spyOn(storage, 'putGroup').mockRejectedValueOnce(new Error('quota'));
+
+		try {
+			const retryId = 'gid-persist-retry';
+			chatGroupsStore.groups = [...chatGroupsStore.groups, groupAt(retryId, 1)];
+			await replaceGroup(retryId, groupAt(retryId, 2));
+			expect(chatStorageStatusStore.failedGroupIds).toContain(retryId);
+			await retryFailedChatGroupPersists();
+			expect(chatStorageStatusStore.failedGroupIds).not.toContain(retryId);
+
+			putSpy.mockRejectedValueOnce(new Error('quota'));
+			const deleteId = 'gid-persist-delete';
+			chatGroupsStore.groups = [...chatGroupsStore.groups, groupAt(deleteId, 1)];
+			await replaceGroup(deleteId, groupAt(deleteId, 2));
+			expect(chatStorageStatusStore.failedGroupIds).toContain(deleteId);
+			deleteChatGroup(deleteId);
+			expect(chatStorageStatusStore.failedGroupIds).not.toContain(deleteId);
+		} finally {
+			putSpy.mockRestore();
+		}
+	});
+
 	test('a delete resolves a queued persist waiter instead of hanging', async () => {
 		const { chatGroupsStore, replaceGroup, deleteChatGroup } = await import('./chatGroups.svelte');
 		const groupId = 'gid-delete-race';

@@ -19,7 +19,8 @@ import {
 } from 'cordn-background';
 import {
 	applyNotificationPreviewsSetting,
-	getNotificationPreviewsEnabled
+	getNotificationContentLevel,
+	notificationBodyHiddenByLevel
 } from '$lib/services/chatNotificationSettings';
 import type { AppInfo } from 'capacitor-plugin-nostr-signer';
 import { manager } from '$lib/services/accountManager.svelte';
@@ -423,13 +424,11 @@ export async function showLocalNotification(n: ChatLocalNotification): Promise<v
 	// Re-check at post time: the profile lookup before this call can outlive a
 	// settings change, and opting out must hide text immediately on web too.
 	const count = Math.max(1, n.count);
-	const previews = getNotificationPreviewsEnabled();
-	const body =
-		previews || n.bypassPreviewGate
-			? n.body
-			: count === 1
-				? 'New message'
-				: `${count} new messages`;
+	const level = getNotificationContentLevel();
+	const hideContent = level === 'none' && !n.bypassPreviewGate;
+	const title = hideContent ? 'Cordn' : n.title || 'Cordn';
+	const body = hideContent ? notificationBodyHiddenByLevel(count) : n.body;
+	const messages = level === 'none' ? undefined : n.messages;
 	if (isNativePlatform()) {
 		// Suppress while foregrounded — the in-app UI already surfaces attention (title badge, unread dots).
 		if (appActive) return;
@@ -437,17 +436,11 @@ export async function showLocalNotification(n: ChatLocalNotification): Promise<v
 		// from the native cache (NativeGroupMetaSync), not passed here — Capacitor LocalNotifications
 		// ignored the web `icon` field anyway, which is why live-path notifications used to have no
 		// icon. Web stays on the browser Notification API below.
-		void postMessageNotification(
-			n.groupId,
-			n.title || 'Cordn',
-			body,
-			count,
-			previews ? n.messages : undefined
-		);
+		void postMessageNotification(n.groupId, title, body, count, messages);
 		return;
 	}
 	if (!('Notification' in window) || Notification.permission !== 'granted') return;
-	const notification = new Notification(n.title || 'Cordn', {
+	const notification = new Notification(title, {
 		body,
 		icon: n.icon,
 		tag: `cordn-group-${n.groupId}`

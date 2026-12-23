@@ -18,6 +18,8 @@ import {
 	type JoinRequestEntry
 } from '$lib/services/chatJoinRequests.svelte';
 import {
+	AUTO_APPROVE_CAP_WINDOW_MS,
+	normalizeAutoApproveCap,
 	selectAutoApproveTargets,
 	type AutoApproveCandidate
 } from '$lib/services/chatAutoApprovePolicy';
@@ -42,13 +44,110 @@ import { normalizePubKey, safeNormalizePubKey } from '$lib/utils';
  * coordinator rather than one global pass.
  */
 const STORAGE_KEY = 'cordn-chat-auto-approve';
+const LIMITS_STORAGE_KEY = 'cordn-chat-auto-approve-limits';
 
 const chatAutoApproveStore = $state({ enabled: new SvelteSet<string>() });
+/** Per-chat hourly cap, device-local (same model as the switch). */
+const autoApproveCapsStore = $state<{ caps: Record<string, number> }>({ caps: {} });
 
 let activeStorageKey = getStorageKey();
+let activeLimitsStorageKey = getLimitsStorageKey();
+
+/** This device's auto-admitted newcomers per chat (ms timestamps, last hour only). */
+let admittedByGroup: Record<string, number[]> = {};
+/** Last time the admin was told a chat's cap was reached, per chat. */
+let capSaidByGroup: Record<string, number> = {};
+/** One-shot notices for the current pass, drained by the notification poll. */
+const capNotices: AutoApproveCapNotice[] = [];
+
+export interface AutoApproveCapNotice {
+	groupId: string;
+	/** How many people an hour the chat allows. */
+	cap: number;
+	/** Eligible requests still waiting for a person. */
+	waiting: number;
+}
 
 function getStorageKey(ownerPubkey?: string) {
 	return ownerPubkey ? `${STORAGE_KEY}:${ownerPubkey}` : STORAGE_KEY;
+}
+
+function getLimitsStorageKey(ownerPubkey?: string) {
+	return ownerPubkey ? `${LIMITS_STORAGE_KEY}:${ownerPubkey}` : LIMITS_STORAGE_KEY;
+}
+
+function saveLimits() {
+	if (!browser) return;
+	const caps: Record<string, number> = {};
+	for (const [groupId, cap] of Object.entries(autoApproveCapsStore.caps)) {
+		const normalized = normalizeAutoApproveCap(cap);
+		if (normalized !== normalizeAutoApproveCap(undefined)) caps[groupId] = normalized;
+	}
+	try {
+		localStorage.setItem(
+			activeLimitsStorageKey,
+			JSON.stringify({ caps, admitted: admittedByGroup, capSaid: capSaidByGroup })
+		);
+	} catch {
+		// Limits are a guard, not the history: a full quota must not break approval.
+	}
+}
+
+function loadLimits(ownerPubkey?: string) {
+	const caps: Record<string, number> = {};
+	admittedByGroup = {};
+	capSaidByGroup = {};
+	try {
+		const raw = localStorage.getItem(getLimitsStorageKey(ownerPubkey));
+		const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+		if (parsed && typeof parsed === 'object') {
+			if (parsed.caps && typeof parsed.caps === 'object') {
+				for (const [groupId, value] of Object.entries(parsed.caps as Record<string, unknown>)) {
+					caps[groupId] = normalizeAutoApproveCap(value);
+				}
+			}
+			if (parsed.admitted && typeof parsed.admitted === 'object') {
+				for (const [groupId, value] of Object.entries(parsed.admitted as Record<string, unknown>)) {
+					if (Array.isArray(value)) {
+						admittedByGroup[groupId] = value.filter((at): at is number => typeof at === 'number');
+					}
+				}
+			}
+			if (parsed.capSaid && typeof parsed.capSaid === 'object') {
+				for (const [groupId, value] of Object.entries(parsed.capSaid as Record<string, unknown>)) {
+					if (typeof value === 'number') capSaidByGroup[groupId] = value;
+				}
+			}
+		}
+	} catch {
+		// Malformed limits fall back to the default cap and no admissions.
+	}
+	autoApproveCapsStore.caps = caps;
+}
+
+function recentAdmissions(groupId: string, now: number): number[] {
+	const cutoff = now - AUTO_APPROVE_CAP_WINDOW_MS;
+	const kept = (admittedByGroup[groupId] ?? []).filter((at) => at > cutoff);
+	admittedByGroup[groupId] = kept;
+	return kept;
+}
+
+export function getAutoApproveCap(groupId: string): number {
+	return normalizeAutoApproveCap(autoApproveCapsStore.caps[groupId]);
+}
+
+export function setAutoApproveCap(groupId: string, cap: number): void {
+	const normalized = normalizeAutoApproveCap(cap);
+	const caps = { ...autoApproveCapsStore.caps };
+	if (normalized === normalizeAutoApproveCap(undefined)) delete caps[groupId];
+	else caps[groupId] = normalized;
+	autoApproveCapsStore.caps = caps;
+	saveLimits();
+}
+
+/** Notices from cap-hit passes since the last call (each chat at most once an hour). */
+export function drainAutoApproveCapNotices(): AutoApproveCapNotice[] {
+	return capNotices.splice(0);
 }
 
 function saveEnabled() {
@@ -59,6 +158,8 @@ function saveEnabled() {
 export function loadChatAutoApproveForOwner(ownerPubkey?: string) {
 	if (!browser) return;
 	activeStorageKey = getStorageKey(ownerPubkey);
+	activeLimitsStorageKey = getLimitsStorageKey(ownerPubkey);
+	loadLimits(ownerPubkey);
 	try {
 		const raw = localStorage.getItem(activeStorageKey);
 		const parsed = raw ? (JSON.parse(raw) as unknown) : [];
@@ -79,9 +180,14 @@ export function deleteChatAutoApproveForOwner(ownerPubkey: string) {
 	if (!browser) return;
 	const storageKey = getStorageKey(ownerPubkey);
 	localStorage.removeItem(storageKey);
+	localStorage.removeItem(getLimitsStorageKey(ownerPubkey));
 	if (activeStorageKey === storageKey) {
 		activeStorageKey = getStorageKey();
+		activeLimitsStorageKey = getLimitsStorageKey();
 		chatAutoApproveStore.enabled = new SvelteSet();
+		autoApproveCapsStore.caps = {};
+		admittedByGroup = {};
+		capSaidByGroup = {};
 	}
 }
 
@@ -226,7 +332,7 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 					markJoinRequestAccepted(entry.id, groupId);
 			}
 
-			const targets = selectAutoApproveTargets(remainingEntries.map(toCandidate), {
+			const selectionContext = {
 				isAdmin: true,
 				members: [...members],
 				removed,
@@ -238,8 +344,33 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 				submitting: remainingEntries
 					.filter((entry) => isJoinRequestSubmitting(entry.id))
 					.map((entry) => entry.id)
+			};
+			const now = Date.now();
+			const cap = getAutoApproveCap(groupId);
+			const roomLeft = Math.max(0, cap - recentAdmissions(groupId, now).length);
+			const targets = selectAutoApproveTargets(remainingEntries.map(toCandidate), {
+				...selectionContext,
+				capRemaining: roomLeft
 			});
-			if (targets.length === 0) break;
+			if (targets.length === 0) {
+				// Over the hourly cap: eligible requests wait for a person, and the
+				// admin is told once an hour rather than on every pass.
+				if (roomLeft === 0) {
+					const eligible = selectAutoApproveTargets(remainingEntries.map(toCandidate), {
+						...selectionContext,
+						capRemaining: Number.MAX_SAFE_INTEGER
+					});
+					if (eligible.length > 0) {
+						const said = capSaidByGroup[groupId];
+						if (said === undefined || now - said >= AUTO_APPROVE_CAP_WINDOW_MS) {
+							capSaidByGroup[groupId] = now;
+							saveLimits();
+							capNotices.push({ groupId, cap, waiting: eligible.length });
+						}
+					}
+				}
+				break;
+			}
 
 			// Mark the batch as being handled so the request cards disable themselves and
 			// a manual accept cannot race this Commit into a remove-then-re-add.
@@ -267,7 +398,12 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 					}
 					markJoinRequestAccepted(target.id, groupId);
 					approved.push({ groupId, requester: target.requester });
+					// Counted per device from its own commits, as Staircase's cap does.
+					const admitted = admittedByGroup[groupId] ?? [];
+					admitted.push(Date.now());
+					admittedByGroup[groupId] = admitted;
 				}
+				saveLimits();
 				// A duplicate request from someone just approved would stay pending and be
 				// announced as "wants to join" right after the approval: close every request
 				// whose requester is a member now.

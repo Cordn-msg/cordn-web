@@ -36,6 +36,10 @@ import { emojiDisplayTags } from './chatEmojiPacks.svelte';
 import { buildReplyQuote } from '$lib/chat/replyQuote';
 import type { ChatMessage as UiChatMessage } from '$lib/components/chat/chat.types';
 import { errorMessage, formatUnixTimestamp, normalizePubKey } from '$lib/utils';
+import {
+	REMOVED_FROM_GROUP_SEND_DETAIL,
+	isPermanentSendFailureDetail
+} from '$lib/chat/sendFailureDetail';
 
 export { OUTBOX_ID_PREFIX };
 
@@ -300,6 +304,8 @@ export function retryOutboxEntry(id: string): void {
 	if (!id.startsWith(OUTBOX_ID_PREFIX)) return;
 	const entry = entriesBySeq.get(Number(id.slice(OUTBOX_ID_PREFIX.length)));
 	if (!entry) return;
+	// A send that can never succeed (removed from the group) is discard-only.
+	if (isPermanentSendFailureDetail(entry.lastError)) return;
 	entry.state = 'queued';
 	entry.attempts = 0;
 	entry.lastAttemptAt = undefined;
@@ -315,6 +321,7 @@ export function sendOutboxEntryWithoutEmoji(id: string): void {
 	if (!id.startsWith(OUTBOX_ID_PREFIX)) return;
 	const entry = entriesBySeq.get(Number(id.slice(OUTBOX_ID_PREFIX.length)));
 	if (!entry) return;
+	if (isPermanentSendFailureDetail(entry.lastError)) return;
 	entry.skipEmojiMedia = true;
 	entry.state = 'queued';
 	entry.attempts = 0;
@@ -392,8 +399,14 @@ async function attemptEntry(entry: StoredChatOutboxRecord): Promise<AttemptOutco
 		if (isAccountAbort(error)) return 'abort';
 		if (isDefinitiveFailure(error)) {
 			entry.state = 'failed';
+			if (error instanceof RemovedFromGroupError) {
+				entry.lastError = REMOVED_FROM_GROUP_SEND_DETAIL;
+			}
 			await persistEntry(entry);
-			projectDeliveryState(entry, { deliveryState: 'error' });
+			projectDeliveryState(entry, {
+				deliveryState: 'error',
+				deliveryDetail: entry.lastError
+			});
 			return 'definitive';
 		}
 		// ponytail: a transient failure where the per-group confirm could not
@@ -424,11 +437,19 @@ async function drainGroupLane(
 		for (const entry of groupEntries) await dropEntry(entry);
 		return;
 	}
-	if (isChatGroupRemoved(group) || isChatGroupPoisoned(group)) {
+	const removed = isChatGroupRemoved(group);
+	if (removed || isChatGroupPoisoned(group)) {
 		for (const entry of groupEntries) {
 			entry.state = 'failed';
+			// A poisoned chat can be repaired; only a removed one can never send again.
+			entry.lastError = removed
+				? REMOVED_FROM_GROUP_SEND_DETAIL
+				: 'This chat is read-only until its sync is repaired.';
 			await persistEntry(entry);
-			projectDeliveryState(entry, { deliveryState: 'error' });
+			projectDeliveryState(entry, {
+				deliveryState: 'error',
+				deliveryDetail: entry.lastError
+			});
 		}
 		return;
 	}

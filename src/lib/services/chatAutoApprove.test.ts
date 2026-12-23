@@ -270,7 +270,7 @@ describe('autoApproveJoinRequests', () => {
 		expect(approved).toEqual([{ groupId: GROUP, requester: ALICE }]);
 	});
 
-	test('drains a 77-request backlog in serial batches of 15 with no hourly cap', async () => {
+	test('drains a backlog in serial batches up to the chosen hourly cap', async () => {
 		h.entries = Array.from({ length: 77 }, (_, index) =>
 			request(
 				`backlog-${index}`,
@@ -281,6 +281,7 @@ describe('autoApproveJoinRequests', () => {
 			)
 		);
 		autoApprove.setAutoApproveEnabled(GROUP, true);
+		autoApprove.setAutoApproveCap(GROUP, 50);
 		let active = 0;
 		let peak = 0;
 		h.invite = async () => {
@@ -293,8 +294,8 @@ describe('autoApproveJoinRequests', () => {
 
 		const approved = await autoApprove.autoApproveJoinRequests(COORD);
 
-		expect(h.inviteCalls.map((call) => call.targets.length)).toEqual([15, 15, 15, 15, 15, 2]);
-		expect(approved).toHaveLength(77);
+		expect(h.inviteCalls.map((call) => call.targets.length)).toEqual([15, 15, 15, 5]);
+		expect(approved).toHaveLength(50);
 		expect(peak).toBe(1);
 	});
 
@@ -309,6 +310,7 @@ describe('autoApproveJoinRequests', () => {
 			)
 		);
 		autoApprove.setAutoApproveEnabled(GROUP, true);
+		autoApprove.setAutoApproveCap(GROUP, 50);
 		let invites = 0;
 		h.invite = () => {
 			invites += 1;
@@ -340,6 +342,7 @@ describe('autoApproveJoinRequests', () => {
 			request('drain-late', late, 15)
 		];
 		autoApprove.setAutoApproveEnabled(GROUP, true);
+		autoApprove.setAutoApproveCap(GROUP, 50);
 		h.invite = () => {
 			// The admin removes that member while the first Commit runs.
 			h.removedRows = [removal(late)];
@@ -367,6 +370,7 @@ describe('autoApproveJoinRequests', () => {
 			)
 		];
 		autoApprove.setAutoApproveEnabled(GROUP, true);
+		autoApprove.setAutoApproveCap(GROUP, 50);
 		h.invite = (input) => {
 			const targets = (input as { targets: Array<{ identifier: string }> }).targets;
 			return Promise.resolve({
@@ -478,5 +482,50 @@ describe('stored switch settings', () => {
 
 		expect(autoApprove.isAutoApproveEnabled(GROUP)).toBe(true);
 		expect(autoApprove.isAutoApproveEnabled('group-2')).toBe(false);
+	});
+
+	test('stops at the hourly cap and leaves the rest waiting for a person', async () => {
+		h.entries = Array.from({ length: 12 }, (_, index) =>
+			request(
+				`cap-${index}`,
+				String(index + 1)
+					.padStart(2, '0')
+					.repeat(32),
+				index
+			)
+		);
+		autoApprove.setAutoApproveEnabled(GROUP, true);
+
+		const approved = await autoApprove.autoApproveJoinRequests(COORD);
+
+		expect(approved).toHaveLength(10);
+		expect(h.entries.filter((entry) => entry.status === undefined)).toHaveLength(2);
+		expect(autoApprove.drainAutoApproveCapNotices()).toEqual([
+			{ groupId: GROUP, cap: 10, waiting: 2 }
+		]);
+		// Told once an hour, not on every pass, even while the cap still blocks.
+		await autoApprove.autoApproveJoinRequests(COORD);
+		expect(autoApprove.drainAutoApproveCapNotices()).toEqual([]);
+	});
+
+	test('counts admissions across a fresh module load from the device clock window', async () => {
+		h.entries = Array.from({ length: 11 }, (_, index) =>
+			request(
+				`persist-${index}`,
+				String(index + 1)
+					.padStart(2, '0')
+					.repeat(32),
+				index
+			)
+		);
+		autoApprove.setAutoApproveEnabled(GROUP, true);
+		await autoApprove.autoApproveJoinRequests(COORD);
+
+		vi.resetModules();
+		autoApprove = await import('./chatAutoApprove.svelte');
+		autoApprove.loadChatAutoApproveForOwner(ADMIN);
+		autoApprove.setAutoApproveEnabled(GROUP, true);
+		const approved = await autoApprove.autoApproveJoinRequests(COORD);
+		expect(approved).toEqual([]);
 	});
 });

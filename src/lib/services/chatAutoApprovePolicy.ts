@@ -15,6 +15,19 @@ export const MAX_AUTO_APPROVE_BATCH_SIZE = 15;
 /** Session attempts per request before it is left for a human. */
 export const MAX_AUTO_APPROVE_ATTEMPTS = 3;
 
+/** How many newcomers one hour may auto-admit until a person looks: a script holding the link can't add more. */
+export const DEFAULT_AUTO_APPROVE_HOURLY_CAP = 10;
+export const AUTO_APPROVE_CAP_CHOICES = [2, 5, 10, 25, 50] as const;
+export const AUTO_APPROVE_CAP_WINDOW_MS = 60 * 60 * 1000;
+
+/** A stored cap read safely: anything outside the offered choices falls back to the default. */
+export function normalizeAutoApproveCap(value: unknown): number {
+	return typeof value === 'number' &&
+		(AUTO_APPROVE_CAP_CHOICES as readonly number[]).includes(value)
+		? value
+		: DEFAULT_AUTO_APPROVE_HOURLY_CAP;
+}
+
 export interface AutoApproveCandidate {
 	/** Stable id of the join request row. */
 	id: string;
@@ -35,13 +48,14 @@ export interface AutoApproveGroupContext {
 	attempts: Record<string, number>;
 	/** Requests already being accepted by hand. */
 	submitting: string[];
+	/** Newcomers this device may still auto-admit in the current hour (absent = no cap). */
+	capRemaining?: number;
 }
 
 /**
  * Up to one batch of requests this group may auto-approve now, oldest first.
  * Every skip is a guard: not an admin, already a member, previously removed,
- * already being handled by hand, or out of attempts. There is no timestamp or
- * hourly-budget rule: the runner keeps taking batches until the backlog drains.
+ * already being handled by hand, out of attempts, or over the hour's cap.
  */
 export function selectAutoApproveTargets(
 	candidates: AutoApproveCandidate[],
@@ -53,6 +67,11 @@ export function selectAutoApproveTargets(
 	const removed = new Set(context.removed.map(normalizePubKey));
 	const submitting = new Set(context.submitting);
 
+	const limit = Math.max(
+		0,
+		Math.min(MAX_AUTO_APPROVE_BATCH_SIZE, context.capRemaining ?? Infinity)
+	);
+	if (limit === 0) return [];
 	const seen = new Set<string>();
 	const targets: AutoApproveCandidate[] = [];
 	for (const candidate of [...candidates].sort((a, b) => a.at - b.at)) {
@@ -65,7 +84,7 @@ export function selectAutoApproveTargets(
 		if ((context.attempts[candidate.id] ?? 0) >= MAX_AUTO_APPROVE_ATTEMPTS) continue;
 		seen.add(requester);
 		targets.push(candidate);
-		if (targets.length >= MAX_AUTO_APPROVE_BATCH_SIZE) break;
+		if (targets.length >= limit) break;
 	}
 	return targets;
 }

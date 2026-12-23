@@ -61,6 +61,7 @@ export interface CordnGroupMetadataPreview {
 	icon?: string;
 	imageUrl?: string;
 	memberPubkeys?: string[];
+	adminPubkeys?: string[];
 }
 
 function decodeExact<T>(bytes: Uint8Array, decoder: Decoder<T>, label: string): T {
@@ -447,7 +448,8 @@ export async function previewGroupMetadataFromWelcome(params: {
 		description: metadata?.description,
 		icon: metadata?.icon,
 		imageUrl: metadata?.imageUrl,
-		memberPubkeys
+		memberPubkeys,
+		adminPubkeys: metadata?.adminPubkeys
 	};
 }
 
