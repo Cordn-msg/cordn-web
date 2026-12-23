@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { decodeFolderDoc, FOLDER_MUTE_FOREVER, muteOf } from './folderDoc';
 
 vi.mock('$app/environment', () => ({ browser: true }));
 
@@ -34,18 +35,19 @@ describe('chatGroupMutes', () => {
 		vi.unstubAllGlobals();
 	});
 
-	test('timed and always mutes persist under the active owner key', () => {
+	test('timed and always mutes persist in the folder document', () => {
 		const before = Date.now();
 		const cutoff = muteChatGroup('g1', 60 * 60 * 1000);
-		expect(cutoff).toBeGreaterThanOrEqual(before + 60 * 60 * 1000);
+		expect(cutoff).toBeGreaterThanOrEqual(Math.floor(before / 1000) * 1000 + 60 * 60 * 1000);
 		expect(isChatGroupMuted('g1')).toBe(true);
 
 		muteChatGroup('g2', CHAT_GROUP_MUTE_ALWAYS);
 		expect(getChatGroupMuteCutoff('g2')).toBe(CHAT_GROUP_MUTE_ALWAYS);
 
-		const stored = JSON.parse(store.get(`cordn-chat-group-mutes:${owner}`)!);
-		expect(stored.g1).toBe(cutoff);
-		expect(stored.g2).toBe(CHAT_GROUP_MUTE_ALWAYS);
+		const stored = decodeFolderDoc(store.get(`cordn-chat-folder-doc:${owner}`)!);
+		expect(muteOf(stored, 'g1').until * 1000).toBe(cutoff);
+		expect(muteOf(stored, 'g2').until).toBe(FOLDER_MUTE_FOREVER);
+		expect(store.has(`cordn-chat-group-mutes:${owner}`)).toBe(false);
 	});
 
 	test('mutes are scoped per owner and reload restores them', () => {
@@ -107,13 +109,19 @@ describe('chatGroupMutes', () => {
 	});
 
 	test('corrupt or invalid stored payloads reset instead of throwing', () => {
-		store.set(`cordn-chat-group-mutes:${owner}`, '{not json');
+		store.set(`cordn-chat-folder-doc:${owner}`, '{not json');
 		loadChatGroupMutesForOwner(owner);
 		expect(getChatGroupMuteCutoff('g1')).toBe(0);
 
-		store.set(`cordn-chat-group-mutes:${owner}`, JSON.stringify({ g1: 'soon', g2: 42 }));
+		store.delete(`cordn-chat-folder-doc:${owner}`);
+		const future = Date.now() + 60 * 60 * 1000;
+		store.set(
+			`cordn-chat-group-mutes:${owner}`,
+			JSON.stringify({ g1: 'soon', g2: 42, g3: future })
+		);
 		loadChatGroupMutesForOwner(owner);
 		expect(getChatGroupMuteCutoff('g1')).toBe(0);
-		expect(getChatGroupMuteCutoff('g2')).toBe(42);
+		expect(getChatGroupMuteCutoff('g2')).toBe(0);
+		expect(getChatGroupMuteCutoff('g3')).toBeGreaterThan(Date.now());
 	});
 });

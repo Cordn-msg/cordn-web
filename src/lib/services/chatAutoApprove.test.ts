@@ -476,7 +476,7 @@ describe('stored switch settings', () => {
 		autoApprove.setAutoApproveEnabled(GROUP, true);
 		autoApprove.setAutoApproveEnabled('group-2', true);
 		autoApprove.setAutoApproveEnabled('group-2', false);
-		expect(JSON.parse(storage.get(storageKey) ?? 'null')).toEqual([GROUP]);
+		expect(storage.has(storageKey)).toBe(false);
 
 		autoApprove.loadChatAutoApproveForOwner(ADMIN);
 

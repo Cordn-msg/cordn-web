@@ -1,5 +1,4 @@
 import { browser } from '$app/environment';
-import { SvelteSet } from 'svelte/reactivity';
 import { SYSTEM_MESSAGE_KIND } from '$lib/chat/kinds';
 import { isGroupAdmin } from '$lib/services/chatAdminPolicy';
 import {
@@ -19,6 +18,7 @@ import {
 } from '$lib/services/chatJoinRequests.svelte';
 import {
 	AUTO_APPROVE_CAP_WINDOW_MS,
+	DEFAULT_AUTO_APPROVE_HOURLY_CAP,
 	normalizeAutoApproveCap,
 	selectAutoApproveTargets,
 	type AutoApproveCandidate
@@ -27,10 +27,22 @@ import { manager } from '$lib/services/accountManager.svelte';
 import { isMultiDeviceActive } from '$lib/services/multiDevice.svelte';
 import { canRunBackgroundWork, isNativePlatform } from '$lib/services/nativeBridge';
 import { normalizePubKey, safeNormalizePubKey } from '$lib/utils';
+import {
+	deleteFolderDocForOwner,
+	editFolderDoc,
+	getFolderDoc,
+	loadFolderDocForOwner
+} from '$lib/services/chatFolderDoc.svelte';
+import {
+	admitCapOf,
+	autoAdmitOf,
+	setAdmitCap as setDocAdmitCap,
+	setAutoAdmit
+} from '$lib/services/folderDoc';
 
 /**
- * Per-group "auto-approve join requests" switches, device-local and never synced
- * (same model as chatGroupMutes). A group is either on or off: turning it on
+ * Per-group "auto-approve join requests" switches and hourly caps, carried in
+ * the synced folder document. A group is either on or off: turning it on
  * applies to whatever is already waiting as well as to what arrives next.
  *
  * The pass runs wherever join requests are fetched (web tab, Android app), and
@@ -46,11 +58,6 @@ import { normalizePubKey, safeNormalizePubKey } from '$lib/utils';
 const STORAGE_KEY = 'cordn-chat-auto-approve';
 const LIMITS_STORAGE_KEY = 'cordn-chat-auto-approve-limits';
 
-const chatAutoApproveStore = $state({ enabled: new SvelteSet<string>() });
-/** Per-chat hourly cap, device-local (same model as the switch). */
-const autoApproveCapsStore = $state<{ caps: Record<string, number> }>({ caps: {} });
-
-let activeStorageKey = getStorageKey();
 let activeLimitsStorageKey = getLimitsStorageKey();
 
 /** This device's auto-admitted newcomers per chat (ms timestamps, last hour only). */
@@ -78,15 +85,10 @@ function getLimitsStorageKey(ownerPubkey?: string) {
 
 function saveLimits() {
 	if (!browser) return;
-	const caps: Record<string, number> = {};
-	for (const [groupId, cap] of Object.entries(autoApproveCapsStore.caps)) {
-		const normalized = normalizeAutoApproveCap(cap);
-		if (normalized !== normalizeAutoApproveCap(undefined)) caps[groupId] = normalized;
-	}
 	try {
 		localStorage.setItem(
 			activeLimitsStorageKey,
-			JSON.stringify({ caps, admitted: admittedByGroup, capSaid: capSaidByGroup })
+			JSON.stringify({ admitted: admittedByGroup, capSaid: capSaidByGroup })
 		);
 	} catch {
 		// Limits are a guard, not the history: a full quota must not break approval.
@@ -94,18 +96,12 @@ function saveLimits() {
 }
 
 function loadLimits(ownerPubkey?: string) {
-	const caps: Record<string, number> = {};
 	admittedByGroup = {};
 	capSaidByGroup = {};
 	try {
 		const raw = localStorage.getItem(getLimitsStorageKey(ownerPubkey));
 		const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
 		if (parsed && typeof parsed === 'object') {
-			if (parsed.caps && typeof parsed.caps === 'object') {
-				for (const [groupId, value] of Object.entries(parsed.caps as Record<string, unknown>)) {
-					caps[groupId] = normalizeAutoApproveCap(value);
-				}
-			}
 			if (parsed.admitted && typeof parsed.admitted === 'object') {
 				for (const [groupId, value] of Object.entries(parsed.admitted as Record<string, unknown>)) {
 					if (Array.isArray(value)) {
@@ -120,9 +116,8 @@ function loadLimits(ownerPubkey?: string) {
 			}
 		}
 	} catch {
-		// Malformed limits fall back to the default cap and no admissions.
+		// Malformed limits fall back to no admissions and the default cap.
 	}
-	autoApproveCapsStore.caps = caps;
 }
 
 function recentAdmissions(groupId: string, now: number): number[] {
@@ -133,16 +128,13 @@ function recentAdmissions(groupId: string, now: number): number[] {
 }
 
 export function getAutoApproveCap(groupId: string): number {
-	return normalizeAutoApproveCap(autoApproveCapsStore.caps[groupId]);
+	return normalizeAutoApproveCap(admitCapOf(getFolderDoc(), groupId) || undefined);
 }
 
 export function setAutoApproveCap(groupId: string, cap: number): void {
 	const normalized = normalizeAutoApproveCap(cap);
-	const caps = { ...autoApproveCapsStore.caps };
-	if (normalized === normalizeAutoApproveCap(undefined)) delete caps[groupId];
-	else caps[groupId] = normalized;
-	autoApproveCapsStore.caps = caps;
-	saveLimits();
+	const wireCap = normalized === DEFAULT_AUTO_APPROVE_HOURLY_CAP ? 0 : normalized;
+	editFolderDoc((doc, nowSeconds, by) => setDocAdmitCap(doc, groupId, wireCap, nowSeconds, by));
 }
 
 /** Notices from cap-hit passes since the last call (each chat at most once an hour). */
@@ -150,58 +142,32 @@ export function drainAutoApproveCapNotices(): AutoApproveCapNotice[] {
 	return capNotices.splice(0);
 }
 
-function saveEnabled() {
-	if (!browser) return;
-	localStorage.setItem(activeStorageKey, JSON.stringify([...chatAutoApproveStore.enabled]));
-}
-
 export function loadChatAutoApproveForOwner(ownerPubkey?: string) {
 	if (!browser) return;
-	activeStorageKey = getStorageKey(ownerPubkey);
+	loadFolderDocForOwner(ownerPubkey);
 	activeLimitsStorageKey = getLimitsStorageKey(ownerPubkey);
 	loadLimits(ownerPubkey);
-	try {
-		const raw = localStorage.getItem(activeStorageKey);
-		const parsed = raw ? (JSON.parse(raw) as unknown) : [];
-		const enabled = new SvelteSet<string>();
-		// Legacy shape was `{ gid: enabledAt }`; a gid present there means on.
-		if (Array.isArray(parsed)) {
-			for (const groupId of parsed) if (typeof groupId === 'string') enabled.add(groupId);
-		} else if (parsed && typeof parsed === 'object') {
-			for (const groupId of Object.keys(parsed)) enabled.add(groupId);
-		}
-		chatAutoApproveStore.enabled = enabled;
-	} catch {
-		chatAutoApproveStore.enabled = new SvelteSet();
-	}
 }
 
 export function deleteChatAutoApproveForOwner(ownerPubkey: string) {
 	if (!browser) return;
-	const storageKey = getStorageKey(ownerPubkey);
-	localStorage.removeItem(storageKey);
+	localStorage.removeItem(getStorageKey(ownerPubkey));
 	localStorage.removeItem(getLimitsStorageKey(ownerPubkey));
-	if (activeStorageKey === storageKey) {
-		activeStorageKey = getStorageKey();
-		activeLimitsStorageKey = getLimitsStorageKey();
-		chatAutoApproveStore.enabled = new SvelteSet();
-		autoApproveCapsStore.caps = {};
+	deleteFolderDocForOwner(ownerPubkey);
+	if (activeLimitsStorageKey === getLimitsStorageKey(ownerPubkey)) {
+		activeLimitsStorageKey = getLimitsStorageKey(undefined);
 		admittedByGroup = {};
 		capSaidByGroup = {};
 	}
 }
 
 export function isAutoApproveEnabled(groupId: string): boolean {
-	return chatAutoApproveStore.enabled.has(groupId);
+	return autoAdmitOf(getFolderDoc(), groupId);
 }
 
-/** Turning it on applies to whatever is already waiting as well as what arrives next. */
+/** Turning it on applies to whatever is already waiting as well as what is not yet synced. */
 export function setAutoApproveEnabled(groupId: string, enabled: boolean) {
-	const next = new SvelteSet(chatAutoApproveStore.enabled);
-	if (enabled) next.add(groupId);
-	else next.delete(groupId);
-	chatAutoApproveStore.enabled = next;
-	saveEnabled();
+	editFolderDoc((doc, nowSeconds, by) => setAutoAdmit(doc, groupId, enabled, nowSeconds, by));
 }
 
 /** Session attempts per request, so a persistently failing request is left for a human. */
@@ -292,7 +258,7 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 	const byGroup = new Map<string, JoinRequestEntry[]>();
 	for (const entry of listJoinRequests()) {
 		if (entry.coordinatorKey !== coordinatorKey) continue;
-		if (!chatAutoApproveStore.enabled.has(entry.groupId)) continue;
+		if (!autoAdmitOf(getFolderDoc(), entry.groupId)) continue;
 		const list = byGroup.get(entry.groupId) ?? [];
 		list.push(entry);
 		byGroup.set(entry.groupId, list);
@@ -306,7 +272,7 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 		if (!isGroupAdmin({ metadata: group.metadata, stablePubkey: activePubkey })) continue;
 
 		let remainingEntries = entries;
-		while (remainingEntries.length > 0 && chatAutoApproveStore.enabled.has(groupId)) {
+		while (remainingEntries.length > 0 && autoAdmitOf(getFolderDoc(), groupId)) {
 			// Re-read the live list every batch: a request the admin dismissed or accepted
 			// during the previous Commit must not be approved by the next one.
 			const pending = new Set(listJoinRequests().map((entry) => entry.id));

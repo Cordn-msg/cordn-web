@@ -79,6 +79,7 @@ describe('chatGreet', () => {
 
 		greet.deleteChatGreetForOwner(ADMIN);
 		expect(greet.isGreetEnabled(GROUP)).toBe(false);
-		expect(storage.size).toBe(0);
+		expect(storage.has(`cordn-chat-greet:${ADMIN}`)).toBe(false);
+		expect(storage.has(`cordn-chat-folder-doc:${ADMIN}`)).toBe(false);
 	});
 });

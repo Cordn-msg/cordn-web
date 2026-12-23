@@ -24,7 +24,6 @@ const {
 	getSelectedChatGroupFolder,
 	listChatGroupFolders,
 	loadChatGroupFoldersForOwner,
-	pruneChatGroupFolders,
 	removeChatGroupFromFolders,
 	selectChatFolder,
 	summarizeChatFolderUnread,
@@ -102,25 +101,12 @@ describe('chatGroupFolders', () => {
 		expect(getChatFolderSelection()).toBe('dms');
 	});
 
-	test('prune drops memberships of groups that no longer exist', () => {
-		const { folder } = createChatGroupFolder('Work', ['gone', 'kept']);
-		pruneChatGroupFolders(new Set(['kept']));
-		expect(listChatGroupFolders()[0].groupIds).toEqual(['kept']);
-
-		// No change, no write: the storage blob stays byte-identical.
-		const before = store.get(`cordn-chat-group-folders:${owner}`);
-		pruneChatGroupFolders(new Set(['kept']));
-		expect(store.get(`cordn-chat-group-folders:${owner}`)).toBe(before);
-		expect(listChatGroupFolders().find((entry) => entry.id === folder!.id)?.groupIds).toEqual([
-			'kept'
-		]);
-	});
-
 	test('malformed persisted JSON degrades to no folders', () => {
-		store.set(`cordn-chat-group-folders:${owner}`, '{"folders":');
+		store.set(`cordn-chat-folder-doc:${owner}`, '{"folders":');
 		loadChatGroupFoldersForOwner(owner);
 		expect(listChatGroupFolders()).toEqual([]);
 
+		store.delete(`cordn-chat-folder-doc:${owner}`);
 		store.set(
 			`cordn-chat-group-folders:${owner}`,
 			JSON.stringify([{ id: 'f1', name: 'Work' }, { id: '', name: 'x' }, 42])
@@ -132,6 +118,7 @@ describe('chatGroupFolders', () => {
 	test('deleteChatGroupFoldersForOwner clears storage and in-memory state', () => {
 		createChatGroupFolder('Work', ['g1']);
 		deleteChatGroupFoldersForOwner(owner);
+		expect(store.has(`cordn-chat-folder-doc:${owner}`)).toBe(false);
 		expect(store.has(`cordn-chat-group-folders:${owner}`)).toBe(false);
 		expect(listChatGroupFolders()).toEqual([]);
 		expect(getChatFolderSelection()).toBe('all');

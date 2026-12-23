@@ -1,12 +1,26 @@
 import { browser } from '$app/environment';
+import {
+	deleteFolderDocForOwner,
+	editFolderDoc,
+	getFolderDoc,
+	loadFolderDocForOwner
+} from '$lib/services/chatFolderDoc.svelte';
+import {
+	FOLDER_MAX,
+	FOLDER_MAX_NAME,
+	createFolder,
+	deleteFolder,
+	folderIdsOf,
+	liveFolders,
+	renameFolder,
+	setChatFolderIds
+} from '$lib/services/folderDoc';
 import { listChatGroupMembers, type StoredChatGroup } from './chatGroups.svelte';
 
 /**
- * User-defined chat folders (Telegram-style list filters): explicit group
- * membership, device-local per owner account. Same persistence model as
- * chatGroupPins — one localStorage key per owner pubkey, loaded on account
- * change, deleted on logout. The fixed All/DMs/Groups tabs are derived, not
- * stored; only custom folders persist.
+ * User-defined chat folders: explicit group membership, persisted inside the
+ * per-account folder document and synced when multi-device is on. The fixed
+ * All/DMs/Groups tabs are derived; only custom folders live in the document.
  */
 export interface ChatGroupFolder {
 	id: string;
@@ -16,54 +30,13 @@ export interface ChatGroupFolder {
 
 export type ChatFolderSelection = 'all' | 'dms' | 'groups' | `folder:${string}`;
 
-const STORAGE_KEY = 'cordn-chat-group-folders';
-export const CHAT_FOLDER_NAME_MAX = 30;
+export const CHAT_FOLDER_NAME_MAX = FOLDER_MAX_NAME;
 const RESERVED_FOLDER_NAMES = new Set(['all', 'dms', 'groups']);
 const FOLDER_KEY_PREFIX = 'folder:';
 
 const chatGroupFoldersStore = $state({
-	folders: [] as ChatGroupFolder[],
 	selected: 'all' as ChatFolderSelection
 });
-
-let activeFoldersStorageKey = getFoldersStorageKey();
-
-function getFoldersStorageKey(ownerPubkey?: string) {
-	return ownerPubkey ? `${STORAGE_KEY}:${ownerPubkey}` : STORAGE_KEY;
-}
-
-function saveFolders() {
-	if (!browser) return;
-	localStorage.setItem(activeFoldersStorageKey, JSON.stringify(chatGroupFoldersStore.folders));
-}
-
-/** Defensive parse of persisted JSON: malformed entries are dropped, never thrown. */
-function parsePersistedFolders(raw: string | null): ChatGroupFolder[] {
-	if (!raw) return [];
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(raw);
-	} catch {
-		return [];
-	}
-	if (!Array.isArray(parsed)) return [];
-	const folders: ChatGroupFolder[] = [];
-	for (const entry of parsed) {
-		if (!entry || typeof entry !== 'object') continue;
-		const { id, name, groupIds } = entry as Record<string, unknown>;
-		if (typeof id !== 'string' || !id) continue;
-		const trimmed = typeof name === 'string' ? name.trim().slice(0, CHAT_FOLDER_NAME_MAX) : '';
-		if (!trimmed) continue;
-		folders.push({
-			id,
-			name: trimmed,
-			groupIds: Array.isArray(groupIds)
-				? groupIds.filter((groupId): groupId is string => typeof groupId === 'string')
-				: []
-		});
-	}
-	return folders;
-}
 
 /** '' = valid. Reserved built-in names and case-insensitive duplicates are rejected. */
 function validateChatGroupFolderName(name: string, excludeFolderId?: string): string {
@@ -71,7 +44,7 @@ function validateChatGroupFolderName(name: string, excludeFolderId?: string): st
 	if (!trimmed) return 'Enter a name.';
 	const lower = trimmed.toLowerCase();
 	if (RESERVED_FOLDER_NAMES.has(lower)) return '“All”, “DMs” and “Groups” are built-in filters.';
-	const clash = chatGroupFoldersStore.folders.some(
+	const clash = listChatGroupFolders().some(
 		(folder) => folder.id !== excludeFolderId && folder.name.toLowerCase() === lower
 	);
 	if (clash) return 'A folder with this name already exists.';
@@ -80,26 +53,26 @@ function validateChatGroupFolderName(name: string, excludeFolderId?: string): st
 
 export function loadChatGroupFoldersForOwner(ownerPubkey?: string) {
 	if (!browser) return;
-	activeFoldersStorageKey = getFoldersStorageKey(ownerPubkey);
-	chatGroupFoldersStore.folders = parsePersistedFolders(
-		localStorage.getItem(activeFoldersStorageKey)
-	);
+	loadFolderDocForOwner(ownerPubkey);
 	chatGroupFoldersStore.selected = 'all';
 }
 
 export function deleteChatGroupFoldersForOwner(ownerPubkey: string) {
 	if (!browser) return;
-	const storageKey = getFoldersStorageKey(ownerPubkey);
-	localStorage.removeItem(storageKey);
-	if (activeFoldersStorageKey === storageKey) {
-		activeFoldersStorageKey = getFoldersStorageKey();
-	}
-	chatGroupFoldersStore.folders = [];
+	deleteFolderDocForOwner(ownerPubkey);
 	chatGroupFoldersStore.selected = 'all';
 }
 
 export function listChatGroupFolders(): ChatGroupFolder[] {
-	return chatGroupFoldersStore.folders;
+	const doc = getFolderDoc();
+	const folders = liveFolders(doc);
+	return folders.map((folder) => ({
+		id: folder.id,
+		name: folder.name.value,
+		groupIds: doc.chats
+			.filter((entry) => folderIdsOf(doc, entry.gid).includes(folder.id))
+			.map((entry) => entry.gid)
+	}));
 }
 
 export function createChatGroupFolder(
@@ -109,14 +82,25 @@ export function createChatGroupFolder(
 ): { folder?: ChatGroupFolder; error?: string } {
 	const error = validateChatGroupFolderName(name);
 	if (error) return { error };
-	const folder: ChatGroupFolder = {
-		id: crypto.randomUUID(),
-		name: name.trim(),
-		groupIds: [...new Set(groupIds)]
-	};
-	chatGroupFoldersStore.folders = [...chatGroupFoldersStore.folders, folder];
+	if (liveFolders(getFolderDoc()).length >= FOLDER_MAX) {
+		return { error: 'You can have at most 64 folders.' };
+	}
+	let folder: ChatGroupFolder | undefined;
+	const changed = editFolderDoc((doc, nowSeconds, by) => {
+		const created = createFolder(doc, name, nowSeconds, by);
+		if (!created) return null;
+		const cleanName = name.trim().slice(0, CHAT_FOLDER_NAME_MAX);
+		const members = [...new Set(groupIds)];
+		let next = created.doc;
+		for (const groupId of members) {
+			const current = folderIdsOf(next, groupId);
+			next = setChatFolderIds(next, groupId, [...current, created.id], nowSeconds, by);
+		}
+		folder = { id: created.id, name: cleanName, groupIds: members };
+		return next;
+	});
+	if (!changed || !folder) return { error: 'Could not create the folder.' };
 	if (select) chatGroupFoldersStore.selected = `${FOLDER_KEY_PREFIX}${folder.id}`;
-	saveFolders();
 	return { folder };
 }
 
@@ -127,63 +111,54 @@ export function updateChatGroupFolder(
 ): { error?: string } {
 	const error = validateChatGroupFolderName(name, folderId);
 	if (error) return { error };
-	chatGroupFoldersStore.folders = chatGroupFoldersStore.folders.map((folder) =>
-		folder.id === folderId
-			? { ...folder, name: name.trim(), groupIds: [...new Set(groupIds)] }
-			: folder
-	);
-	saveFolders();
+	const doc = getFolderDoc();
+	const live = liveFolders(doc).some((folder) => folder.id === folderId);
+	if (!live) return {};
+	const nextMembers = new Set(groupIds);
+	editFolderDoc((current, nowSeconds, by) => {
+		let next = renameFolder(current, folderId, name, nowSeconds, by);
+		const affected = new Set<string>(groupIds);
+		for (const entry of current.chats) {
+			if (folderIdsOf(current, entry.gid).includes(folderId)) affected.add(entry.gid);
+		}
+		for (const groupId of affected) {
+			const memberships = folderIdsOf(next, groupId);
+			const has = memberships.includes(folderId);
+			const should = nextMembers.has(groupId);
+			if (has === should) continue;
+			const updated = should
+				? [...memberships, folderId]
+				: memberships.filter((id) => id !== folderId);
+			next = setChatFolderIds(next, groupId, updated, nowSeconds, by);
+		}
+		return next;
+	});
 	return {};
 }
 
 export function deleteChatGroupFolder(folderId: string) {
-	chatGroupFoldersStore.folders = chatGroupFoldersStore.folders.filter(
-		(folder) => folder.id !== folderId
-	);
+	if (!liveFolders(getFolderDoc()).some((folder) => folder.id === folderId)) return;
+	editFolderDoc((doc, nowSeconds, by) => deleteFolder(doc, folderId, nowSeconds, by));
 	if (chatGroupFoldersStore.selected === `${FOLDER_KEY_PREFIX}${folderId}`) {
 		chatGroupFoldersStore.selected = 'all';
 	}
-	saveFolders();
 }
 
 export function toggleChatGroupFolderMembership(folderId: string, groupId: string) {
-	const folder = chatGroupFoldersStore.folders.find((entry) => entry.id === folderId);
-	if (!folder) return;
-	const groupIds = folder.groupIds.includes(groupId)
-		? folder.groupIds.filter((id) => id !== groupId)
-		: [...folder.groupIds, groupId];
-	chatGroupFoldersStore.folders = chatGroupFoldersStore.folders.map((entry) =>
-		entry.id === folderId ? { ...entry, groupIds } : entry
-	);
-	saveFolders();
-}
-
-/** Drop memberships whose group no longer exists locally. Runs from the same
- *  prune as presence, so every deletion path (local delete, multi-device
- *  tombstone, coordinator purge) is covered once instead of per caller. */
-export function pruneChatGroupFolders(keepGroupIds: Set<string>) {
-	if (
-		!chatGroupFoldersStore.folders.some((folder) =>
-			folder.groupIds.some((groupId) => !keepGroupIds.has(groupId))
-		)
-	)
-		return;
-	chatGroupFoldersStore.folders = chatGroupFoldersStore.folders.map((folder) => ({
-		...folder,
-		groupIds: folder.groupIds.filter((groupId) => keepGroupIds.has(groupId))
-	}));
-	saveFolders();
+	if (!liveFolders(getFolderDoc()).some((folder) => folder.id === folderId)) return;
+	editFolderDoc((doc, nowSeconds, by) => {
+		const current = folderIdsOf(doc, groupId);
+		const updated = current.includes(folderId)
+			? current.filter((id) => id !== folderId)
+			: [...current, folderId];
+		return setChatFolderIds(doc, groupId, updated, nowSeconds, by);
+	});
 }
 
 /** Drop a deleted group's membership from every folder, mirroring removeChatGroupPin. */
 export function removeChatGroupFromFolders(groupId: string) {
-	if (!chatGroupFoldersStore.folders.some((folder) => folder.groupIds.includes(groupId))) return;
-	chatGroupFoldersStore.folders = chatGroupFoldersStore.folders.map((folder) =>
-		folder.groupIds.includes(groupId)
-			? { ...folder, groupIds: folder.groupIds.filter((id) => id !== groupId) }
-			: folder
-	);
-	saveFolders();
+	if (folderIdsOf(getFolderDoc(), groupId).length === 0) return;
+	editFolderDoc((doc, nowSeconds, by) => setChatFolderIds(doc, groupId, [], nowSeconds, by));
 }
 
 export function getChatFolderSelection(): ChatFolderSelection {
@@ -195,9 +170,7 @@ export function selectChatFolder(selection: ChatFolderSelection) {
 		selection !== 'all' &&
 		selection !== 'dms' &&
 		selection !== 'groups' &&
-		!chatGroupFoldersStore.folders.some(
-			(folder) => `${FOLDER_KEY_PREFIX}${folder.id}` === selection
-		)
+		!listChatGroupFolders().some((folder) => `${FOLDER_KEY_PREFIX}${folder.id}` === selection)
 	) {
 		return;
 	}
@@ -209,7 +182,7 @@ export function getSelectedChatGroupFolder(): ChatGroupFolder | undefined {
 	const selected = chatGroupFoldersStore.selected;
 	if (!selected.startsWith(FOLDER_KEY_PREFIX)) return undefined;
 	const folderId = selected.slice(FOLDER_KEY_PREFIX.length);
-	return chatGroupFoldersStore.folders.find((folder) => folder.id === folderId);
+	return listChatGroupFolders().find((folder) => folder.id === folderId);
 }
 
 /** Pure match rule so tests never need the group store: DM = exactly two
@@ -223,9 +196,7 @@ export function chatFolderSelectionMatches(
 	if (selection === 'dms') return memberCount === 2;
 	if (selection === 'groups') return memberCount !== 2;
 	const folderId = selection.slice(FOLDER_KEY_PREFIX.length);
-	return chatGroupFoldersStore.folders.some(
-		(folder) => folder.id === folderId && folder.groupIds.includes(groupId)
-	);
+	return folderIdsOf(getFolderDoc(), groupId).includes(folderId);
 }
 
 export function chatFolderMatchesGroup(
