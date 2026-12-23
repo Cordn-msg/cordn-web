@@ -797,6 +797,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'Avatars and photos stay put when you move around',
 		body: '- 🐛 Avatars in the chat list and chat header no longer flash their colored circle and initial before the picture appears when you open a chat or go back to the list: an already-seen picture is painted straight away.\n- 🐛 Photos you have already viewed no longer flash a loading box and resize when you scroll back to them or reopen a chat.\n- 🔄 The pictures you have looked at most recently now stay in memory first, so scrolling back in a photo-heavy chat reuses what you just saw instead of loading and unlocking it again.\n- 🐛 A photo that drops out of that memory while it is still appearing no longer turns into a broken image when you scroll fast.'
+	},
+	{
+		id: 'cordn-news-2026-12-23-linked-reads-and-emoji-packs',
+		createdAt: Date.UTC(2026, 11, 23),
+		version: 1,
+		title: 'Read states and emoji packs follow you, and backups can lock to your signer',
+		body: '- ✨ With multi-device on, reading a chat on one device now clears its unread messages and mentions on your other linked devices. While the app is open it follows along live, and it catches up when you come back.\n- ✨ The emoji packs you add or remove now travel between linked devices too: pack names, shortcodes and links to their pictures cross over, while the pictures themselves and your saved collection stay on each device.\n- ✨ Backups can now be locked to your account’s signer instead of a passphrase — where the signer supports NIP-44 — and the same account’s signer on either Cordn or Staircase opens it. A file locked to another account says whose signer it needs.\n- ✨ A backup now also carries your multi-device connection and shared last-resort key package in the Staircase part of the file, so Staircase can restore the link and open invitations sealed to you. cordn-web backups keep restoring as before.\n- 🔄 Read states and emoji pack lists stay on this device until multi-device is on, and a read only goes out once it has actually cleared something. Folders still stay on this device.\n- 🔄 Backups now warn that the file carries the multi-device connection key and last-resort key package alongside your identity.'
 	}
 ];
 
