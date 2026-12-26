@@ -43,8 +43,8 @@
 	);
 
 	// A requester can already occupy a stale leaf in the tree (joined another
-	// way, or lost local state). Accept then runs the remove-then-readd
-	// reinvite path, so label it honestly and explain the churn.
+	// way, or lost local state). Accept replaces their place in one commit, so
+	// label it honestly.
 	const isExistingMember = $derived(
 		groupMemberPubkeys.includes(normalizePubKey(entry.requesterStablePubkey))
 	);

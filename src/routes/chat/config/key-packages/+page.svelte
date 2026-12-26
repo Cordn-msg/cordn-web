@@ -28,6 +28,7 @@
 		pruneZombieKeyPackages,
 		publishChatKeyPackage,
 		removeChatKeyPackage,
+		retractLastResortFromCoordinator,
 		setAutoPublishKeyPackages,
 		takeOverLastResort
 	} from '$lib/services/chatKeyPackages.svelte';
@@ -64,6 +65,7 @@
 	let removingKeyPackageRef = $state('');
 	let remoteKeyPackageError = $state('');
 	let removingRemoteKey = $state('');
+	let retractingCoordinatorKey = $state('');
 	const ensureMode = $derived(isLastResort && publishCoordinatorKey.trim().length > 0);
 
 	const keyPackages = $derived.by(() => listChatKeyPackages($activeAccount?.pubkey));
@@ -263,18 +265,56 @@
 		}
 	}
 
-	async function handleRemoveRemote(keyPackageRef: string, coordinatorKey: string) {
+	async function handleRemoveRemote(
+		keyPackageRef: string,
+		coordinatorKey: string,
+		wasLastResort = false
+	) {
 		try {
 			removingRemoteKey = `${coordinatorKey}:${keyPackageRef}`;
 			remoteKeyPackageError = '';
 			// removeChatKeyPackage invalidates the shared query, so the list
 			// refreshes without an explicit reload.
 			await removeChatKeyPackage(keyPackageRef, { coordinatorKey });
+			if (wasLastResort) {
+				// Deleting a stray last-resort must not leave the account unreachable
+				// on that coordinator: publish our canonical one in its place (or ask
+				// the existing foreign-conflict question).
+				const result = await ensureLastResortPublished(coordinatorKey);
+				if (result.kind === 'foreign') {
+					await promptForeignLastResort(result.coordinatorKey);
+				}
+			}
 		} catch (err) {
 			remoteKeyPackageError =
 				err instanceof Error ? err.message : 'Failed to remove remote key package';
 		} finally {
 			removingRemoteKey = '';
+		}
+	}
+
+	function hasLastResortClaim(coordinatorKey: string): boolean {
+		return keyPackages.some(
+			(entry) => entry.isLastResort && entry.publishedCoordinatorKeys.includes(coordinatorKey)
+		);
+	}
+
+	async function handleStopPublishing(coordinatorKey: string) {
+		if (
+			!confirm(
+				'Stop publishing your key package on this coordinator? You keep the coordinator and its chats; people there can no longer invite you until you publish again.'
+			)
+		)
+			return;
+		try {
+			retractingCoordinatorKey = coordinatorKey;
+			remoteKeyPackageError = '';
+			await retractLastResortFromCoordinator(coordinatorKey);
+		} catch (err) {
+			remoteKeyPackageError =
+				err instanceof Error ? err.message : 'Failed to stop publishing on this coordinator';
+		} finally {
+			retractingCoordinatorKey = '';
 		}
 	}
 </script>
@@ -645,24 +685,39 @@
 								<div class="space-y-4">
 									{#each remoteKeyPackagesByCoordinator as group (group.coordinatorKey)}
 										<div class="space-y-3 rounded-2xl border border-border p-4">
-											<div class="flex items-center justify-between gap-3">
+											<div class="flex flex-wrap items-center justify-between gap-2">
 												<div class="min-w-0">
 													<p class="font-medium">{group.label}</p>
 													<p class="text-xs text-muted-foreground">
-														{group.entries.length} owned key package{group.entries.length === 1
+														{group.entries.length} key package{group.entries.length === 1
 															? ''
-															: 's'}
+															: 's'} served here
 													</p>
 												</div>
-												<Button
-													href={resolve('/chat/coordinators/[coordinatorKey]', {
-														coordinatorKey: coordinatorRouteParam(group.coordinatorKey)
-													})}
-													variant="outline"
-													size="sm"
-												>
-													Open coordinator
-												</Button>
+												<div class="flex flex-wrap gap-2">
+													{#if hasLastResortClaim(group.coordinatorKey)}
+														<Button
+															type="button"
+															variant="outline"
+															size="sm"
+															disabled={retractingCoordinatorKey === group.coordinatorKey}
+															onclick={() => handleStopPublishing(group.coordinatorKey)}
+														>
+															{retractingCoordinatorKey === group.coordinatorKey
+																? 'Stopping…'
+																: 'Stop publishing here'}
+														</Button>
+													{/if}
+													<Button
+														href={resolve('/chat/coordinators/[coordinatorKey]', {
+															coordinatorKey: coordinatorRouteParam(group.coordinatorKey)
+														})}
+														variant="outline"
+														size="sm"
+													>
+														Open coordinator
+													</Button>
+												</div>
 											</div>
 
 											<div class="space-y-3">
@@ -694,7 +749,8 @@
 																onclick={() =>
 																	handleRemoveRemote(
 																		remoteEntry.kp_ref,
-																		remoteEntry.coordinatorKey
+																		remoteEntry.coordinatorKey,
+																		remoteEntry.last_resort
 																	)}
 															>
 																<Trash2 class="mr-2 size-4" />

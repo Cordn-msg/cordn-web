@@ -51,6 +51,22 @@ export function nextTipCreatedAt(nowSeconds: number, ...seen: number[]): number 
 	return Math.max(nowSeconds, ...seen.map((createdAt) => createdAt + 1));
 }
 
+/** How long superseded Blossom sync documents are kept before reaping (§12). */
+export const DOCUMENT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Addresses in the retention queue whose 30-day window has elapsed. */
+export function retentionReapDue(
+	pendingReap: string[] | undefined,
+	queuedAt: Record<string, number> | undefined,
+	now: number,
+	retentionMs = DOCUMENT_RETENTION_MS
+): string[] {
+	return (pendingReap ?? []).filter((address) => {
+		const at = queuedAt?.[address];
+		return at !== undefined && now - at >= retentionMs;
+	});
+}
+
 /**
  * NIP-44 v2 self-seal to the DEK's own pubkey (spec §7). Confidentiality only.
  * The injected seal is bound to the DEK keypair; `pubkey` is the DEK's own

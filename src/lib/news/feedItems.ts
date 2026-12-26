@@ -818,6 +818,13 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'Folders, mutes, auto-approve and greetings follow you too',
 		body: '- ✨ With multi-device on, your custom folders now travel between linked devices: folder names, chat membership and order stay in step. Cordn can keep a chat in more than one folder, while Staircase sees its main folder.\n- ✨ Notification mutes travel too, including a new folder mute in the folder edit dialog — muting a folder mutes every chat filed in it, and deleting the folder leaves them unmuted.\n- 🔄 Auto-approve join requests and Greet new people — their switches, the hourly approval limit and the custom greeting — now follow your linked devices instead of staying on this one.\n- 🔄 Folder names can now be up to 40 characters. Existing folders and settings on this device are moved into the shared document once, automatically.'
+	},
+	{
+		id: 'cordn-news-2026-12-23-repair-and-recovery',
+		createdAt: Date.UTC(2026, 11, 23),
+		version: 1,
+		title: 'Repairs happen in one step, and recovery no longer strands you',
+		body: '- ✨ Asking to rejoin a broken chat now goes out on your account’s shared last-resort key, so any linked device can open the answer. A member asking back in is replaced in one commit instead of removed and re-added, and auto-approve repairs them once a day instead of closing the request as already handled.\n- 🔄 Restoring a backup now only adds chats you do not already have; a chat already on this device is left exactly as it is.\n- ✨ Settings → Key packages now lists **Keys served under your name**, lets you delete a stray key — re-publishing your own last-resort if needed — and offers **Stop publishing here** per coordinator without removing the coordinator or its chats. A fresh install invitable nowhere replaces a dead last-resort after a day.\n- 🔄 Old sync documents on Blossom servers are kept for 30 days and then cleaned up daily, so history stays available for a while without filling storage; rotating the connection string still removes the old history at once.'
 	}
 ];
 

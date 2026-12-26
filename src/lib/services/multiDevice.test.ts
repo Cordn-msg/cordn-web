@@ -66,7 +66,9 @@ import {
 	type TipGroupPointer,
 	type TipPointer,
 	DocumentUnsealError,
-	MultiDeviceError
+	MultiDeviceError,
+	DOCUMENT_RETENTION_MS,
+	retentionReapDue
 } from './multiDevice';
 import { nip44 } from 'applesauce-core/helpers/encryption';
 import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
@@ -1531,5 +1533,26 @@ describe('DocumentUnsealError (fork-MR scenario G: unopenable documents)', () =>
 
 	test('it refines MultiDeviceError, so existing callers keep their semantics', () => {
 		expect(new DocumentUnsealError('x')).toBeInstanceOf(MultiDeviceError);
+	});
+});
+
+describe('retentionReapDue (spec §12, 30-day document history)', () => {
+	test('selects only addresses older than the retention window', () => {
+		const now = 100 * DOCUMENT_RETENTION_MS;
+		expect(
+			retentionReapDue(
+				['old', 'fresh', 'untyped'],
+				{
+					old: now - DOCUMENT_RETENTION_MS,
+					fresh: now - DOCUMENT_RETENTION_MS + 1
+				},
+				now
+			)
+		).toEqual(['old']);
+	});
+
+	test('no queued addresses means nothing to reap', () => {
+		expect(retentionReapDue([], {}, 0)).toEqual([]);
+		expect(retentionReapDue(undefined, undefined, 0)).toEqual([]);
 	});
 });

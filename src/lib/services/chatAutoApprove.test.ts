@@ -32,7 +32,11 @@ const h = vi.hoisted(() => ({
 	native: false,
 	canRunBackground: true,
 	accepted: [] as Array<{ id: string; groupId: string }>,
-	inviteCalls: [] as Array<{ groupId: string; targets: Array<{ identifier: string }> }>,
+	inviteCalls: [] as Array<{
+		groupId: string;
+		targets: Array<{ identifier: string }>;
+		replaceExisting?: boolean;
+	}>,
 	invite: (_input: unknown) =>
 		Promise.resolve({ group: { id: GROUP }, failures: [] as Array<{ identifier: string }> }),
 	/** Durable system rows the removal guard reads. */
@@ -151,15 +155,42 @@ describe('autoApproveJoinRequests', () => {
 		]);
 	});
 
-	test('marks a request from a current member accepted without inviting', async () => {
+	test('re-adds a current member asking for repair in one replace commit', async () => {
 		h.members = [ALICE];
 		h.entries = [request('a', ALICE)];
 		autoApprove.setAutoApproveEnabled(GROUP, true);
 
 		const approved = await autoApprove.autoApproveJoinRequests(COORD);
 
-		expect(h.inviteCalls).toHaveLength(0);
+		expect(h.inviteCalls).toHaveLength(1);
+		expect(h.inviteCalls[0].replaceExisting).toBe(true);
 		expect(h.accepted).toEqual([{ id: 'a', groupId: GROUP }]);
+		expect(approved).toEqual([{ groupId: GROUP, requester: ALICE, repair: true }]);
+	});
+
+	test('leaves a failed repair request pending instead of closing it', async () => {
+		h.members = [ALICE];
+		h.entries = [request('a', ALICE)];
+		h.invite = () => Promise.resolve({ group: { id: GROUP }, failures: [{ identifier: ALICE }] });
+		autoApprove.setAutoApproveEnabled(GROUP, true);
+
+		const approved = await autoApprove.autoApproveJoinRequests(COORD);
+
+		expect(approved).toEqual([]);
+		expect(h.accepted).toEqual([]);
+		expect(h.entries[0].status).toBeUndefined();
+	});
+
+	test('auto-repairs one person at most once per day', async () => {
+		h.members = [ALICE];
+		h.entries = [request('a', ALICE)];
+		autoApprove.setAutoApproveEnabled(GROUP, true);
+		await autoApprove.autoApproveJoinRequests(COORD);
+
+		h.entries = [request('a2', ALICE, Date.now() + 2_000)];
+		const approved = await autoApprove.autoApproveJoinRequests(COORD);
+
+		expect(h.inviteCalls).toHaveLength(1);
 		expect(approved).toEqual([]);
 	});
 

@@ -54,10 +54,7 @@ import { fetchCoordinatorAvailableKeyPackages } from '$lib/queries/chatKeyPackag
 import { fetchCoordinatorWelcomeNotifications } from '$lib/queries/chatWelcomeQueries';
 import { fetchCoordinatorJoinRequests } from '$lib/queries/chatJoinRequestQueries';
 import { requireActiveAccount } from '$lib/services/chatRuntime';
-import {
-	createChatKeyPackage,
-	ensureLastResortPublished
-} from '$lib/services/chatKeyPackages.svelte';
+import { ensureLastResortPublished } from '$lib/services/chatKeyPackages.svelte';
 import { promptForeignLastResort } from '$lib/services/lastResortConflict.svelte';
 import { getDefaultChatCoordinator } from '$lib/services/chatCoordinators.svelte';
 import { DEFAULT_CHAT_COORDINATOR_PUBKEY } from '$lib/constants/chat';
@@ -573,11 +570,16 @@ export async function requestGroupRepairAction(
 		const group = getChatGroup(groupId);
 		if (!group) throw new Error('Group not found');
 		if (options.force || !hasJoinRequestBeenSent(groupId)) {
-			const { record } = await createChatKeyPackage({
-				label: `Rejoin ${group.metadata?.name?.trim() || groupId.slice(0, 8)}`,
-				publishCoordinatorKey: group.coordinatorKey
-			});
-			await storeJoinRequest(group.coordinatorKey, groupId, record.keyPackageRef);
+			// A repair goes out on the account's shared last-resort key, so any
+			// linked device can open the Welcome and the request does not mint a
+			// one-time package that only this install can use.
+			const shared = await ensureLastResortPublished(group.coordinatorKey);
+			const keyPackageRef =
+				shared.kind === 'ready'
+					? shared.keyPackageRef
+					: await promptForeignLastResort(shared.coordinatorKey);
+			if (!keyPackageRef) return false;
+			await storeJoinRequest(group.coordinatorKey, groupId, keyPackageRef);
 			markJoinRequestSent({
 				gid: groupId,
 				coordinatorKey: group.coordinatorKey,

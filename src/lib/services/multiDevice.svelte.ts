@@ -87,6 +87,7 @@ import {
 	isNewerTipEvent,
 	nextTipCreatedAt,
 	nextPullRetryDelayMs,
+	retentionReapDue,
 	shouldReconcileGroupDocument,
 	type UnresolvedDocumentPull,
 	type Nip44Seal,
@@ -336,12 +337,16 @@ export interface MultiDeviceOwnerConfig {
 	 */
 	carriedTombstones?: Tombstone[];
 	/**
-	 * Superseded document addresses awaiting Blossom deletion (spec §12 GC),
-	 * drained at the start of the next publish. Carries the previous meta address
-	 * after a meta re-seal, surviving a one-publish grace window for in-flight
-	 * peer fetches before reaping. Best-effort hygiene; never blocks the push.
+	 * Superseded document addresses awaiting Blossom deletion (spec §12 GC).
+	 * Kept for 30 days so a device offline across several publishes can still
+	 * walk history; `pendingReapAt` records when each was superseded, and
+	 * `reapAttempts` bounds retries of deletes a server refused.
 	 */
 	pendingReap?: string[];
+	pendingReapAt?: Record<string, number>;
+	reapAttempts?: Record<string, number>;
+	/** Last daily retention sweep, so the tip poll does it at most once a day. */
+	lastReapSweepAt?: number;
 	/**
 	 * Content hash of the meta view the device believes is currently on the tip
 	 * (`metaViewHash` of `lastResortKeyPackage` + the composed `removed` set),
@@ -464,7 +469,8 @@ function createFreshConfig(
 		dekPrivateKey: bytesToHex(generateSecretKey()),
 		relays,
 		blossomServers,
-		pendingReap: []
+		pendingReap: [],
+		pendingReapAt: {}
 	};
 }
 
@@ -733,6 +739,84 @@ function makeBlossomStore(signer: BlossomSigner, servers: string[]): BlobStore {
 	};
 }
 
+const REAP_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const REAP_RETRY_DELAY_MS = 24 * 60 * 60 * 1000;
+const REAP_MAX_ATTEMPTS = 3;
+
+function queueRetentionReaps(
+	config: MultiDeviceOwnerConfig,
+	addresses: string[],
+	now: number
+): void {
+	const next = new Set(config.pendingReap ?? []);
+	const queuedAt = { ...(config.pendingReapAt ?? {}) };
+	for (const address of addresses) {
+		if (!address) continue;
+		next.add(address);
+		queuedAt[address] ??= now;
+	}
+	config.pendingReap = [...next];
+	config.pendingReapAt = queuedAt;
+}
+
+async function reapDueAndRecordFailures(
+	config: MultiDeviceOwnerConfig,
+	addresses: string[],
+	now: number
+): Promise<void> {
+	if (addresses.length === 0) return;
+	const failures = await reapAddresses(addresses, config.blossomServers, ephemeralSigner(config));
+	const failed = new Set(failures.map((failure) => failure.address));
+	const latest = getMultiDeviceConfig(config.ownerPubkey);
+	if (!latest) return;
+	const attempts = { ...(latest.reapAttempts ?? {}) };
+	const queuedAt = { ...(latest.pendingReapAt ?? {}) };
+	const pending = new Set(latest.pendingReap ?? []);
+	const retry: string[] = [];
+	for (const address of addresses) {
+		if (!failed.has(address)) {
+			delete attempts[address];
+			continue;
+		}
+		const count = (attempts[address] ?? 0) + 1;
+		if (count >= REAP_MAX_ATTEMPTS) {
+			delete attempts[address];
+			continue;
+		}
+		attempts[address] = count;
+		pending.add(address);
+		queuedAt[address] = now + REAP_RETRY_DELAY_MS;
+		retry.push(address);
+	}
+	latest.pendingReap = [...pending];
+	latest.pendingReapAt = queuedAt;
+	latest.reapAttempts = attempts;
+	saveConfig(latest);
+}
+
+async function drainDueRetentionReaps(
+	config: MultiDeviceOwnerConfig,
+	now: number,
+	force = false
+): Promise<void> {
+	const pending = config.pendingReap ?? [];
+	if (pending.length === 0) return;
+	const queuedAt = { ...(config.pendingReapAt ?? {}) };
+	for (const address of pending) queuedAt[address] ??= now;
+	const due = force ? [...pending] : retentionReapDue(pending, queuedAt, now);
+	config.pendingReapAt = queuedAt;
+	if (due.length === 0) {
+		saveConfig(config);
+		return;
+	}
+	const dueSet = new Set(due);
+	config.pendingReap = pending.filter((address) => !dueSet.has(address));
+	for (const address of due) delete queuedAt[address];
+	config.pendingReapAt = queuedAt;
+	saveConfig(config);
+	await reapDueAndRecordFailures(config, due, now);
+}
+
 /**
  * Best-effort Blossom deletion of superseded/orphaned document addresses
  * (spec §12 GC). Fans `DELETE /<sha256>` (BUD-12) across every host the blobs
@@ -745,21 +829,25 @@ async function reapAddresses(
 	addresses: string[],
 	servers: string[],
 	signer: BlossomSigner
-): Promise<void> {
+): Promise<Array<{ address: string; server: string }>> {
 	const targets = [...new Set(addresses.filter(Boolean))];
-	if (targets.length === 0) return;
+	if (targets.length === 0) return [];
 	const clean = [...new Set(servers.map((s) => s.replace(/\/+$/, '')))].filter(Boolean);
+	const pairs = targets.flatMap((address) => clean.map((server) => ({ address, server })));
 	const results = await Promise.allSettled(
-		targets.flatMap((address) =>
-			clean.map((server) => deleteBlob({ serverUrl: server, sha256Hex: address, signer }))
-		)
+		pairs.map((pair) => deleteBlob({ serverUrl: pair.server, sha256Hex: pair.address, signer }))
 	);
+	const failures: Array<{ address: string; server: string }> = [];
+	results.forEach((result, index) => {
+		if (result.status === 'rejected' || !result.value.ok) failures.push(pairs[index]!);
+	});
 	dbg('reap addresses', {
 		addresses: targets.length,
 		servers: clean.length,
-		ok: results.filter((r) => r.status === 'fulfilled' && r.value.ok).length,
+		ok: results.length - failures.length,
 		total: results.length
 	});
+	return failures;
 }
 
 /**
@@ -1744,13 +1832,9 @@ async function publish(
 		return true;
 	}
 
-	// §12 GC: drain addresses queued for deletion last publish (one-publish grace
-	// window for in-flight peer fetches). Fire-and-forget — never block the push.
-	const reapNow = config.pendingReap ?? [];
-	if (reapNow.length) {
-		config.pendingReap = [];
-		void reapAddresses(reapNow, config.blossomServers, ephemeralSigner(config));
-	}
+	// §12 GC: delete addresses whose 30-day retention window has passed. Kept
+	// fire-and-forget so history cleanup never blocks a push.
+	void drainDueRetentionReaps(config, Date.now());
 
 	// §10.5 reconcile-before-push: full document set, delta-gated by lastSeenTip.
 	const { counts } = await applyTip(pointer, { dekSeal, dekPubkey, config });
@@ -1801,6 +1885,7 @@ async function publish(
 	let resealDone = 0;
 	const resealed: TipGroupPointer[] = [];
 	const sealedEpochs: Record<string, string> = {};
+	const retentionQueuedAt = Date.now();
 	try {
 		const results = await Promise.all(
 			gidsToReseal.map(async (gid): Promise<TipGroupPointer | null> => {
@@ -1897,6 +1982,18 @@ async function publish(
 		}
 	}
 
+	// §12 GC retention: addresses this publish supersedes join the 30-day queue
+	// only once the tip rewrite below has actually landed; the new head stays live.
+	const supersededGroupAddresses = pointer.groups
+		.filter(
+			(oldGroup) =>
+				!tombstonedGids.has(oldGroup.gid) &&
+				resealed.some(
+					(newGroup) => newGroup.gid === oldGroup.gid && newGroup.address !== oldGroup.address
+				)
+		)
+		.map((oldGroup) => oldGroup.address);
+
 	// Fork-MR scenario F: the tip is last-writer-wins. Re-read it right before
 	// the push — if a peer moved it since our reconcile, our inventory would
 	// silently overwrite their change. Restart on the fresh tip instead
@@ -1970,6 +2067,12 @@ async function publish(
 		getMultiDeviceConfig(config.ownerPubkey)?.dTag !== config.dTag
 	)
 		return true;
+	// The push landed: only now queue the addresses it superseded (a failed or
+	// deferred publish may still leave the old head live).
+	if (supersededGroupAddresses.length > 0) {
+		queueRetentionReaps(config, supersededGroupAddresses, retentionQueuedAt);
+		saveConfig(config);
+	}
 	// The push landed: the next failure starts the backoff ladder fresh.
 	retryDelayMs = 2_000;
 	// Record sealed epochs ONLY now — after the tip rewrite landed on relays. A
@@ -2002,6 +2105,9 @@ async function publish(
 		config.carriedTombstones = next.carriedTombstones;
 		config.pendingTombstones = next.pendingTombstones;
 		config.pendingReap = next.pendingReap;
+		const queuedAt = { ...(config.pendingReapAt ?? {}) };
+		for (const address of next.pendingReap) queuedAt[address] ??= retentionQueuedAt;
+		config.pendingReapAt = queuedAt;
 		// Record the content hash of the meta view we just pushed, so the read path's
 		// divergence diff (handleTipEvent) can tell a subsequent read that the local
 		// meta view matches the tip and needs no `resealMeta` push. Computed from
@@ -2222,6 +2328,11 @@ function startTipSubscription(): void {
 			const current = getMultiDeviceConfig(config.ownerPubkey);
 			const account = manager.getActive();
 			if (!current || current.dTag !== config.dTag || !account) return;
+			if (Date.now() - (current.lastReapSweepAt ?? 0) >= REAP_SWEEP_INTERVAL_MS) {
+				current.lastReapSweepAt = Date.now();
+				saveConfig(current);
+				void drainDueRetentionReaps(current, Date.now());
+			}
 			try {
 				const tip = await fetchLatestTipEvent(current);
 				if (tip) await handleTipEvent(tip, normalizePubKey(account.pubkey));

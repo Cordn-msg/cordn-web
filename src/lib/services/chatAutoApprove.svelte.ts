@@ -18,7 +18,10 @@ import {
 } from '$lib/services/chatJoinRequests.svelte';
 import {
 	AUTO_APPROVE_CAP_WINDOW_MS,
+	AUTO_REPAIR_WINDOW_MS,
 	DEFAULT_AUTO_APPROVE_HOURLY_CAP,
+	MAX_AUTO_APPROVE_ATTEMPTS,
+	MAX_AUTO_APPROVE_BATCH_SIZE,
 	normalizeAutoApproveCap,
 	selectAutoApproveTargets,
 	type AutoApproveCandidate
@@ -48,8 +51,8 @@ import {
  * The pass runs wherever join requests are fetched (web tab, Android app), and
  * drains each group in serial batches of up to 15 requests — one Commit + one
  * Welcome per batch, the same batching a manual multi-select invite uses. It
- * never takes the manual accept's remove-then-re-add path, so an existing member
- * is never churned.
+ * uses one atomic replace commit for a member asking to be repaired, never a
+ * remove-then-re-add churn, and does that at most once per person per day.
  *
  * A pass is scoped to ONE coordinator's requests: a slow or offline coordinator
  * must never delay the approval of another's, so the single-flight is per
@@ -64,6 +67,8 @@ let activeLimitsStorageKey = getLimitsStorageKey();
 let admittedByGroup: Record<string, number[]> = {};
 /** Last time the admin was told a chat's cap was reached, per chat. */
 let capSaidByGroup: Record<string, number> = {};
+/** Last automatic repair re-add per chat and requester (this device's clock). */
+let repairedByGroup: Record<string, Record<string, number>> = {};
 /** One-shot notices for the current pass, drained by the notification poll. */
 const capNotices: AutoApproveCapNotice[] = [];
 
@@ -88,7 +93,11 @@ function saveLimits() {
 	try {
 		localStorage.setItem(
 			activeLimitsStorageKey,
-			JSON.stringify({ admitted: admittedByGroup, capSaid: capSaidByGroup })
+			JSON.stringify({
+				admitted: admittedByGroup,
+				capSaid: capSaidByGroup,
+				repaired: repairedByGroup
+			})
 		);
 	} catch {
 		// Limits are a guard, not the history: a full quota must not break approval.
@@ -98,6 +107,7 @@ function saveLimits() {
 function loadLimits(ownerPubkey?: string) {
 	admittedByGroup = {};
 	capSaidByGroup = {};
+	repairedByGroup = {};
 	try {
 		const raw = localStorage.getItem(getLimitsStorageKey(ownerPubkey));
 		const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
@@ -112,6 +122,16 @@ function loadLimits(ownerPubkey?: string) {
 			if (parsed.capSaid && typeof parsed.capSaid === 'object') {
 				for (const [groupId, value] of Object.entries(parsed.capSaid as Record<string, unknown>)) {
 					if (typeof value === 'number') capSaidByGroup[groupId] = value;
+				}
+			}
+			if (parsed.repaired && typeof parsed.repaired === 'object') {
+				for (const [groupId, value] of Object.entries(parsed.repaired as Record<string, unknown>)) {
+					if (!value || typeof value !== 'object') continue;
+					const byRequester: Record<string, number> = {};
+					for (const [requester, at] of Object.entries(value as Record<string, unknown>)) {
+						if (typeof at === 'number') byRequester[requester] = at;
+					}
+					repairedByGroup[groupId] = byRequester;
 				}
 			}
 		}
@@ -158,6 +178,7 @@ export function deleteChatAutoApproveForOwner(ownerPubkey: string) {
 		activeLimitsStorageKey = getLimitsStorageKey(undefined);
 		admittedByGroup = {};
 		capSaidByGroup = {};
+		repairedByGroup = {};
 	}
 }
 
@@ -209,6 +230,8 @@ export interface AutoApprovedJoinRequest {
 	groupId: string;
 	/** Normalized requester pubkey. */
 	requester: string;
+	/** True when an existing member's place was replaced (a repair request). */
+	repair?: boolean;
 }
 
 const inFlight = new Map<string, Promise<AutoApprovedJoinRequest[]>>();
@@ -290,13 +313,79 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 			}
 
 			const members = new Set(memberPubkeys(groupId).map(normalizePubKey));
-			// Already a member: the request is satisfied, so close it without inviting.
-			// The manual accept's remove-then-re-add would churn the member for nothing.
-			for (const entry of remainingEntries) {
+			// A requester who is already a member is asking for a repair: their own
+			// copy of the group stopped working. Replace their place in ONE Commit
+			// (never close the request as "already handled") and guard against
+			// looping a re-add more than once per person per day.
+			const memberEntries = remainingEntries.filter((entry) =>
+				members.has(normalizePubKey(entry.requesterStablePubkey))
+			);
+			remainingEntries = remainingEntries.filter(
+				(entry) => !members.has(normalizePubKey(entry.requesterStablePubkey))
+			);
+			const now = Date.now();
+			const repairTargets: JoinRequestEntry[] = [];
+			const seenRepairers = new Set<string>();
+			for (const entry of [...memberEntries].sort((a, b) => a.at - b.at)) {
+				const requester = normalizePubKey(entry.requesterStablePubkey);
+				if (!requester || seenRepairers.has(requester)) continue;
 				if (isJoinRequestSubmitting(entry.id)) continue;
-				if (members.has(normalizePubKey(entry.requesterStablePubkey)))
-					markJoinRequestAccepted(entry.id, groupId);
+				if ((attempts.get(entry.id) ?? 0) >= MAX_AUTO_APPROVE_ATTEMPTS) continue;
+				const lastRepair = repairedByGroup[groupId]?.[requester];
+				if (lastRepair !== undefined && now - lastRepair < AUTO_REPAIR_WINDOW_MS) continue;
+				seenRepairers.add(requester);
+				repairTargets.push(entry);
+				if (repairTargets.length >= MAX_AUTO_APPROVE_BATCH_SIZE) break;
 			}
+			if (repairTargets.length > 0) {
+				for (const target of repairTargets) setJoinRequestSubmitting(target.id);
+				try {
+					const result = await inviteChatGroupMembers({
+						groupId,
+						targets: repairTargets.map((target) => ({
+							identifier: normalizePubKey(target.requesterStablePubkey),
+							expectedStablePubkey: normalizePubKey(target.requesterStablePubkey)
+						})),
+						replaceExisting: true,
+						skipGreeting: true
+					});
+					const failed = new Set(
+						result.failures.map((failure) => normalizePubKey(failure.identifier))
+					);
+					for (const target of repairTargets) {
+						const requester = normalizePubKey(target.requesterStablePubkey);
+						if (failed.has(requester)) {
+							attempts.set(target.id, (attempts.get(target.id) ?? 0) + 1);
+							continue;
+						}
+						markJoinRequestAccepted(target.id, groupId);
+						approved.push({ groupId, requester, repair: true });
+						repairedByGroup[groupId] = {
+							...(repairedByGroup[groupId] ?? {}),
+							[requester]: Date.now()
+						};
+						// Duplicate pending requests from the same person are settled too.
+						for (const duplicate of memberEntries) {
+							if (
+								normalizePubKey(duplicate.requesterStablePubkey) === requester &&
+								duplicate.id !== target.id
+							)
+								markJoinRequestAccepted(duplicate.id, groupId);
+						}
+					}
+					saveLimits();
+				} catch (error) {
+					for (const target of repairTargets)
+						attempts.set(target.id, (attempts.get(target.id) ?? 0) + 1);
+					console.warn(
+						'Auto-approve repair failed',
+						error instanceof Error ? error.message : error
+					);
+				} finally {
+					for (const target of repairTargets) clearJoinRequestSubmitting(target.id);
+				}
+			}
+			if (remainingEntries.length === 0) break;
 
 			const selectionContext = {
 				isAdmin: true,
@@ -311,7 +400,6 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 					.filter((entry) => isJoinRequestSubmitting(entry.id))
 					.map((entry) => entry.id)
 			};
-			const now = Date.now();
 			const cap = getAutoApproveCap(groupId);
 			const roomLeft = Math.max(0, cap - recentAdmissions(groupId, now).length);
 			const targets = selectAutoApproveTargets(remainingEntries.map(toCandidate), {

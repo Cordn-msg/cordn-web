@@ -10,8 +10,7 @@ import {
 	ensureGroupsLoaded,
 	inviteChatGroupMember,
 	listChatGroupMembers,
-	listChatGroups,
-	removeChatGroupMember
+	listChatGroups
 } from '$lib/services/chatGroups.svelte';
 import { isGroupAdmin } from '$lib/services/chatAdminPolicy';
 import {
@@ -330,25 +329,14 @@ export async function acceptJoinRequest(entry: JoinRequestEntry): Promise<string
 	setJoinRequestSubmitting(entry.id);
 
 	try {
-		// Reinvite path: a requester can already occupy a leaf in the ratchet
-		// tree (joined another way, or lost local state) without an admin ever
-		// seeing this request. inviteChatGroupMember refuses existing members,
-		// so blank their stale leaf first, then re-add from their published key
-		// package. ts-mls recycles the blanked leaf (addLeafNodeMutable ->
-		// findBlankLeafNodeIndex) and runGroupOperation serializes the two ops
-		// per group, so this is the same remove-then-readd flow used elsewhere.
-		// If the re-add fails after the remove, the member is cleanly removed
-		// (recoverable) rather than left in a broken state.
+		// A requester who is already a member is asking for a repair (their copy
+		// of the group stopped working). Replace their place in ONE Commit
+		// (Remove + Add), so the group is never left without them and a failed
+		// add cannot strand them as removed.
 		const requesterPubkey = normalizePubKey(entry.requesterStablePubkey);
 		const isExistingMember = listChatGroupMembers(entry.groupId).some(
 			(member) => normalizePubKey(member.stablePubkey) === requesterPubkey
 		);
-		if (isExistingMember) {
-			await removeChatGroupMember({
-				groupId: entry.groupId,
-				targetStablePubkey: requesterPubkey
-			});
-		}
 
 		// Consume by the requester's identity, not the stored kp_ref: a last-resort
 		// ref can be evicted if the requester rotates/publishes from another device
@@ -360,6 +348,7 @@ export async function acceptJoinRequest(entry: JoinRequestEntry): Promise<string
 			groupId: entry.groupId,
 			identifier: requesterPubkey,
 			expectedStablePubkey: requesterPubkey,
+			replaceExisting: isExistingMember,
 			// A re-added member is not a newcomer: never greeted.
 			skipGreeting: isExistingMember
 		});
