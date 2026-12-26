@@ -67,8 +67,8 @@ import {
 	type TipPointer,
 	DocumentUnsealError,
 	MultiDeviceError,
-	DOCUMENT_RETENTION_MS,
-	retentionReapDue
+	CHAIN_RETENTION_MS,
+	chainTrimStart
 } from './multiDevice';
 import { nip44 } from 'applesauce-core/helpers/encryption';
 import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
@@ -1536,23 +1536,57 @@ describe('DocumentUnsealError (fork-MR scenario G: unopenable documents)', () =>
 	});
 });
 
-describe('retentionReapDue (spec §12, 30-day document history)', () => {
-	test('selects only addresses older than the retention window', () => {
-		const now = 100 * DOCUMENT_RETENTION_MS;
-		expect(
-			retentionReapDue(
-				['old', 'fresh', 'untyped'],
-				{
-					old: now - DOCUMENT_RETENTION_MS,
-					fresh: now - DOCUMENT_RETENTION_MS + 1
-				},
-				now
-			)
-		).toEqual(['old']);
+describe('chainTrimStart (spec §12, 30-day group chain history)', () => {
+	const now = 100 * CHAIN_RETENTION_MS;
+	const cutoff = now - CHAIN_RETENTION_MS;
+	const link = (
+		address: string,
+		issuedAt: number,
+		epoch = 1n,
+		cursor = 0
+	): {
+		address: string;
+		issuedAt: number;
+		epoch: bigint;
+		cursor: number;
+	} => ({ address, issuedAt, epoch, cursor });
+
+	test('keeps the head and fresh links, cuts only the old contiguous end', () => {
+		const links = [
+			link('head', now, 3n),
+			link('fresh', cutoff + 1, 2n),
+			link('old-1', cutoff - 1, 1n),
+			link('old-2', cutoff - 100, 0n)
+		];
+		expect(chainTrimStart(links, cutoff)).toBe(2);
 	});
 
-	test('no queued addresses means nothing to reap', () => {
-		expect(retentionReapDue([], {}, 0)).toEqual([]);
-		expect(retentionReapDue(undefined, undefined, 0)).toEqual([]);
+	test('keeps the newest commit point of the head epoch even when old', () => {
+		const links = [
+			link('head', now, 2n, 10),
+			link('commit-point', cutoff - 500, 2n, 5),
+			link('older-epoch', cutoff - 600, 1n, 4)
+		];
+		expect(chainTrimStart(links, cutoff)).toBe(2);
+	});
+
+	test('a clock-skewed newer link stops the cut above it', () => {
+		const links = [
+			link('head', now, 3n),
+			link('old-above', cutoff - 100, 2n),
+			link('newer-clock', cutoff + 1000, 1n),
+			link('oldest', cutoff - 200, 0n)
+		];
+		expect(chainTrimStart(links, cutoff)).toBe(3);
+	});
+
+	test('an undated link is kept with everything above it', () => {
+		const links = [link('head', now, 3n), link('undated', 0, 2n), link('oldest', cutoff - 200, 1n)];
+		expect(chainTrimStart(links, cutoff)).toBe(2);
+	});
+
+	test('nothing to trim or no links', () => {
+		expect(chainTrimStart([], cutoff)).toBe(0);
+		expect(chainTrimStart([link('head', now), link('fresh', cutoff)], cutoff)).toBe(2);
 	});
 });

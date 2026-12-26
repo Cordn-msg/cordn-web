@@ -522,26 +522,35 @@ export async function notifyForApprovedJoinRequests(
 	if (isAttended()) return;
 	if (!(await ensureNotificationPermission())) return;
 
-	const byGroup = new Map<string, string[]>();
-	for (const { groupId, requester } of approved) {
-		const list = byGroup.get(groupId) ?? [];
-		list.push(requester);
-		byGroup.set(groupId, list);
+	const byGroup = new Map<string, { approved: string[]; repaired: string[] }>();
+	for (const { groupId, requester, repair } of approved) {
+		const bucket = byGroup.get(groupId) ?? { approved: [], repaired: [] };
+		(repair ? bucket.repaired : bucket.approved).push(requester);
+		byGroup.set(groupId, bucket);
 	}
-	for (const [groupId, requesters] of byGroup) {
-		const hints = await Promise.all(requesters.slice(0, 3).map(resolveProfileHint));
-		const labels = hints.map(
-			(hint, index) => profileDisplayLabel(hint, requesters[index]) ?? 'Someone'
-		);
-		const who = labels.length === 1 ? labels[0] : `${labels[0]} and ${requesters.length - 1} more`;
-		// No `openNotifications`: the request is gone from the dialog, so the tap
-		// lands on the group where the member-added message is.
-		await postAttentionNotification({
-			title: getChatGroup(groupId)?.metadata?.name?.trim() || 'Join request approved',
-			body: `Approved ${who}`,
-			count: requesters.length,
-			groupId
-		});
+	for (const [groupId, { approved: newcomers, repaired }] of byGroup) {
+		for (const [requesters, repair] of [
+			[newcomers, false],
+			[repaired, true]
+		] as const) {
+			if (requesters.length === 0) continue;
+			const hints = await Promise.all(requesters.slice(0, 3).map(resolveProfileHint));
+			const labels = hints.map(
+				(hint, index) => profileDisplayLabel(hint, requesters[index]) ?? 'Someone'
+			);
+			const who =
+				labels.length === 1 ? labels[0] : `${labels[0]} and ${requesters.length - 1} more`;
+			// No `openNotifications`: the request is gone from the dialog, so the tap
+			// lands on the group where the member-added/re-added message is.
+			await postAttentionNotification({
+				title:
+					getChatGroup(groupId)?.metadata?.name?.trim() ||
+					(repair ? 'Chat repair' : 'Join request approved'),
+				body: repair ? `Let back in ${who}` : `Approved ${who}`,
+				count: requesters.length,
+				groupId
+			});
+		}
 	}
 }
 

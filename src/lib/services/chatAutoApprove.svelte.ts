@@ -195,24 +195,44 @@ export function setAutoApproveEnabled(groupId: string, enabled: boolean) {
 const attempts = new Map<string, number>();
 
 /**
- * Pubkeys the durable history shows as removed — a kicked member stays manual.
- * Read from storage, not the live window: a removal older than the window would
- * otherwise let the next request undo it.
+ * Pubkeys the durable history currently holds as turned away: removed by
+ * someone else and not let back in since. Read from storage, not the live
+ * window: a removal older than the window would otherwise let the next request
+ * undo it; a later member-added clears it again (matching Staircase's
+ * TurnedAwayRecord, so a removed-and-legitimately-re-added member can still be
+ * repaired). A self-leave is not a removal.
  */
-async function listRemovedPubkeys(groupId: string): Promise<string[]> {
+async function listTurnedAwayPubkeys(groupId: string, activePubkey: string): Promise<string[]> {
 	const storage = await getChatStorage();
 	const rows = await storage.getGroupMessagesByKinds(groupId, [SYSTEM_MESSAGE_KIND]);
-	const removed: string[] = [];
-	for (const message of rows) {
+	const own = normalizePubKey(activePubkey);
+	const held = new Set<string>();
+	for (const message of [...rows].sort((a, b) => (a.cursor ?? 0) - (b.cursor ?? 0))) {
 		if (message.kind !== SYSTEM_MESSAGE_KIND) continue;
 		try {
-			const data = JSON.parse(message.content) as { systemKind?: string; target?: string };
-			if (data.systemKind === 'member-removed' && data.target) removed.push(data.target);
+			const data = JSON.parse(message.content) as {
+				systemKind?: string;
+				target?: string;
+				committer?: string;
+			};
+			const target = data.target ? normalizePubKey(data.target) : '';
+			if (!target || target === own) continue;
+			if (data.systemKind === 'member-removed') {
+				const committer = data.committer
+					? normalizePubKey(data.committer)
+					: message.sender
+						? normalizePubKey(message.sender)
+						: '';
+				if (committer && committer === target) continue;
+				held.add(target);
+			} else if (data.systemKind === 'member-added' || data.systemKind === 'member-readded') {
+				held.delete(target);
+			}
 		} catch {
 			// A malformed system row is presentation noise, never a reason to throw.
 		}
 	}
-	return removed;
+	return [...held];
 }
 
 function memberPubkeys(groupId: string): string[] {
@@ -307,10 +327,11 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 				// Re-read every batch too: a removal made during the previous Commit must be
 				// honoured by the next one. Without the history the guard cannot be honoured:
 				// leave the group for a human.
-				removed = await listRemovedPubkeys(groupId);
+				removed = await listTurnedAwayPubkeys(groupId, activePubkey);
 			} catch {
 				break;
 			}
+			const turnedAway = new Set(removed.map(normalizePubKey));
 
 			const members = new Set(memberPubkeys(groupId).map(normalizePubKey));
 			// A requester who is already a member is asking for a repair: their own
@@ -329,6 +350,7 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 			for (const entry of [...memberEntries].sort((a, b) => a.at - b.at)) {
 				const requester = normalizePubKey(entry.requesterStablePubkey);
 				if (!requester || seenRepairers.has(requester)) continue;
+				if (turnedAway.has(requester)) continue;
 				if (isJoinRequestSubmitting(entry.id)) continue;
 				if ((attempts.get(entry.id) ?? 0) >= MAX_AUTO_APPROVE_ATTEMPTS) continue;
 				const lastRepair = repairedByGroup[groupId]?.[requester];

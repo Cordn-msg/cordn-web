@@ -51,20 +51,45 @@ export function nextTipCreatedAt(nowSeconds: number, ...seen: number[]): number 
 	return Math.max(nowSeconds, ...seen.map((createdAt) => createdAt + 1));
 }
 
-/** How long superseded Blossom sync documents are kept before reaping (§12). */
-export const DOCUMENT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+/** How long a live group's Blossom sync chain keeps old documents (§12). */
+export const CHAIN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
-/** Addresses in the retention queue whose 30-day window has elapsed. */
-export function retentionReapDue(
-	pendingReap: string[] | undefined,
-	queuedAt: Record<string, number> | undefined,
-	now: number,
-	retentionMs = DOCUMENT_RETENTION_MS
-): string[] {
-	return (pendingReap ?? []).filter((address) => {
-		const at = queuedAt?.[address];
-		return at !== undefined && now - at >= retentionMs;
-	});
+/** One document of a group's `prev` chain (newest first) as a trim sees it. */
+export interface ChainTrimLink {
+	address: string;
+	issuedAt: number;
+	epoch: bigint;
+	cursor: number;
+}
+
+/**
+ * Where to cut a group's chain (`links`, newest first) so it keeps what was
+ * issued since `cutoff`: the index of the first document to delete, `links.length`
+ * for none. Mirrors Staircase's `chainTrimStart`: the head and the newest
+ * commit point (the lowest-cursor document of the head's epoch) are kept
+ * whatever their age, and only an old contiguous end is cut. A mid-chain gap
+ * would end every later walk there, so a clock-skewed newer document below
+ * keeps everything above it; an undated document (issuedAt 0) is kept too.
+ */
+export function chainTrimStart(links: readonly ChainTrimLink[], cutoff: number): number {
+	if (links.length === 0) return 0;
+	const headEpoch = links[0]!.epoch;
+	let commitPoint = 0;
+	for (let index = 1; index < links.length; index += 1) {
+		const link = links[index]!;
+		if (link.epoch !== headEpoch) continue;
+		const current = links[commitPoint]!;
+		if (link.cursor < current.cursor || (link.cursor === current.cursor && index > commitPoint)) {
+			commitPoint = index;
+		}
+	}
+	let from = links.length;
+	while (from - 1 > commitPoint) {
+		const issuedAt = links[from - 1]!.issuedAt;
+		if (issuedAt <= 0 || issuedAt >= cutoff) break;
+		from -= 1;
+	}
+	return from;
 }
 
 /**

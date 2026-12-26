@@ -2677,9 +2677,11 @@ async function applyIncomingChatGroupMessages(
 		workingGroup.syncIssues = markDropIssuesRecovered(workingGroup.syncIssues);
 	}
 
-	// The ingest awaited network/decrypt work; a delete that won the race must
-	// not be undone by writing this group back (nor record issues/repairs for it).
-	if (!getChatGroup(group.id)) {
+	// The ingest awaited network/decrypt work; a delete (or a different group
+	// reusing the id after delete+rejoin) that won the race must not be undone by
+	// writing this group back, nor record issues/repairs for it.
+	const liveGroup = getChatGroup(group.id);
+	if (!liveGroup || liveGroup !== group) {
 		return { group, received: [], issues: [], poisoned: false };
 	}
 

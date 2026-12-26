@@ -185,13 +185,15 @@ describe('automatic-coverage retirement (per owner, device-local)', () => {
 		expect(isAutoCoverageRetired(OWNER_A, COORD_2)).toBe(true);
 	});
 
-	test('a live group on the coordinator blocks retirement (usage is the re-arm)', () => {
+	test('a live group blocks adopted-retraction retirement unless explicitly forced', () => {
 		markCoordinatorUsed(COORD_3);
 		listChatGroupsMock.mockReturnValue([{ coordinatorKey: COORD_3 }]);
 
 		retireAutoCoverage(OWNER_A, [COORD_3]);
-
 		expect(isAutoCoverageRetired(OWNER_A, COORD_3)).toBe(false);
+
+		retireAutoCoverage(OWNER_A, [COORD_3], { force: true });
+		expect(isAutoCoverageRetired(OWNER_A, COORD_3)).toBe(true);
 	});
 
 	test('a coordinator without a saved profile is never retired', () => {

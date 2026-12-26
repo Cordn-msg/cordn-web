@@ -685,13 +685,31 @@ export async function removeChatKeyPackage(
  * Retract the account's last-resort claim from one coordinator only ("Stop
  * publishing here"): keep the coordinator and its chats, drop the claim from
  * the local record, retire automatic coverage there, refresh the meta document
- * so linked devices converge, and ask the coordinator to remove the package
- * best-effort.
+ * so linked devices converge, and ask the coordinator to remove the package.
+ * Returns whether the coordinator confirmed removing what it still serves.
+ *
+ * Matches Staircase: a live group on the coordinator only allows this on a
+ * single-device account; with linked devices the page hides it because a
+ * sibling with a chat there would publish again.
  */
-export async function retractLastResortFromCoordinator(coordinatorKey: string): Promise<void> {
+export async function retractLastResortFromCoordinator(coordinatorKey: string): Promise<boolean> {
 	const ownerPubkey = normalizePubKey(getActivePubkey());
 	const normalizedCoordinator = normalizePubKey(coordinatorKey);
-	const refs = chatKeyPackagesStore.keyPackages
+	const linked = isMultiDeviceActive(ownerPubkey);
+	if (linked) {
+		const groups = await (await getChatStorage()).listGroups(ownerPubkey);
+		if (groups.some((group) => normalizePubKey(group.coordinatorKey) === normalizedCoordinator)) {
+			throw new Error(
+				'Stop publishing on this coordinator is not available while it has chats and multi-device is on.'
+			);
+		}
+	}
+	const localLastResortRefs = new Set(
+		chatKeyPackagesStore.keyPackages
+			.filter((entry) => normalizePubKey(entry.ownerPubkey) === ownerPubkey && entry.isLastResort)
+			.map((entry) => entry.keyPackageRef)
+	);
+	const markedRefs = chatKeyPackagesStore.keyPackages
 		.filter(
 			(entry) =>
 				normalizePubKey(entry.ownerPubkey) === ownerPubkey &&
@@ -699,29 +717,48 @@ export async function retractLastResortFromCoordinator(coordinatorKey: string): 
 				entry.publishedCoordinatorKeys.includes(normalizedCoordinator)
 		)
 		.map((entry) => entry.keyPackageRef);
-	retireAutoCoverage(ownerPubkey, [normalizedCoordinator]);
-	if (refs.length === 0) return;
-	await setKeyPackages(
-		chatKeyPackagesStore.keyPackages.map((entry) =>
-			normalizePubKey(entry.ownerPubkey) === ownerPubkey &&
-			entry.isLastResort &&
-			entry.publishedCoordinatorKeys.includes(normalizedCoordinator)
-				? {
-						...entry,
-						publishedCoordinatorKeys: entry.publishedCoordinatorKeys.filter(
-							(key) => key !== normalizedCoordinator
-						)
-					}
-				: entry
-		)
-	);
-	onMetaStateChange();
-	const account = requireActiveAccount('You must be logged in to manage key packages');
-	try {
-		await withCoordinatorClient(account, normalizedCoordinator, (client) =>
-			client.RemoveKeyPackages({ kp_refs: refs })
+	retireAutoCoverage(ownerPubkey, [normalizedCoordinator], { force: !linked });
+	if (markedRefs.length > 0) {
+		await setKeyPackages(
+			chatKeyPackagesStore.keyPackages.map((entry) =>
+				normalizePubKey(entry.ownerPubkey) === ownerPubkey &&
+				entry.isLastResort &&
+				entry.publishedCoordinatorKeys.includes(normalizedCoordinator)
+					? {
+							...entry,
+							publishedCoordinatorKeys: entry.publishedCoordinatorKeys.filter(
+								(key) => key !== normalizedCoordinator
+							)
+						}
+					: entry
+			)
 		);
+		onMetaStateChange();
+	}
+	const account = requireActiveAccount('You must be logged in to manage key packages');
+	let confirmed = true;
+	try {
+		// Ask what the coordinator actually serves, then remove only packages of
+		// ours this device holds — naming a stale ref makes kp_remove refuse the lot.
+		const available = await fetchCoordinatorAvailableKeyPackages(normalizedCoordinator, {
+			force: true,
+			search: [ownerPubkey]
+		});
+		const served = available
+			.filter(
+				(entry) =>
+					normalizePubKey(entry.pk) === ownerPubkey &&
+					entry.last_resort &&
+					localLastResortRefs.has(entry.kp_ref)
+			)
+			.map((entry) => entry.kp_ref);
+		if (served.length > 0) {
+			await withCoordinatorClient(account, normalizedCoordinator, (client) =>
+				client.RemoveKeyPackages({ kp_refs: served })
+			);
+		}
 	} catch (error) {
+		confirmed = false;
 		console.warn(
 			`[key-packages] stop publishing on ${getCoordinatorLabel(normalizedCoordinator)}: removal not confirmed`,
 			error instanceof Error ? error.message : error
@@ -730,6 +767,29 @@ export async function retractLastResortFromCoordinator(coordinatorKey: string): 
 	void queryClient.invalidateQueries({
 		queryKey: chatQueryKeys.coordinators(account.pubkey)
 	});
+	return confirmed;
+}
+
+/**
+ * Remove an orphaned (or stale older) remote last-resort and put our held
+ * canonical package in its place, or let ensure mint one when we hold none.
+ * Matches Staircase's KeyPackageSweep: deletion of a stray last-resort must not
+ * leave the account unreachable, and publishing the held canonical directly
+ * avoids trusting a stale local publish marker.
+ */
+export async function removeOrphanedLastResortPackage(
+	keyPackageRef: string,
+	coordinatorKey: string
+): Promise<EnsureLastResortResult | undefined> {
+	const ownerPubkey = normalizePubKey(getActivePubkey());
+	const normalizedCoordinator = normalizePubKey(coordinatorKey);
+	await removeChatKeyPackage(keyPackageRef, { coordinatorKey: normalizedCoordinator });
+	const canonical = pickLastResortRecord(ownerPubkey);
+	if (canonical) {
+		await publishChatKeyPackage(canonical.keyPackageRef, normalizedCoordinator);
+		return undefined;
+	}
+	return ensureLastResortPublished(normalizedCoordinator);
 }
 
 let lastReconciledOwnerPubkey = '';
@@ -1322,8 +1382,9 @@ function reachabilityFingerprint(ownerPubkey: string): string {
  * serves for us, then (unless opted out) publish the local last-resort where it
  * is missing — the staircase KeyPackageReconciler model, last-resort only (it
  * is the one package the meta document replicates, so every device can process
- * a Welcome against it). Never takes over a foreign last-resort and never
- * mints over a fleet-owned identity. Writes the callout's
+ * a Welcome against it). A foreign last-resort is only taken over by a fresh
+ * install that is invitable nowhere after a 24-hour grace; otherwise never
+ * minted over a fleet-owned identity. Writes the callout's
  * {@link reachabilityStore} summary from what was verified: a failed publish or
  * an opted-out run leaves the coordinator listed as uncovered.
  */
@@ -1345,8 +1406,9 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 	// Auto-coverage targets only: coordinators retired by an adopted retraction
 	// (fleet-wide purge) stay out of the automatic pass — explicit per-
 	// coordinator actions still reach them through ensureLastResortPublished.
-	const coordinatorKeys = dedupeStrings(listKnownCoordinatorKeys().map(normalizePubKey)).filter(
-		(key) => !isAutoCoverageRetired(ownerPubkey, key)
+	const allCoordinatorKeys = dedupeStrings(listKnownCoordinatorKeys().map(normalizePubKey));
+	const retiredCoordinatorKeys = new Set(
+		allCoordinatorKeys.filter((key) => isAutoCoverageRetired(ownerPubkey, key))
 	);
 	// Sweep dedupe stamp: the heartbeat sweep skips while this holds — a
 	// changed account or coordinator set (a group's coordinator, an added one)
@@ -1358,7 +1420,7 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 	// Parallel observation: one offline coordinator must not stall the rest
 	// (same as reconcilePublishedKeyPackagesForActiveAccount).
 	const observations = await Promise.all(
-		coordinatorKeys.map(async (coordinatorKey) => {
+		allCoordinatorKeys.map(async (coordinatorKey) => {
 			try {
 				const entries = await queryClient.fetchQuery({
 					queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, coordinatorKey, [ownerPubkey]),
@@ -1368,6 +1430,7 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 				});
 				return {
 					coordinatorKey,
+					entries,
 					summary: summarizeCoordinatorReachability({ entries, ownerPubkey, heldRefs })
 				};
 			} catch (error) {
@@ -1376,9 +1439,40 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 					`[key-packages] maintain: ${getCoordinatorLabel(coordinatorKey)} unreachable, skipping`,
 					error instanceof Error ? error.message : error
 				);
-				return { coordinatorKey, summary: undefined };
+				return { coordinatorKey, entries: undefined, summary: undefined };
 			}
 		})
+	);
+	// Retired coordinators are never published to or healed, but a package of
+	// ours a coordinator still serves after Stop publishing is asked for again.
+	await Promise.all(
+		observations
+			.filter(({ coordinatorKey }) => retiredCoordinatorKeys.has(coordinatorKey))
+			.map(async ({ coordinatorKey, entries }) => {
+				if (!entries) return;
+				const served = entries
+					.filter(
+						(entry) =>
+							normalizePubKey(entry.pk) === ownerPubkey &&
+							entry.last_resort &&
+							heldRefs.has(entry.kp_ref)
+					)
+					.map((entry) => entry.kp_ref);
+				if (served.length === 0) return;
+				try {
+					await withCoordinatorClient(manager.getActive()!, coordinatorKey, (client) =>
+						client.RemoveKeyPackages({ kp_refs: served })
+					);
+				} catch (error) {
+					console.warn(
+						`[key-packages] maintain: retired ${getCoordinatorLabel(coordinatorKey)} still serves our last-resort`,
+						error instanceof Error ? error.message : error
+					);
+				}
+			})
+	);
+	const activeObservations = observations.filter(
+		({ coordinatorKey }) => !retiredCoordinatorKeys.has(coordinatorKey)
 	);
 
 	// Mint gate: a served last-resort we do not hold means the fleet owns a
@@ -1387,7 +1481,7 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 	// resolves those; this pass only publishes material we already hold.
 	const now = Date.now();
 	const seen = loadForeignSeen()[ownerPubkey] ?? {};
-	for (const { coordinatorKey, summary } of observations) {
+	for (const { coordinatorKey, summary } of activeObservations) {
 		if (!summary) continue;
 		if (summary.lastResort && !summary.lastResort.held) {
 			const current = seen[coordinatorKey];
@@ -1401,7 +1495,7 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 	loadForeignSeen()[ownerPubkey] = seen;
 	saveForeignSeen();
 
-	const foreignObserved = observations.some(
+	const foreignObserved = activeObservations.some(
 		(observation) => observation.summary?.lastResort && !observation.summary.lastResort.held
 	);
 	const groups = await (await getChatStorage()).listGroups(ownerPubkey);
@@ -1413,14 +1507,14 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 		!localKeyPackages.some(
 			(entry) => entry.isLastResort && entry.publishedCoordinatorKeys.length > 0
 		) &&
-		observations.some(({ coordinatorKey, summary }) => {
+		activeObservations.some(({ coordinatorKey, summary }) => {
 			if (!summary?.lastResort || summary.lastResort.held) return false;
 			const first = seen[coordinatorKey];
 			return first?.ref === summary.lastResort.ref && now - first.at >= FOREIGN_ADOPTION_GRACE_MS;
 		});
 	let adoptedOne = false;
 	const stillUncovered = await Promise.all(
-		observations.map(async ({ coordinatorKey, summary }) => {
+		activeObservations.map(async ({ coordinatorKey, summary }) => {
 			if (!summary) return undefined; // unverifiable: neither a trigger nor a target
 			const uncovered = !summary.reachable;
 			// Observe-only (opted out): report, never write — the paths below

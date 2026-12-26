@@ -1070,16 +1070,10 @@ describe('importChatGroups()', () => {
 });
 
 describe('delete during in-flight ingestion', () => {
-	test('an ingest batch finishing after delete does not resurrect the group', async () => {
-		const {
-			chatGroupsStore,
-			deleteChatGroup,
-			ensureGroupsLoaded,
-			ingestIncomingChatGroupMessages
-		} = await import('./chatGroups.svelte');
+	async function setupRace(groupId: string) {
+		const mod = await import('./chatGroups.svelte');
 		const sessions = await import('$lib/services/chatGroupSessions.svelte');
-		await ensureGroupsLoaded();
-		const groupId = 'delete-race';
+		await mod.ensureGroupsLoaded();
 		const group = {
 			id: groupId,
 			ownerPubkey: 'aa'.repeat(32),
@@ -1127,18 +1121,54 @@ describe('delete during in-flight ingestion', () => {
 							} as never);
 					})
 			);
-		chatGroupsStore.groups = [group as StoredChatGroup];
+		mod.chatGroupsStore.groups = [group as StoredChatGroup];
 		getCoordinatorClientMock.mockReturnValue({});
-
-		const pending = ingestIncomingChatGroupMessages(groupId, [
+		const pending = mod.ingestIncomingChatGroupMessages(groupId, [
 			{ cursor: 1, createdAt: 1, opaqueMessageBase64: 'echo' }
 		]);
 		await vi.waitFor(() => expect(release).toBeTypeOf('function'));
-		deleteChatGroup(groupId);
+		return { ...mod, pending, release, group: group as StoredChatGroup };
+	}
+
+	test('an ingest batch finishing after delete does not resurrect the group', async () => {
+		const { chatGroupsStore, deleteChatGroup, pending, release } = await setupRace('delete-race');
+		deleteChatGroup('delete-race');
 		release();
 		await pending;
 
-		expect(chatGroupsStore.groups.find((candidate) => candidate.id === groupId)).toBeUndefined();
+		expect(
+			chatGroupsStore.groups.find((candidate) => candidate.id === 'delete-race')
+		).toBeUndefined();
+	});
+
+	test('an ingest batch cannot overwrite a group recreated with the same id', async () => {
+		const { chatGroupsStore, deleteChatGroup, persistGroup, pending, release } =
+			await setupRace('delete-rejoin-race');
+		deleteChatGroup('delete-rejoin-race');
+		const replacement = {
+			id: 'delete-rejoin-race',
+			ownerPubkey: 'aa'.repeat(32),
+			coordinatorKey: 'ee'.repeat(32),
+			createdAt: 2,
+			stateBase64: 'AQ==',
+			lastCursor: 9,
+			fetchCursor: 9,
+			messages: [],
+			syncIssues: [],
+			snapshots: [],
+			joinEpoch: 0n,
+			metadata: { name: 'new copy' }
+		};
+		persistGroup(replacement);
+		release();
+		await pending;
+
+		const current = chatGroupsStore.groups.find(
+			(candidate) => candidate.id === 'delete-rejoin-race'
+		);
+		expect(current?.stateBase64).toBe('AQ==');
+		expect(current?.metadata?.name).toBe('new copy');
+		deleteChatGroup('delete-rejoin-race');
 	});
 });
 

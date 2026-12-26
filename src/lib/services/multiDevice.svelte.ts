@@ -87,7 +87,8 @@ import {
 	isNewerTipEvent,
 	nextTipCreatedAt,
 	nextPullRetryDelayMs,
-	retentionReapDue,
+	chainTrimStart,
+	CHAIN_RETENTION_MS,
 	shouldReconcileGroupDocument,
 	type UnresolvedDocumentPull,
 	type Nip44Seal,
@@ -103,6 +104,7 @@ import {
 	type ForkBranchRank,
 	type ChainFingerprint,
 	type ChainStep,
+	type ChainTrimLink,
 	type TipGroupPointer,
 	type TipPointer
 } from '$lib/services/multiDevice';
@@ -337,16 +339,10 @@ export interface MultiDeviceOwnerConfig {
 	 */
 	carriedTombstones?: Tombstone[];
 	/**
-	 * Superseded document addresses awaiting Blossom deletion (spec §12 GC).
-	 * Kept for 30 days so a device offline across several publishes can still
-	 * walk history; `pendingReapAt` records when each was superseded, and
-	 * `reapAttempts` bounds retries of deletes a server refused.
+	 * Superseded meta document address awaiting Blossom deletion (spec §12 GC),
+	 * drained at the start of the next publish after a one-publish grace window.
 	 */
 	pendingReap?: string[];
-	pendingReapAt?: Record<string, number>;
-	reapAttempts?: Record<string, number>;
-	/** Last daily retention sweep, so the tip poll does it at most once a day. */
-	lastReapSweepAt?: number;
 	/**
 	 * Content hash of the meta view the device believes is currently on the tip
 	 * (`metaViewHash` of `lastResortKeyPackage` + the composed `removed` set),
@@ -469,8 +465,7 @@ function createFreshConfig(
 		dekPrivateKey: bytesToHex(generateSecretKey()),
 		relays,
 		blossomServers,
-		pendingReap: [],
-		pendingReapAt: {}
+		pendingReap: []
 	};
 }
 
@@ -530,6 +525,7 @@ export function clearMultiDeviceConfig(ownerPubkey: string): void {
 	delete all[normalizePubKey(ownerPubkey)];
 	delete multiDeviceActivity[normalizePubKey(ownerPubkey)];
 	writeAllConfigs(all);
+	clearReapState(ownerPubkey);
 	notifyDocSyncRoutesChanged();
 }
 
@@ -574,6 +570,7 @@ export async function rotateMultiDeviceKey(
 		relays ?? existing?.relays,
 		blossomServers ?? existing?.blossomServers
 	);
+	clearReapState(account.pubkey);
 	saveConfig(fresh);
 	notifyDocSyncRoutesChanged();
 	// Spec §11: rotation = mint a fresh ephemeral keypair + `d`, publish a new
@@ -739,82 +736,271 @@ function makeBlossomStore(signer: BlossomSigner, servers: string[]): BlobStore {
 	};
 }
 
-const REAP_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const REAP_RETRY_DELAY_MS = 24 * 60 * 60 * 1000;
-const REAP_MAX_ATTEMPTS = 3;
+const REAP_MAX_ATTEMPTS = 8;
+const CHAIN_TRIM_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const REAP_STATE_STORAGE_KEY = 'cordn.multiDeviceReap';
 
-function queueRetentionReaps(
-	config: MultiDeviceOwnerConfig,
-	addresses: string[],
-	now: number
+interface ReapRetryEntry {
+	address: string;
+	server: string;
+	attempts: number;
+}
+
+interface OwnerReapState {
+	retry: ReapRetryEntry[];
+	chainTrimmedAt: Record<string, number>;
+}
+
+let reapStatesCache: Record<string, OwnerReapState> | null = null;
+
+function loadReapStates(): Record<string, OwnerReapState> {
+	if (!reapStatesCache) {
+		reapStatesCache = {};
+		if (browser) {
+			try {
+				reapStatesCache = JSON.parse(
+					localStorage.getItem(REAP_STATE_STORAGE_KEY) ?? '{}'
+				) as Record<string, OwnerReapState>;
+			} catch {
+				/* corrupted → start clean */
+			}
+		}
+	}
+	return reapStatesCache;
+}
+
+function saveReapStates(): void {
+	if (!browser || !reapStatesCache) return;
+	try {
+		localStorage.setItem(REAP_STATE_STORAGE_KEY, JSON.stringify(reapStatesCache));
+	} catch {
+		/* storage blocked: best-effort hygiene state */
+	}
+}
+
+function getOwnerReapState(ownerPubkey: string): OwnerReapState {
+	const owner = normalizePubKey(ownerPubkey);
+	const states = loadReapStates();
+	return (states[owner] ??= { retry: [], chainTrimmedAt: {} });
+}
+
+function clearReapState(ownerPubkey: string): void {
+	const owner = normalizePubKey(ownerPubkey);
+	const states = loadReapStates();
+	if (states[owner]) {
+		delete states[owner];
+		saveReapStates();
+	}
+}
+
+function reapEntryKey(entry: { address: string; server: string }): string {
+	return `${entry.address}|${entry.server}`;
+}
+
+/**
+ * Persist refused deletes per (address, server) for retry on later publishes,
+ * up to REAP_MAX_ATTEMPTS total. Kept apart from the main config so a long
+ * publish's saveConfig snapshot cannot overwrite background reaper updates.
+ */
+function recordReapFailures(
+	ownerPubkey: string,
+	dTag: string,
+	failures: Array<{ address: string; server: string }>
 ): void {
-	const next = new Set(config.pendingReap ?? []);
-	const queuedAt = { ...(config.pendingReapAt ?? {}) };
-	for (const address of addresses) {
-		if (!address) continue;
-		next.add(address);
-		queuedAt[address] ??= now;
-	}
-	config.pendingReap = [...next];
-	config.pendingReapAt = queuedAt;
-}
-
-async function reapDueAndRecordFailures(
-	config: MultiDeviceOwnerConfig,
-	addresses: string[],
-	now: number
-): Promise<void> {
-	if (addresses.length === 0) return;
-	const failures = await reapAddresses(addresses, config.blossomServers, ephemeralSigner(config));
-	const failed = new Set(failures.map((failure) => failure.address));
-	const latest = getMultiDeviceConfig(config.ownerPubkey);
-	if (!latest) return;
-	const attempts = { ...(latest.reapAttempts ?? {}) };
-	const queuedAt = { ...(latest.pendingReapAt ?? {}) };
-	const pending = new Set(latest.pendingReap ?? []);
-	const retry: string[] = [];
-	for (const address of addresses) {
-		if (!failed.has(address)) {
-			delete attempts[address];
+	if (failures.length === 0) return;
+	const current = getMultiDeviceConfig(ownerPubkey);
+	if (!current || current.dTag !== dTag) return;
+	const state = getOwnerReapState(ownerPubkey);
+	const byKey = new Map(state.retry.map((entry) => [reapEntryKey(entry), entry]));
+	let dropped = 0;
+	for (const failure of failures) {
+		const key = reapEntryKey(failure);
+		const existing = byKey.get(key);
+		const attempts = (existing?.attempts ?? 0) + 1;
+		if (attempts >= REAP_MAX_ATTEMPTS) {
+			byKey.delete(key);
+			dropped += 1;
 			continue;
 		}
-		const count = (attempts[address] ?? 0) + 1;
-		if (count >= REAP_MAX_ATTEMPTS) {
-			delete attempts[address];
-			continue;
-		}
-		attempts[address] = count;
-		pending.add(address);
-		queuedAt[address] = now + REAP_RETRY_DELAY_MS;
-		retry.push(address);
+		byKey.set(key, { address: failure.address, server: failure.server, attempts });
 	}
-	latest.pendingReap = [...pending];
-	latest.pendingReapAt = queuedAt;
-	latest.reapAttempts = attempts;
-	saveConfig(latest);
+	state.retry = [...byKey.values()];
+	saveReapStates();
+	if (dropped > 0) {
+		console.warn(`[multi-device] gave up deleting ${dropped} old sync document copy(ies)`);
+	}
 }
 
-async function drainDueRetentionReaps(
-	config: MultiDeviceOwnerConfig,
-	now: number,
-	force = false
-): Promise<void> {
-	const pending = config.pendingReap ?? [];
-	if (pending.length === 0) return;
-	const queuedAt = { ...(config.pendingReapAt ?? {}) };
-	for (const address of pending) queuedAt[address] ??= now;
-	const due = force ? [...pending] : retentionReapDue(pending, queuedAt, now);
-	config.pendingReapAt = queuedAt;
-	if (due.length === 0) {
-		saveConfig(config);
-		return;
+const ownerReapChains = new Map<string, Promise<void>>();
+
+function scheduleOwnerReap(ownerPubkey: string, task: () => Promise<void>): void {
+	const owner = normalizePubKey(ownerPubkey);
+	const next = (ownerReapChains.get(owner) ?? Promise.resolve())
+		.catch(() => undefined)
+		.then(task)
+		.catch((error) => dbg('reaper task failed', error));
+	ownerReapChains.set(owner, next);
+	void next.finally(() => {
+		if (ownerReapChains.get(owner) === next) ownerReapChains.delete(owner);
+	});
+}
+
+async function deleteOneBlob(
+	server: string,
+	address: string,
+	signer: BlossomSigner
+): Promise<boolean> {
+	try {
+		const result = await deleteBlob({ serverUrl: server, sha256Hex: address, signer });
+		return result.ok;
+	} catch {
+		return false;
 	}
-	const dueSet = new Set(due);
-	config.pendingReap = pending.filter((address) => !dueSet.has(address));
-	for (const address of due) delete queuedAt[address];
-	config.pendingReapAt = queuedAt;
-	saveConfig(config);
-	await reapDueAndRecordFailures(config, due, now);
+}
+
+async function retryQueuedReaps(
+	ownerPubkey: string,
+	dTag: string,
+	signer: BlossomSigner
+): Promise<void> {
+	const initial = getOwnerReapState(ownerPubkey);
+	if (initial.retry.length === 0) return;
+	const snapshot = [...initial.retry];
+	const results = await Promise.all(
+		snapshot.map(async (entry) => ({
+			entry,
+			ok: await deleteOneBlob(entry.server, entry.address, signer)
+		}))
+	);
+	const current = getMultiDeviceConfig(ownerPubkey);
+	if (!current || current.dTag !== dTag) return;
+	const state = getOwnerReapState(ownerPubkey);
+	const byKey = new Map(state.retry.map((entry) => [reapEntryKey(entry), entry]));
+	let dropped = 0;
+	for (const { entry, ok } of results) {
+		const key = reapEntryKey(entry);
+		const existing = byKey.get(key);
+		if (!existing) continue;
+		if (ok) {
+			byKey.delete(key);
+			continue;
+		}
+		const attempts = existing.attempts + 1;
+		if (attempts >= REAP_MAX_ATTEMPTS) {
+			byKey.delete(key);
+			dropped += 1;
+		} else {
+			byKey.set(key, { ...existing, attempts });
+		}
+	}
+	state.retry = [...byKey.values()];
+	saveReapStates();
+	if (dropped > 0) {
+		console.warn(`[multi-device] gave up deleting ${dropped} old sync document copy(ies)`);
+	}
+}
+
+async function walkRetentionChain(
+	config: MultiDeviceOwnerConfig,
+	pointer: TipPointer,
+	head: TipGroupPointer
+): Promise<ChainTrimLink[]> {
+	const dek = getDekSeal(config);
+	if (!dek) return [];
+	const links: ChainTrimLink[] = [];
+	let address: string | undefined = head.address;
+	for (let hop = 0; hop < 1000 && address; hop += 1) {
+		let doc;
+		try {
+			doc = await pullDocument({
+				address,
+				store: makeReadStore(readServers(pointer, config)),
+				addressToUrl: (value) => urlFromTip(value, pointer),
+				seal: dek.seal,
+				dekPubkey: dek.dekPubkey
+			});
+		} catch (error) {
+			dbg('chain trim walk stopped at unreadable document', {
+				gid: head.gid.slice(0, 8),
+				address: address.slice(0, 12),
+				error: errorMessage(error)
+			});
+			break;
+		}
+		if (doc.type !== 'group' || doc.gid !== head.gid) break;
+		const epoch = groupEpoch(doc);
+		if (epoch === undefined) break;
+		links.push({ address, issuedAt: doc.issuedAt, epoch, cursor: doc.cursor });
+		address = doc.prev;
+	}
+	return links;
+}
+
+/**
+ * Trim due live groups' Blossom chains (§12), matching Staircase: at most once
+ * a day per group, walk the whole chain and delete only the old contiguous end
+ * issued more than 30 days ago, keeping the head and newest commit point.
+ */
+function scheduleChainTrim(config: MultiDeviceOwnerConfig, pointer: TipPointer): void {
+	const owner = config.ownerPubkey;
+	const dTag = config.dTag;
+	const now = Date.now();
+	const state = getOwnerReapState(owner);
+	const due = pointer.groups.filter(
+		(group) => now - (state.chainTrimmedAt[group.gid] ?? 0) >= CHAIN_TRIM_INTERVAL_MS
+	);
+	if (due.length === 0) return;
+	scheduleOwnerReap(owner, async () => {
+		const current = getMultiDeviceConfig(owner);
+		if (!current || current.dTag !== dTag) return;
+		const dueNow = pointer.groups.filter(
+			(group) =>
+				Date.now() - (getOwnerReapState(owner).chainTrimmedAt[group.gid] ?? 0) >=
+				CHAIN_TRIM_INTERVAL_MS
+		);
+		if (dueNow.length === 0) return;
+		const signer = ephemeralSigner(current);
+		let deleted = 0;
+		let groups = 0;
+		for (const group of dueNow) {
+			let links: ChainTrimLink[] = [];
+			try {
+				links = await walkRetentionChain(current, pointer, group);
+			} catch (error) {
+				dbg('chain trim walk failed', {
+					gid: group.gid.slice(0, 8),
+					error: errorMessage(error)
+				});
+			}
+			const from = chainTrimStart(links, Date.now() - CHAIN_RETENTION_MS);
+			if (from < links.length) {
+				const doomed = links
+					.slice(from)
+					.map((link) => link.address)
+					.reverse();
+				const failures = await reapAddresses(doomed, readServers(pointer, current), signer);
+				recordReapFailures(owner, dTag, failures);
+				deleted += doomed.length;
+				groups += 1;
+			}
+			const latest = getMultiDeviceConfig(owner);
+			if (!latest || latest.dTag !== dTag) return;
+			const latestState = getOwnerReapState(owner);
+			latestState.chainTrimmedAt[group.gid] = Date.now();
+			const liveGids = new Set(
+				(latest.lastSeenTip?.groups ?? pointer.groups).map((entry) => entry.gid)
+			);
+			for (const gid of Object.keys(latestState.chainTrimmedAt)) {
+				if (!liveGids.has(gid)) delete latestState.chainTrimmedAt[gid];
+			}
+			saveReapStates();
+		}
+		if (deleted > 0) {
+			console.info(
+				`[multi-device] deleted ${deleted} sync document(s) older than ${CHAIN_RETENTION_MS / (24 * 60 * 60 * 1000)} days from ${groups} chat(s)`
+			);
+		}
+	});
 }
 
 /**
@@ -884,11 +1070,12 @@ async function reapGroupChain(params: {
 		});
 	}
 	// Head unioned explicitly: covers the epoch-0 doc and the throw-before-any-step case.
-	await reapAddresses(
+	const failures = await reapAddresses(
 		[params.headAddress, ...chain.map((s) => s.address)],
 		params.config.blossomServers,
 		ephemeralSigner(params.config)
 	);
+	recordReapFailures(params.config.ownerPubkey, params.config.dTag, failures);
 }
 
 /**
@@ -933,7 +1120,14 @@ async function reapAllReachable(config: MultiDeviceOwnerConfig): Promise<void> {
 		}
 	}
 	targets.push(...(config.pendingReap ?? []));
-	await reapAddresses(targets, config.blossomServers, ephemeralSigner(config));
+	const signer = ephemeralSigner(config);
+	await reapAddresses(targets, config.blossomServers, signer);
+	const queuedRetries = getOwnerReapState(config.ownerPubkey).retry;
+	if (queuedRetries.length > 0) {
+		await Promise.allSettled(
+			queuedRetries.map((entry) => deleteOneBlob(entry.server, entry.address, signer))
+		);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1832,9 +2026,23 @@ async function publish(
 		return true;
 	}
 
-	// §12 GC: delete addresses whose 30-day retention window has passed. Kept
-	// fire-and-forget so history cleanup never blocks a push.
-	void drainDueRetentionReaps(config, Date.now());
+	// §12 GC: drain the one-publish meta reap queue and refused deletes, then
+	// trim due group chains after the tip lands. Fire-and-forget; never blocks.
+	const pendingMetaReap = [...(config.pendingReap ?? [])];
+	if (pendingMetaReap.length > 0) config.pendingReap = [];
+	const reapOwner = config.ownerPubkey;
+	const reapDTag = config.dTag;
+	const reapServers = [...config.blossomServers];
+	scheduleOwnerReap(reapOwner, async () => {
+		const current = getMultiDeviceConfig(reapOwner);
+		if (!current || current.dTag !== reapDTag) return;
+		const signer = ephemeralSigner(current);
+		await retryQueuedReaps(reapOwner, reapDTag, signer);
+		if (pendingMetaReap.length > 0) {
+			const failures = await reapAddresses(pendingMetaReap, reapServers, signer);
+			recordReapFailures(reapOwner, reapDTag, failures);
+		}
+	});
 
 	// §10.5 reconcile-before-push: full document set, delta-gated by lastSeenTip.
 	const { counts } = await applyTip(pointer, { dekSeal, dekPubkey, config });
@@ -1885,7 +2093,6 @@ async function publish(
 	let resealDone = 0;
 	const resealed: TipGroupPointer[] = [];
 	const sealedEpochs: Record<string, string> = {};
-	const retentionQueuedAt = Date.now();
 	try {
 		const results = await Promise.all(
 			gidsToReseal.map(async (gid): Promise<TipGroupPointer | null> => {
@@ -1982,18 +2189,6 @@ async function publish(
 		}
 	}
 
-	// §12 GC retention: addresses this publish supersedes join the 30-day queue
-	// only once the tip rewrite below has actually landed; the new head stays live.
-	const supersededGroupAddresses = pointer.groups
-		.filter(
-			(oldGroup) =>
-				!tombstonedGids.has(oldGroup.gid) &&
-				resealed.some(
-					(newGroup) => newGroup.gid === oldGroup.gid && newGroup.address !== oldGroup.address
-				)
-		)
-		.map((oldGroup) => oldGroup.address);
-
 	// Fork-MR scenario F: the tip is last-writer-wins. Re-read it right before
 	// the push — if a peer moved it since our reconcile, our inventory would
 	// silently overwrite their change. Restart on the fresh tip instead
@@ -2067,12 +2262,9 @@ async function publish(
 		getMultiDeviceConfig(config.ownerPubkey)?.dTag !== config.dTag
 	)
 		return true;
-	// The push landed: only now queue the addresses it superseded (a failed or
-	// deferred publish may still leave the old head live).
-	if (supersededGroupAddresses.length > 0) {
-		queueRetentionReaps(config, supersededGroupAddresses, retentionQueuedAt);
-		saveConfig(config);
-	}
+	// The push landed: trim due group chains (§12). A failed or deferred
+	// publish returned above and never reaches this.
+	scheduleChainTrim(config, { groups, metaAddress, servers: config.blossomServers });
 	// The push landed: the next failure starts the backoff ladder fresh.
 	retryDelayMs = 2_000;
 	// Record sealed epochs ONLY now — after the tip rewrite landed on relays. A
@@ -2105,9 +2297,6 @@ async function publish(
 		config.carriedTombstones = next.carriedTombstones;
 		config.pendingTombstones = next.pendingTombstones;
 		config.pendingReap = next.pendingReap;
-		const queuedAt = { ...(config.pendingReapAt ?? {}) };
-		for (const address of next.pendingReap) queuedAt[address] ??= retentionQueuedAt;
-		config.pendingReapAt = queuedAt;
 		// Record the content hash of the meta view we just pushed, so the read path's
 		// divergence diff (handleTipEvent) can tell a subsequent read that the local
 		// meta view matches the tip and needs no `resealMeta` push. Computed from
@@ -2328,11 +2517,6 @@ function startTipSubscription(): void {
 			const current = getMultiDeviceConfig(config.ownerPubkey);
 			const account = manager.getActive();
 			if (!current || current.dTag !== config.dTag || !account) return;
-			if (Date.now() - (current.lastReapSweepAt ?? 0) >= REAP_SWEEP_INTERVAL_MS) {
-				current.lastReapSweepAt = Date.now();
-				saveConfig(current);
-				void drainDueRetentionReaps(current, Date.now());
-			}
 			try {
 				const tip = await fetchLatestTipEvent(current);
 				if (tip) await handleTipEvent(tip, normalizePubKey(account.pubkey));
