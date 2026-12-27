@@ -278,4 +278,24 @@ describe('checkChatGroupMessagesAction()', () => {
 			expect.any(Object)
 		);
 	});
+
+	test('reports failed saved states when nothing was recovered', async () => {
+		const { checkChatGroupMessagesAction } = await import('./chatUiActions.svelte');
+		toastInfo.mockClear();
+		vi.mocked(runChatGroupCatchUpCheck).mockResolvedValueOnce({
+			checked: 0,
+			recovered: 0,
+			snapshots: 2,
+			failedSnapshots: 2,
+			fromCursor: 10
+		});
+
+		await checkChatGroupMessagesAction('repair-gid');
+
+		expect(toastInfo).toHaveBeenCalledTimes(1);
+		expect(toastInfo).toHaveBeenCalledWith(
+			'Some saved states could not be checked',
+			expect.any(Object)
+		);
+	});
 });
