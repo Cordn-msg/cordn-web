@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { getChatStorage, type StoredChatGroupData } from '$lib/storage/chatStorage';
+import {
+	dedupeSyncIssues,
+	getChatStorage,
+	type StoredChatGroupData
+} from '$lib/storage/chatStorage';
 import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
 
 function makeMessage(cursor: number): StoredChatMessage {
@@ -30,6 +34,21 @@ function makeGroup(id: string, cursors: number[]): StoredChatGroupData {
 }
 
 const cursorsOf = (messages: StoredChatMessage[]) => messages.map((message) => message.cursor);
+
+describe('dedupeSyncIssues', () => {
+	it('keeps the newest issue per cursor and sorts by cursor', () => {
+		const deduped = dedupeSyncIssues([
+			{ cursor: 10, createdAt: 2, detail: 'newer at 10', recovered: true },
+			{ cursor: 5, createdAt: 3, detail: 'only at 5' },
+			{ cursor: 10, createdAt: 1, detail: 'older at 10' }
+		]);
+
+		expect(deduped).toEqual([
+			{ cursor: 5, createdAt: 3, detail: 'only at 5' },
+			{ cursor: 10, createdAt: 2, detail: 'newer at 10', recovered: true }
+		]);
+	});
+});
 
 describe('message ledger rows', () => {
 	it('round-trips rows and clears them with the group', async () => {

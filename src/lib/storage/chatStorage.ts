@@ -297,6 +297,17 @@ function cloneIssue(issue: StoredChatSyncIssue): StoredChatSyncIssue {
 	return { ...issue };
 }
 
+/** One issue per cursor (info page keys rows by cursor): newest createdAt wins,
+ *  ties to the later entry, sorted by cursor. */
+export function dedupeSyncIssues<T extends StoredChatSyncIssue>(issues: T[]): T[] {
+	const byCursor = new Map<number, T>();
+	for (const issue of issues) {
+		const existing = byCursor.get(issue.cursor);
+		if (!existing || issue.createdAt >= existing.createdAt) byCursor.set(issue.cursor, issue);
+	}
+	return [...byCursor.values()].sort((a, b) => a.cursor - b.cursor);
+}
+
 function cloneMessageRecord(message: StoredChatMessageRecord): StoredChatMessageRecord {
 	return {
 		...cloneMessage(message),
@@ -385,13 +396,12 @@ function materializeGroupData(params: {
 				return cloneMessage(message);
 			})
 			.sort((a, b) => a.cursor - b.cursor),
-		syncIssues: params.syncIssues
-			.filter((issue) => issue.groupId === params.group.id)
-			.map(({ groupId, ...issue }) => {
-				void groupId;
-				return cloneIssue(issue);
-			})
-			.sort((a, b) => a.cursor - b.cursor),
+		syncIssues: dedupeSyncIssues(
+			params.syncIssues.filter((issue) => issue.groupId === params.group.id)
+		).map(({ groupId, ...issue }) => {
+			void groupId;
+			return cloneIssue(issue);
+		}),
 		snapshots: params.group.snapshots?.map(cloneSnapshot)
 	};
 }

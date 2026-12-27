@@ -473,7 +473,7 @@
 								<p class="mt-2 text-xs">
 									Checked {catchUpResult.checked}
 									{catchUpResult.checked === 1 ? 'message' : 'messages'} from cursor
-									{catchUpResult.fromCursor}: nothing this device can open is missing.
+									{catchUpResult.fromCursor}: nothing these saved states can recover is missing.
 								</p>
 							{/if}
 						{/if}
@@ -502,18 +502,24 @@
 								{/if}
 							</Button>
 						</div>
-						{#if catchUpResult && chatGroupInfoActionsStore.catchUpGroupId === group.id}
-							<p class="text-muted-foreground">
-								{#if catchUpResult.recovered > 0}
+						{#if catchUpResult}
+							{#if catchUpResult.recovered > 0}
+								<p class="text-muted-foreground">
 									Recovered {catchUpResult.recovered}
 									{catchUpResult.recovered === 1 ? 'message' : 'messages'} from saved states; current
 									state unchanged.
-								{:else}
+								</p>
+							{:else if catchUpResult.failedSnapshots > 0}
+								<p class="text-destructive">
+									Could not check {catchUpResult.failedSnapshots} of {catchUpResult.snapshots} saved states.
+								</p>
+							{:else}
+								<p class="text-muted-foreground">
 									Checked {catchUpResult.checked}
 									{catchUpResult.checked === 1 ? 'message' : 'messages'}: nothing these saved states
 									can recover is missing.
-								{/if}
-							</p>
+								</p>
+							{/if}
 						{:else if chatGroupInfoActionsStore.error && chatGroupInfoActionsStore.catchUpGroupId === group.id}
 							<p class="text-destructive">{chatGroupInfoActionsStore.error}</p>
 						{/if}
@@ -1081,7 +1087,8 @@
 										<Card.Description>
 											{issueCount}
 											{issueCount === 1 ? 'message' : 'messages'} could not be processed during catch-up.
-											Flushing removes them from this view only.
+											Flushing clears these local records without recovering messages and can dismiss
+											the missing-message notice.
 										</Card.Description>
 									</Card.Header>
 									<Card.Content class="space-y-4">
