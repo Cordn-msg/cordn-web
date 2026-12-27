@@ -22,6 +22,7 @@ import { nip19 } from 'nostr-tools';
 import type { NostrEvent } from 'nostr-tools';
 
 import { manager } from '$lib/services/accountManager.svelte';
+import { fetchGroupMessagesPages } from '$lib/services/coordinatorPagination';
 import { relayPool, requestCompletion } from '$lib/services/relay-pool';
 import { eventStore } from '$lib/services/eventStore';
 import { mapEventsToStore } from 'applesauce-core/observable';
@@ -40,6 +41,7 @@ import {
 	replaceGroup,
 	deleteChatGroup,
 	decodeStoredGroupState,
+	ingestIncomingChatGroupMessages,
 	runGroupOperation,
 	type StoredChatGroup
 } from '$lib/services/chatGroups.svelte';
@@ -87,6 +89,8 @@ import {
 	isNewerTipEvent,
 	nextTipCreatedAt,
 	nextPullRetryDelayMs,
+	chainTrimStart,
+	CHAIN_RETENTION_MS,
 	shouldReconcileGroupDocument,
 	type UnresolvedDocumentPull,
 	type Nip44Seal,
@@ -102,6 +106,7 @@ import {
 	type ForkBranchRank,
 	type ChainFingerprint,
 	type ChainStep,
+	type ChainTrimLink,
 	type TipGroupPointer,
 	type TipPointer
 } from '$lib/services/multiDevice';
@@ -336,10 +341,8 @@ export interface MultiDeviceOwnerConfig {
 	 */
 	carriedTombstones?: Tombstone[];
 	/**
-	 * Superseded document addresses awaiting Blossom deletion (spec §12 GC),
-	 * drained at the start of the next publish. Carries the previous meta address
-	 * after a meta re-seal, surviving a one-publish grace window for in-flight
-	 * peer fetches before reaping. Best-effort hygiene; never blocks the push.
+	 * Superseded meta document address awaiting Blossom deletion (spec §12 GC),
+	 * drained at the start of the next publish after a one-publish grace window.
 	 */
 	pendingReap?: string[];
 	/**
@@ -524,6 +527,7 @@ export function clearMultiDeviceConfig(ownerPubkey: string): void {
 	delete all[normalizePubKey(ownerPubkey)];
 	delete multiDeviceActivity[normalizePubKey(ownerPubkey)];
 	writeAllConfigs(all);
+	clearReapState(ownerPubkey);
 	notifyDocSyncRoutesChanged();
 }
 
@@ -568,6 +572,7 @@ export async function rotateMultiDeviceKey(
 		relays ?? existing?.relays,
 		blossomServers ?? existing?.blossomServers
 	);
+	clearReapState(account.pubkey);
 	saveConfig(fresh);
 	notifyDocSyncRoutesChanged();
 	// Spec §11: rotation = mint a fresh ephemeral keypair + `d`, publish a new
@@ -733,6 +738,274 @@ function makeBlossomStore(signer: BlossomSigner, servers: string[]): BlobStore {
 	};
 }
 
+const REAP_MAX_ATTEMPTS = 8;
+/** Max concurrent Blossom DELETEs per pass (bounds signing + socket bursts). */
+const BLOSSOM_DELETE_CONCURRENCY = 8;
+const CHAIN_TRIM_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const REAP_STATE_STORAGE_KEY = 'cordn.multiDeviceReap';
+
+interface ReapRetryEntry {
+	address: string;
+	server: string;
+	attempts: number;
+}
+
+interface OwnerReapState {
+	retry: ReapRetryEntry[];
+	chainTrimmedAt: Record<string, number>;
+}
+
+let reapStatesCache: Record<string, OwnerReapState> | null = null;
+
+function loadReapStates(): Record<string, OwnerReapState> {
+	if (!reapStatesCache) {
+		reapStatesCache = {};
+		if (browser) {
+			try {
+				reapStatesCache = JSON.parse(
+					localStorage.getItem(REAP_STATE_STORAGE_KEY) ?? '{}'
+				) as Record<string, OwnerReapState>;
+			} catch {
+				/* corrupted → start clean */
+			}
+		}
+	}
+	return reapStatesCache;
+}
+
+function saveReapStates(): void {
+	if (!browser || !reapStatesCache) return;
+	try {
+		localStorage.setItem(REAP_STATE_STORAGE_KEY, JSON.stringify(reapStatesCache));
+	} catch {
+		/* storage blocked: best-effort hygiene state */
+	}
+}
+
+function getOwnerReapState(ownerPubkey: string): OwnerReapState {
+	const owner = normalizePubKey(ownerPubkey);
+	const states = loadReapStates();
+	return (states[owner] ??= { retry: [], chainTrimmedAt: {} });
+}
+
+function clearReapState(ownerPubkey: string): void {
+	const owner = normalizePubKey(ownerPubkey);
+	const states = loadReapStates();
+	if (states[owner]) {
+		delete states[owner];
+		saveReapStates();
+	}
+}
+
+function reapEntryKey(entry: { address: string; server: string }): string {
+	return `${entry.address}|${entry.server}`;
+}
+
+/**
+ * Persist refused deletes per (address, server) for retry on later publishes,
+ * up to REAP_MAX_ATTEMPTS total. Kept apart from the main config so a long
+ * publish's saveConfig snapshot cannot overwrite background reaper updates.
+ */
+function recordReapFailures(
+	ownerPubkey: string,
+	dTag: string,
+	failures: Array<{ address: string; server: string }>
+): void {
+	if (failures.length === 0) return;
+	const current = getMultiDeviceConfig(ownerPubkey);
+	if (!current || current.dTag !== dTag) return;
+	const state = getOwnerReapState(ownerPubkey);
+	const byKey = new Map(state.retry.map((entry) => [reapEntryKey(entry), entry]));
+	let dropped = 0;
+	for (const failure of failures) {
+		const key = reapEntryKey(failure);
+		const existing = byKey.get(key);
+		const attempts = (existing?.attempts ?? 0) + 1;
+		if (attempts >= REAP_MAX_ATTEMPTS) {
+			byKey.delete(key);
+			dropped += 1;
+			continue;
+		}
+		byKey.set(key, { address: failure.address, server: failure.server, attempts });
+	}
+	state.retry = [...byKey.values()];
+	saveReapStates();
+	if (dropped > 0) {
+		console.warn(`[multi-device] gave up deleting ${dropped} old sync document copy(ies)`);
+	}
+}
+
+const ownerReapChains = new Map<string, Promise<void>>();
+
+function scheduleOwnerReap(ownerPubkey: string, task: () => Promise<void>): void {
+	const owner = normalizePubKey(ownerPubkey);
+	const next = (ownerReapChains.get(owner) ?? Promise.resolve())
+		.catch(() => undefined)
+		.then(task)
+		.catch((error) => dbg('reaper task failed', error));
+	ownerReapChains.set(owner, next);
+	void next.finally(() => {
+		if (ownerReapChains.get(owner) === next) ownerReapChains.delete(owner);
+	});
+}
+
+async function deleteOneBlob(
+	server: string,
+	address: string,
+	signer: BlossomSigner
+): Promise<boolean> {
+	try {
+		const result = await deleteBlob({ serverUrl: server, sha256Hex: address, signer });
+		return result.ok;
+	} catch {
+		return false;
+	}
+}
+
+async function retryQueuedReaps(
+	ownerPubkey: string,
+	dTag: string,
+	signer: BlossomSigner
+): Promise<void> {
+	const initial = getOwnerReapState(ownerPubkey);
+	if (initial.retry.length === 0) return;
+	const snapshot = [...initial.retry];
+	const results = await mapPool(snapshot, BLOSSOM_DELETE_CONCURRENCY, (entry) =>
+		deleteOneBlob(entry.server, entry.address, signer)
+	);
+	const current = getMultiDeviceConfig(ownerPubkey);
+	if (!current || current.dTag !== dTag) return;
+	const state = getOwnerReapState(ownerPubkey);
+	const byKey = new Map(state.retry.map((entry) => [reapEntryKey(entry), entry]));
+	let dropped = 0;
+	for (let i = 0; i < snapshot.length; i++) {
+		const entry = snapshot[i]!;
+		const ok = results[i]!;
+		const key = reapEntryKey(entry);
+		const existing = byKey.get(key);
+		if (!existing) continue;
+		if (ok) {
+			byKey.delete(key);
+			continue;
+		}
+		const attempts = existing.attempts + 1;
+		if (attempts >= REAP_MAX_ATTEMPTS) {
+			byKey.delete(key);
+			dropped += 1;
+		} else {
+			byKey.set(key, { ...existing, attempts });
+		}
+	}
+	state.retry = [...byKey.values()];
+	saveReapStates();
+	if (dropped > 0) {
+		console.warn(`[multi-device] gave up deleting ${dropped} old sync document copy(ies)`);
+	}
+}
+
+async function walkRetentionChain(
+	config: MultiDeviceOwnerConfig,
+	pointer: TipPointer,
+	head: TipGroupPointer
+): Promise<ChainTrimLink[]> {
+	const dek = getDekSeal(config);
+	if (!dek) return [];
+	const links: ChainTrimLink[] = [];
+	let address: string | undefined = head.address;
+	for (let hop = 0; hop < 1000 && address; hop += 1) {
+		let doc;
+		try {
+			doc = await pullDocument({
+				address,
+				store: makeReadStore(readServers(pointer, config)),
+				addressToUrl: (value) => urlFromTip(value, pointer),
+				seal: dek.seal,
+				dekPubkey: dek.dekPubkey
+			});
+		} catch (error) {
+			dbg('chain trim walk stopped at unreadable document', {
+				gid: head.gid.slice(0, 8),
+				address: address.slice(0, 12),
+				error: errorMessage(error)
+			});
+			break;
+		}
+		if (doc.type !== 'group' || doc.gid !== head.gid) break;
+		const epoch = groupEpoch(doc);
+		if (epoch === undefined) break;
+		links.push({ address, issuedAt: doc.issuedAt, epoch, cursor: doc.cursor });
+		address = doc.prev;
+	}
+	return links;
+}
+
+/**
+ * Trim due live groups' Blossom chains (§12), matching Staircase: at most once
+ * a day per group, walk the whole chain and delete only the old contiguous end
+ * issued more than 30 days ago, keeping the head and newest commit point.
+ */
+function scheduleChainTrim(config: MultiDeviceOwnerConfig, pointer: TipPointer): void {
+	const owner = config.ownerPubkey;
+	const dTag = config.dTag;
+	const now = Date.now();
+	const state = getOwnerReapState(owner);
+	const due = pointer.groups.filter(
+		(group) => now - (state.chainTrimmedAt[group.gid] ?? 0) >= CHAIN_TRIM_INTERVAL_MS
+	);
+	if (due.length === 0) return;
+	scheduleOwnerReap(owner, async () => {
+		const current = getMultiDeviceConfig(owner);
+		if (!current || current.dTag !== dTag) return;
+		const dueNow = pointer.groups.filter(
+			(group) =>
+				Date.now() - (getOwnerReapState(owner).chainTrimmedAt[group.gid] ?? 0) >=
+				CHAIN_TRIM_INTERVAL_MS
+		);
+		if (dueNow.length === 0) return;
+		const signer = ephemeralSigner(current);
+		let deleted = 0;
+		let groups = 0;
+		for (const group of dueNow) {
+			let links: ChainTrimLink[] = [];
+			try {
+				links = await walkRetentionChain(current, pointer, group);
+			} catch (error) {
+				dbg('chain trim walk failed', {
+					gid: group.gid.slice(0, 8),
+					error: errorMessage(error)
+				});
+			}
+			const from = chainTrimStart(links, Date.now() - CHAIN_RETENTION_MS);
+			if (from < links.length) {
+				const doomed = links
+					.slice(from)
+					.map((link) => link.address)
+					.reverse();
+				const failures = await reapAddresses(doomed, readServers(pointer, current), signer);
+				recordReapFailures(owner, dTag, failures);
+				deleted += doomed.length;
+				groups += 1;
+			}
+			const latest = getMultiDeviceConfig(owner);
+			if (!latest || latest.dTag !== dTag) return;
+			const latestState = getOwnerReapState(owner);
+			latestState.chainTrimmedAt[group.gid] = Date.now();
+			const liveGids = new Set(
+				(latest.lastSeenTip?.groups ?? pointer.groups).map((entry) => entry.gid)
+			);
+			for (const gid of Object.keys(latestState.chainTrimmedAt)) {
+				if (!liveGids.has(gid)) delete latestState.chainTrimmedAt[gid];
+			}
+			saveReapStates();
+		}
+		if (deleted > 0) {
+			console.info(
+				`[multi-device] deleted ${deleted} sync document(s) older than ${CHAIN_RETENTION_MS / (24 * 60 * 60 * 1000)} days from ${groups} chat(s)`
+			);
+		}
+	});
+}
+
 /**
  * Best-effort Blossom deletion of superseded/orphaned document addresses
  * (spec §12 GC). Fans `DELETE /<sha256>` (BUD-12) across every host the blobs
@@ -745,21 +1018,25 @@ async function reapAddresses(
 	addresses: string[],
 	servers: string[],
 	signer: BlossomSigner
-): Promise<void> {
+): Promise<Array<{ address: string; server: string }>> {
 	const targets = [...new Set(addresses.filter(Boolean))];
-	if (targets.length === 0) return;
+	if (targets.length === 0) return [];
 	const clean = [...new Set(servers.map((s) => s.replace(/\/+$/, '')))].filter(Boolean);
-	const results = await Promise.allSettled(
-		targets.flatMap((address) =>
-			clean.map((server) => deleteBlob({ serverUrl: server, sha256Hex: address, signer }))
-		)
+	const pairs = targets.flatMap((address) => clean.map((server) => ({ address, server })));
+	const results = await mapPool(pairs, BLOSSOM_DELETE_CONCURRENCY, (pair) =>
+		deleteOneBlob(pair.server, pair.address, signer)
 	);
+	const failures: Array<{ address: string; server: string }> = [];
+	results.forEach((ok, index) => {
+		if (!ok) failures.push(pairs[index]!);
+	});
 	dbg('reap addresses', {
 		addresses: targets.length,
 		servers: clean.length,
-		ok: results.filter((r) => r.status === 'fulfilled' && r.value.ok).length,
+		ok: results.length - failures.length,
 		total: results.length
 	});
+	return failures;
 }
 
 /**
@@ -796,11 +1073,12 @@ async function reapGroupChain(params: {
 		});
 	}
 	// Head unioned explicitly: covers the epoch-0 doc and the throw-before-any-step case.
-	await reapAddresses(
+	const failures = await reapAddresses(
 		[params.headAddress, ...chain.map((s) => s.address)],
 		params.config.blossomServers,
 		ephemeralSigner(params.config)
 	);
+	recordReapFailures(params.config.ownerPubkey, params.config.dTag, failures);
 }
 
 /**
@@ -845,7 +1123,14 @@ async function reapAllReachable(config: MultiDeviceOwnerConfig): Promise<void> {
 		}
 	}
 	targets.push(...(config.pendingReap ?? []));
-	await reapAddresses(targets, config.blossomServers, ephemeralSigner(config));
+	const signer = ephemeralSigner(config);
+	await reapAddresses(targets, config.blossomServers, signer);
+	const queuedRetries = getOwnerReapState(config.ownerPubkey).retry;
+	if (queuedRetries.length > 0) {
+		await Promise.allSettled(
+			queuedRetries.map((entry) => deleteOneBlob(entry.server, entry.address, signer))
+		);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1510,6 +1795,9 @@ type PublishPlan = {
 // bytes on a saturated (slow-internet) link, it inflates per-item latency and
 // starves the small coordinator RTTs behind blob transfers.
 const MD_GROUP_RECONCILE_CONCURRENCY = 8;
+/** Max rate of read-path republishing a kept fork branch per gid (§10 anti-storm). */
+const FORK_KEEP_REPUBLISH_COOLDOWN_MS = 30_000;
+const localAheadRepublishAt = new Map<string, number>();
 
 /** Minimal order-preserving concurrency-limited map. No dependency for a pool
  * this small. */
@@ -1545,8 +1833,9 @@ async function applyTip(
 		ignored: 0
 	};
 	// Gids whose fetched document was STRICTLY older than local (the §8 'skipped'
-	// outcome). A same-state re-seal is 'converged' and must not echo another
-	// publish. Collected for §8/§10.5 "local ahead of tip"; the write path ignores it.
+	// outcome), plus fork-kept branches (re-asserted once per cooldown so the peer
+	// can fetch and judge them — never in a hot tip ping-pong). A same-state
+	// re-seal is 'converged' and must not echo another publish.
 	const localAheadGids: string[] = [];
 	// Epochs reflected by the tip this pass (seed / fast-forward / same-state
 	// converged): recording them keeps the stale-epoch diff quiet WITHOUT a push.
@@ -1597,10 +1886,23 @@ async function applyTip(
 					counts.ignored++;
 				} else {
 					counts.skipped++;
-					// A skip leaves local strictly ahead of the fetched document.
-					localAheadGids.push(group.gid);
+					// Read-path local-ahead republishes (strictly-older doc or kept fork
+					// branch) are bounded per gid: a genuine local advance publishes via
+					// onGroupStateAdvance immediately, while two diverged devices must
+					// never trade republishes at tip-reconcile speed.
+					const now = Date.now();
+					const last = localAheadRepublishAt.get(group.gid) ?? 0;
+					if (now - last >= FORK_KEEP_REPUBLISH_COOLDOWN_MS) {
+						localAheadRepublishAt.set(group.gid, now);
+						localAheadGids.push(group.gid);
+					}
 				}
-				if (outcome !== 'skipped') {
+				if (
+					outcome === 'seeded' ||
+					outcome === 'fast-forwarded' ||
+					outcome === 'fork-resolved' ||
+					outcome === 'converged'
+				) {
 					const epoch = groupEpoch(doc);
 					if (epoch !== undefined) adoptionEpochs[group.gid] = epoch.toString();
 				}
@@ -1744,13 +2046,23 @@ async function publish(
 		return true;
 	}
 
-	// §12 GC: drain addresses queued for deletion last publish (one-publish grace
-	// window for in-flight peer fetches). Fire-and-forget — never block the push.
-	const reapNow = config.pendingReap ?? [];
-	if (reapNow.length) {
-		config.pendingReap = [];
-		void reapAddresses(reapNow, config.blossomServers, ephemeralSigner(config));
-	}
+	// §12 GC: drain the one-publish meta reap queue and refused deletes, then
+	// trim due group chains after the tip lands. Fire-and-forget; never blocks.
+	const pendingMetaReap = [...(config.pendingReap ?? [])];
+	if (pendingMetaReap.length > 0) config.pendingReap = [];
+	const reapOwner = config.ownerPubkey;
+	const reapDTag = config.dTag;
+	const reapServers = [...config.blossomServers];
+	scheduleOwnerReap(reapOwner, async () => {
+		const current = getMultiDeviceConfig(reapOwner);
+		if (!current || current.dTag !== reapDTag) return;
+		const signer = ephemeralSigner(current);
+		await retryQueuedReaps(reapOwner, reapDTag, signer);
+		if (pendingMetaReap.length > 0) {
+			const failures = await reapAddresses(pendingMetaReap, reapServers, signer);
+			recordReapFailures(reapOwner, reapDTag, failures);
+		}
+	});
 
 	// §10.5 reconcile-before-push: full document set, delta-gated by lastSeenTip.
 	const { counts } = await applyTip(pointer, { dekSeal, dekPubkey, config });
@@ -1970,6 +2282,9 @@ async function publish(
 		getMultiDeviceConfig(config.ownerPubkey)?.dTag !== config.dTag
 	)
 		return true;
+	// The push landed: trim due group chains (§12). A failed or deferred
+	// publish returned above and never reaches this.
+	scheduleChainTrim(config, { groups, metaAddress, servers: config.blossomServers });
 	// The push landed: the next failure starts the backoff ladder fresh.
 	retryDelayMs = 2_000;
 	// Record sealed epochs ONLY now — after the tip rewrite landed on relays. A
@@ -2363,6 +2678,7 @@ function scheduleOwedPublish(): void {
  * re-reconciles for the new owner. */
 export function resetMultiDeviceSession(): void {
 	mdReconcilePromise = null;
+	localAheadRepublishAt.clear();
 	stopTipSubscription();
 	// Kill the retry ladder with the session: a pending plan is this account's,
 	// and a timer that fires after an account switch would publish it under the
@@ -2416,6 +2732,57 @@ export async function reconcileMultiDeviceNow(): Promise<MultiDeviceReconcileRes
 	if (!counts) return { status: 'unreadable-tip' };
 	dbg('reconcileMultiDeviceNow done', { counts });
 	return { status: 'ok', counts };
+}
+
+/**
+ * Targeted group-document reconcile for one group (repair action): fetches the
+ * current tip and reconciles ONLY that group's document, bypassing tip-address
+ * dedup so an explicit retry always re-evaluates the document. Does not touch
+ * unrelated groups and never takes the group's per-group lock itself beyond
+ * the reconcile target's own adoption.
+ */
+export async function reconcileMultiDeviceGroupDocument(
+	groupId: string
+): Promise<ReconcileOutcome | 'not-in-tip' | 'no-tip'> {
+	if (!browser) return 'no-tip';
+	const config = getMultiDeviceConfig();
+	if (!config) return 'no-tip';
+	const account = manager.getActive();
+	if (!account || !account.nip44) return 'no-tip';
+	try {
+		const ownerPubkey = normalizePubKey(account.pubkey);
+		const tipEvent = await fetchLatestTipEvent(config);
+		if (!tipEvent) return 'no-tip';
+		const parsed = await parseTipEvent(tipEvent, ownerPubkey);
+		if (!parsed) return 'no-tip';
+		if (parsed.dekPrivateKey && parsed.dekPrivateKey !== config.dekPrivateKey) {
+			config.dekPrivateKey = parsed.dekPrivateKey;
+			saveConfig(config);
+		}
+		const dek = getDekSeal(config);
+		if (!dek) return 'no-tip';
+		adoptFleetBlossomServers(config, parsed.pointer.servers);
+		const groupPointer = parsed.pointer.groups.find((g) => g.gid === groupId);
+		if (!groupPointer) return 'not-in-tip';
+		const { outcome } = await pullAndReconcileGroup(
+			groupPointer,
+			parsed.pointer,
+			dek.seal,
+			dek.dekPubkey,
+			config
+		);
+		if (config.unresolvedDocumentPulls?.[groupId]) {
+			delete config.unresolvedDocumentPulls[groupId];
+			saveConfig(config);
+		}
+		return outcome;
+	} catch (error) {
+		console.warn('[multi-device] targeted group reconcile failed', {
+			groupId: groupId.slice(0, 8),
+			error: errorMessage(error)
+		});
+		return 'no-tip';
+	}
 }
 
 let unresolvedRetryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2888,14 +3255,24 @@ function makeReconcileTarget(catchUp?: {
 						dekPubkey: catchUp.dekPubkey
 					}
 				: undefined;
+			let theirFingerprintAtFork: string | undefined;
 			if (decision === 'fast-forwarded' && chain && incomingState) {
 				const links = await fetchChainFingerprints({
 					startPrev: doc.prev,
 					groupId: doc.gid,
 					...chain
 				});
-				const descent = classifyChainDescent(links, existing.epochFingerprints ?? {}, localEpoch);
-				if (descent !== 'unknown' && descent !== 'descends') forkEpoch = descent.epoch;
+				// Include the document's own state in what we hold so an unrecorded
+				// localEpoch fingerprint cannot fake a jump over localEpoch.
+				const heldFingerprints = {
+					...(existing.epochFingerprints ?? {}),
+					[localEpoch.toString()]: stateFingerprint(localState)
+				};
+				const descent = classifyChainDescent(links, heldFingerprints, localEpoch);
+				if (descent !== 'unknown' && descent !== 'descends') {
+					forkEpoch = descent.epoch;
+					theirFingerprintAtFork = links.find((l) => l.epoch === forkEpoch)?.fingerprint;
+				}
 			}
 			if (forkEpoch !== undefined && incomingState) {
 				return resolveGroupFork({
@@ -2905,6 +3282,7 @@ function makeReconcileTarget(catchUp?: {
 					doc,
 					address,
 					forkEpoch,
+					theirFingerprintAtFork,
 					chain
 				});
 			}
@@ -3045,6 +3423,7 @@ async function fastForwardGroup(
 	address?: string,
 	opts?: { allowEqualEpoch?: boolean; forkDecision?: StoredForkDecision }
 ): Promise<void> {
+	let adoptedOverLocalCursor: { fromCursor: number } | undefined;
 	await runGroupOperation(doc.gid, async () => {
 		const existing = getChatGroup(doc.gid);
 		if (!existing) return; // vanished (soft-deleted) while waiting for the lock
@@ -3059,14 +3438,20 @@ async function fastForwardGroup(
 		const stale = isStaleAdoption(incomingEpoch, localEpoch, opts?.allowEqualEpoch === true);
 		if (stale) return;
 		const fingerprint = stateFingerprint(decoded);
+		// Adopted cursors match what doc.clientState actually folded in (like
+		// seedGroup): keeping a higher local fetchCursor that ran ahead through
+		// earlier unopenable holds would never re-fetch a skipped Commit above
+		// doc.cursor (and would publish a cursor the state cannot support).
+		if (existing.fetchCursor > doc.cursor) {
+			adoptedOverLocalCursor = { fromCursor: doc.cursor };
+		}
 		replaceGroup(existing.id, {
 			...existing,
 			stateBase64: doc.clientState,
 			metadata: groupMetadata(doc),
 			coordinatorKey: doc.coordinator,
-			// Cursor advances to the document's (the adopted state processed through it).
-			fetchCursor: Math.max(existing.fetchCursor, doc.cursor),
-			lastCursor: Math.max(existing.lastCursor, doc.cursor),
+			fetchCursor: doc.cursor,
+			lastCursor: doc.cursor,
 			// Adopted document identity (spec §10) — fork detection needs it;
 			// absent when the fetched address was unknown (pre-fork docs).
 			...(address ? { appliedDocument: { address, cursor: doc.cursor, fingerprint } } : {}),
@@ -3136,6 +3521,44 @@ async function fastForwardGroup(
 			unpoisoned: existing.status === 'poisoned'
 		});
 	});
+	if (adoptedOverLocalCursor) {
+		// Outside the group lock: ingestIncomingChatGroupMessages takes it itself.
+		void recoverRangeAboveAdoptedCursor(
+			doc.gid,
+			doc.coordinator,
+			adoptedOverLocalCursor.fromCursor
+		).catch((error) =>
+			dbg('post-adoption cursor re-fetch failed; watch retries', {
+				gid: doc.gid,
+				error: errorMessage(error)
+			})
+		);
+	}
+}
+
+/**
+ * After adopting a document whose cursor was below local `fetchCursor`, re-fetch
+ * from `doc.cursor` upward and ingest on the adopted state. Durable message rows
+ * dedup already-read items; Commits skipped by earlier unopenable holds apply now.
+ */
+async function recoverRangeAboveAdoptedCursor(
+	groupId: string,
+	coordinatorKey: string,
+	after: number
+): Promise<void> {
+	const account = manager.getActive();
+	if (!account) return;
+	const messages = await withCoordinatorClient(account, coordinatorKey, (client) =>
+		fetchGroupMessagesPages(
+			client,
+			{ groups: [{ gid: groupId, after: after > 0 ? after : undefined }] },
+			{ timeoutDegraded: true }
+		)
+	);
+	const batchSize = 100;
+	for (let i = 0; i < messages.length; i += batchSize) {
+		await ingestIncomingChatGroupMessages(groupId, messages.slice(i, i + batchSize));
+	}
 }
 
 /** Decode a base64 gen-0 ClientState (throws if undecodable). */
@@ -3336,6 +3759,7 @@ async function resolveGroupFork(params: {
 	doc: GroupDocument;
 	address?: string;
 	forkEpoch: bigint;
+	theirFingerprintAtFork?: string;
 	chain?: {
 		store: BlobStore;
 		addressToUrl: (a: string) => string;
@@ -3343,33 +3767,47 @@ async function resolveGroupFork(params: {
 		dekPubkey: string;
 	};
 }): Promise<ReconcileOutcome> {
-	const incomingFingerprint = stateFingerprint(params.theirs);
-	// Step 2 runs only where the mark cannot answer — it costs a fetch + probes.
-	const verdict = params.existing.branch
-		? undefined
-		: await thirdPartyVerdict({ group: params.existing, theirs: params.theirs });
+	const forkEpochKey = params.forkEpoch.toString();
+	const localDocFingerprint = stateFingerprint(params.theirs);
+	// Fork-epoch identity (spec §10: recorded for the fork epoch, so later epochs
+	// on the winning branch are ordinary descendants, never a fingerprint mismatch).
+	const ourFpAtFork =
+		params.localState.groupContext.epoch === params.forkEpoch
+			? stateFingerprint(params.localState)
+			: params.existing.epochFingerprints?.[forkEpochKey];
+	const theirFpAtFork =
+		params.theirs.groupContext.epoch === params.forkEpoch
+			? localDocFingerprint
+			: params.theirFingerprintAtFork;
+	// Step 2 runs only where the mark for THIS fork epoch cannot answer.
+	const verdict =
+		params.existing.branch?.sinceEpoch === forkEpochKey
+			? undefined
+			: await thirdPartyVerdict({ group: params.existing, theirs: params.theirs });
 	const decision = await decideForkResolution({
-		forkEpoch: params.forkEpoch.toString(),
-		incomingFingerprint,
+		forkEpoch: forkEpochKey,
+		incomingFingerprint: theirFpAtFork,
+		localFingerprint: ourFpAtFork,
 		branch: params.existing.branch,
 		verdict,
 		recorded: params.existing.forkDecision,
 		rank: () => forkRank({ ...params, chain: params.chain })
 	});
-	const winner = decision.adopt ? incomingFingerprint : stateFingerprint(params.localState);
-	const forkDecision: StoredForkDecision = {
-		epoch: params.forkEpoch.toString(),
-		fingerprint: winner,
-		by: decision.by
-	};
+	const winner = decision.adopt ? theirFpAtFork : ourFpAtFork;
+	const forkDecision: StoredForkDecision | undefined = winner
+		? { epoch: forkEpochKey, fingerprint: winner, by: decision.by }
+		: undefined;
 	if (!decision.adopt) {
 		// Keep ours: record + surface (spec §10 — a fork MUST be surfaced, not
 		// silent) and leave the state untouched.
-		replaceGroup(params.existing.id, {
-			...params.existing,
-			forkDecision,
+		// Re-read after the async verdict/rank probes so stream commits, messages
+		// and issues recorded meanwhile are not overwritten by a stale snapshot.
+		const fresh = getChatGroup(params.existing.id) ?? params.existing;
+		replaceGroup(fresh.id, {
+			...fresh,
+			...(forkDecision ? { forkDecision } : {}),
 			syncIssues: [
-				...params.existing.syncIssues.filter((issue) => issue.cursor !== params.doc.cursor),
+				...fresh.syncIssues.filter((issue) => issue.cursor !== params.doc.cursor),
 				{
 					cursor: params.doc.cursor,
 					createdAt: Date.now(),
@@ -3377,9 +3815,13 @@ async function resolveGroupFork(params: {
 				}
 			]
 		});
-		return 'skipped';
+		return 'fork-kept';
 	}
 	await fastForwardGroup(params.doc, params.address, { allowEqualEpoch: true, forkDecision });
+	const adopted = getChatGroup(params.doc.gid);
+	if (!adopted || stateFingerprint(decodeStoredGroupState(adopted)) !== localDocFingerprint) {
+		return 'fork-kept';
+	}
 	return 'fork-resolved';
 }
 
@@ -3389,21 +3831,13 @@ async function fetchMessageGap(
 	after: number
 ): Promise<{ cursor: number; createdAt: number; opaqueMessageBase64: string }[]> {
 	const account = requireActiveAccount('You must be logged in to catch up group messages');
-	const result = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
-		client.FetchManyGroupMessages({
-			groups: [
-				{
-					gid,
-					after: after > 0 ? after : undefined
-				}
-			]
-		})
+	return withCoordinatorClient(account, group.coordinatorKey, (client) =>
+		fetchGroupMessagesPages(
+			client,
+			{ groups: [{ gid, after: after > 0 ? after : undefined }] },
+			{ timeoutDegraded: true }
+		)
 	);
-	return result.messages.map((m) => ({
-		cursor: m.cursor,
-		createdAt: m.at,
-		opaqueMessageBase64: m.msg_64
-	}));
 }
 
 /**

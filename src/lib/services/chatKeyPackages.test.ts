@@ -16,13 +16,14 @@ const withCoordinatorClientRetryMock = vi.fn(
 );
 const requireActiveAccountMock = vi.fn(() => ({ pubkey: 'aa'.repeat(32) }));
 const fetchQueryMock = vi.fn();
+const fetchCoordinatorAvailableKeyPackagesMock = vi.fn().mockResolvedValue([]);
 const invalidateQueriesMock = vi.fn().mockResolvedValue(undefined);
 
 const listStoredKeyPackagesMock = vi.fn().mockResolvedValue([]);
 const markCoordinatorUsedMock = vi.fn();
 const listKnownCoordinatorKeysMock = vi.fn((): string[] => []);
 const retireAutoCoverageMock = vi.fn();
-const isAutoCoverageRetiredMock = vi.fn((): boolean => false);
+const isAutoCoverageRetiredMock = vi.fn((_owner: string, _coordinator: string): boolean => false);
 const hasUnpublishedLastResortChangeMock = vi.fn((): boolean => false);
 const keyPackageDecoderMock = vi.fn();
 const privateKeyPackageDecoderMock = vi.fn();
@@ -75,7 +76,7 @@ vi.mock('$lib/query-client', () => ({
 }));
 
 vi.mock('$lib/queries/chatKeyPackageQueries', () => ({
-	fetchCoordinatorAvailableKeyPackages: vi.fn()
+	fetchCoordinatorAvailableKeyPackages: fetchCoordinatorAvailableKeyPackagesMock
 }));
 
 vi.mock('$lib/services/chatMlsUtils', () => ({
@@ -88,6 +89,7 @@ vi.mock('$lib/services/chatMlsUtils', () => ({
 }));
 
 vi.mock('$lib/services/multiDevice.svelte', () => ({
+	isMultiDeviceActive: vi.fn(() => false),
 	onMetaStateChange: vi.fn(),
 	hasUnpublishedLastResortChange: hasUnpublishedLastResortChangeMock
 }));
@@ -96,7 +98,8 @@ vi.mock('$lib/services/chatStorage', () => ({
 	getChatStorage: vi.fn().mockResolvedValue({
 		putKeyPackages: vi.fn().mockResolvedValue(undefined),
 		listKeyPackages: vi.fn().mockResolvedValue([]),
-		deleteKeyPackagesByOwner: vi.fn().mockResolvedValue(undefined)
+		deleteKeyPackagesByOwner: vi.fn().mockResolvedValue(undefined),
+		listGroups: vi.fn().mockResolvedValue([])
 	})
 }));
 
@@ -899,6 +902,138 @@ describe('maintainReachability()', () => {
 			});
 			await sweepReachability();
 
+			expect(publishKeyPackageMock).toHaveBeenCalledTimes(2);
+		} finally {
+			nowSpy.mockRestore();
+		}
+	});
+});
+
+describe('retractLastResortFromCoordinator()', () => {
+	beforeEach(() => {
+		withCoordinatorClientMock.mockReset();
+		withCoordinatorClientMock.mockImplementation(
+			<T>(_account: unknown, _coordinatorKey: string, operation: (client: T) => Promise<unknown>) =>
+				operation({ RemoveKeyPackages: vi.fn().mockResolvedValue({}) } as unknown as T)
+		);
+		retireAutoCoverageMock.mockClear();
+		fetchCoordinatorAvailableKeyPackagesMock.mockReset().mockResolvedValue([]);
+	});
+
+	test('drops the claim only on that coordinator, removes only what it serves, and refreshes the meta', async () => {
+		const { chatKeyPackagesStore, retractLastResortFromCoordinator } =
+			await import('./chatKeyPackages.svelte');
+		const { onMetaStateChange } = await import('$lib/services/multiDevice.svelte');
+		chatKeyPackagesStore.keyPackages = [
+			makeRecord('kp-own', [COORD_A, COORD_B], { isLastResort: true }),
+			makeRecord('kp-one-time', [COORD_A])
+		];
+		fetchCoordinatorAvailableKeyPackagesMock.mockResolvedValue([
+			{ pk: OWNER, kp_ref: 'kp-own', last_resort: true, at: 1 }
+		]);
+
+		await expect(retractLastResortFromCoordinator(COORD_A)).resolves.toBe(true);
+
+		const lastResort = chatKeyPackagesStore.keyPackages.find((entry) => entry.isLastResort)!;
+		expect(lastResort.publishedCoordinatorKeys).toEqual([COORD_B]);
+		expect(retireAutoCoverageMock).toHaveBeenCalledWith(OWNER, [COORD_A], { force: true });
+		expect(onMetaStateChange).toHaveBeenCalled();
+		expect(withCoordinatorClientMock).toHaveBeenCalledTimes(1);
+		expect(withCoordinatorClientMock.mock.calls[0]?.[1]).toBe(COORD_A);
+		expect(
+			chatKeyPackagesStore.keyPackages.find((entry) => entry.keyPackageRef === 'kp-one-time')!
+				.publishedCoordinatorKeys
+		).toEqual([COORD_A]);
+	});
+
+	test('reports unconfirmed when the coordinator cannot be asked, after retracting locally', async () => {
+		const { chatKeyPackagesStore, retractLastResortFromCoordinator } =
+			await import('./chatKeyPackages.svelte');
+		chatKeyPackagesStore.keyPackages = [makeRecord('kp-own', [COORD_A], { isLastResort: true })];
+		fetchCoordinatorAvailableKeyPackagesMock.mockRejectedValue(new Error('offline'));
+
+		await expect(retractLastResortFromCoordinator(COORD_A)).resolves.toBe(false);
+		expect(chatKeyPackagesStore.keyPackages[0].publishedCoordinatorKeys).toEqual([]);
+	});
+});
+
+describe('removeOrphanedLastResortPackage()', () => {
+	beforeEach(() => {
+		withCoordinatorClientMock.mockReset();
+		withCoordinatorClientMock.mockImplementation(
+			<T>(_account: unknown, _coordinatorKey: string, operation: (client: T) => Promise<unknown>) =>
+				operation({ RemoveKeyPackages: vi.fn().mockResolvedValue({}) } as unknown as T)
+		);
+		withCoordinatorClientRetryMock.mockClear();
+		publishKeyPackageMock.mockClear();
+		invalidateQueriesMock.mockClear();
+	});
+
+	test('removes the stray and publishes the held canonical package directly', async () => {
+		const { chatKeyPackagesStore, removeOrphanedLastResortPackage } =
+			await import('./chatKeyPackages.svelte');
+		chatKeyPackagesStore.keyPackages = [makeRecord('kp-own', [], { isLastResort: true })];
+
+		await removeOrphanedLastResortPackage('kp-orphan', COORD_A);
+
+		expect(withCoordinatorClientMock).toHaveBeenCalledTimes(1);
+		expect(withCoordinatorClientMock.mock.calls[0]?.[1]).toBe(COORD_A);
+		expect(withCoordinatorClientRetryMock).toHaveBeenCalledTimes(1);
+		expect(withCoordinatorClientRetryMock.mock.calls[0]?.[1]).toBe(COORD_A);
+		expect(publishKeyPackageMock).toHaveBeenCalledWith({ kp_ref: 'kp-own', kp_64: 'AA==' });
+		expect(
+			chatKeyPackagesStore.keyPackages.find((entry) => entry.keyPackageRef === 'kp-own')!
+				.publishedCoordinatorKeys
+		).toEqual([COORD_A]);
+	});
+});
+
+describe('retired coordinator withdrawal retry', () => {
+	test('asks a retired coordinator to drop a served last-resort without publishing there', async () => {
+		const { chatKeyPackagesStore, maintainReachability } = await import('./chatKeyPackages.svelte');
+		withCoordinatorClientMock.mockReset();
+		withCoordinatorClientMock.mockImplementation(
+			<T>(_account: unknown, _coordinatorKey: string, operation: (client: T) => Promise<unknown>) =>
+				operation({ RemoveKeyPackages: vi.fn().mockResolvedValue({}) } as unknown as T)
+		);
+		publishKeyPackageMock.mockClear();
+		isAutoCoverageRetiredMock.mockImplementation((_owner: string, key: string) => key === COORD_A);
+		chatKeyPackagesStore.keyPackages = [makeRecord('kp-own', [], { isLastResort: true })];
+		listKnownCoordinatorKeysMock.mockReturnValue([COORD_A]);
+		fetchQueryMock
+			.mockReset()
+			.mockResolvedValue([{ pk: OWNER, kp_ref: 'kp-own', last_resort: true, at: 1 }]);
+		try {
+			await maintainReachability();
+			expect(withCoordinatorClientMock).toHaveBeenCalledTimes(1);
+			expect(withCoordinatorClientMock.mock.calls[0]?.[1]).toBe(COORD_A);
+			expect(publishKeyPackageMock).not.toHaveBeenCalled();
+		} finally {
+			isAutoCoverageRetiredMock.mockImplementation(() => false);
+		}
+	});
+});
+
+describe('dead last-resort adoption after a day', () => {
+	test('replaces a foreign last-resort only after the 24h grace and only once', async () => {
+		const { chatKeyPackagesStore, maintainReachability } = await import('./chatKeyPackages.svelte');
+		publishKeyPackageMock.mockClear();
+		chatKeyPackagesStore.keyPackages = [makeRecord('kp-own', [], { isLastResort: true })];
+		listKnownCoordinatorKeysMock.mockReturnValue([COORD_A, COORD_B]);
+		fetchQueryMock.mockReset().mockImplementation((opts: { queryKey: string[] }) => {
+			const coordinatorKey = coordinatorKeyFromQueryKey(opts.queryKey);
+			return Promise.resolve([
+				{ pk: OWNER, kp_ref: `kp-dead-${coordinatorKey.slice(0, 4)}`, last_resort: true, at: 1 }
+			]);
+		});
+		const baseNow = Date.now();
+		const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow);
+		try {
+			await maintainReachability();
+			expect(publishKeyPackageMock).not.toHaveBeenCalled();
+
+			nowSpy.mockReturnValue(baseNow + 25 * 60 * 60 * 1000);
+			await maintainReachability();
 			expect(publishKeyPackageMock).toHaveBeenCalledTimes(2);
 		} finally {
 			nowSpy.mockRestore();

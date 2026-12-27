@@ -51,6 +51,7 @@ import {
 } from '$lib/services/multiDevice';
 import {
 	hasUnpublishedLastResortChange,
+	isMultiDeviceActive,
 	onMetaStateChange
 } from '$lib/services/multiDevice.svelte';
 import { manager } from '$lib/services/accountManager.svelte';
@@ -236,6 +237,22 @@ export async function deleteChatKeyPackagesForOwner(ownerPubkey: string): Promis
 		(entry) => normalizePubKey(entry.ownerPubkey) !== normalizedOwner
 	);
 	setLastResortClaimBaseline(undefined, normalizedOwner);
+	const seen = loadForeignSeen();
+	if (seen[normalizedOwner]) {
+		delete seen[normalizedOwner];
+		saveForeignSeen();
+	}
+	const adopted = loadForeignAdopted();
+	if (adopted[normalizedOwner]) {
+		delete adopted[normalizedOwner];
+		if (browser) {
+			try {
+				localStorage.setItem(FOREIGN_ADOPTED_KEY, JSON.stringify(adopted));
+			} catch {
+				/* storage blocked */
+			}
+		}
+	}
 	const storage = await getChatStorage();
 	await storage.deleteKeyPackagesByOwner(normalizedOwner);
 }
@@ -470,7 +487,8 @@ export async function detectForeignKeyPackage(coordinatorKey: string): Promise<b
  * job (multi-device flow), not done inline here.
  */
 export async function ensureLastResortPublished(
-	coordinatorKey: string
+	coordinatorKey: string,
+	options: { force?: boolean } = {}
 ): Promise<EnsureLastResortResult> {
 	const ownerPubkey = normalizePubKey(getActivePubkey());
 	const normalizedCoordinator = normalizePubKey(coordinatorKey);
@@ -490,7 +508,10 @@ export async function ensureLastResortPublished(
 	const available = await queryClient.fetchQuery({
 		queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, normalizedCoordinator, [ownerPubkey]),
 		queryFn: () =>
-			fetchCoordinatorAvailableKeyPackages(normalizedCoordinator, { search: [ownerPubkey] }),
+			fetchCoordinatorAvailableKeyPackages(normalizedCoordinator, {
+				search: [ownerPubkey],
+				force: options.force
+			}),
 		staleTime: 30 * 1000
 	});
 	const coordinatorLastResort = available
@@ -662,6 +683,117 @@ export async function removeChatKeyPackage(
 		// retracts nothing — peers converge by observation instead (the §11.5
 		// resolution prunes claims once the coordinator no longer serves the ref).
 	}
+}
+
+/**
+ * Retract the account's last-resort claim from one coordinator only ("Stop
+ * publishing here"): keep the coordinator and its chats, drop the claim from
+ * the local record, retire automatic coverage there, refresh the meta document
+ * so linked devices converge, and ask the coordinator to remove the package.
+ * Returns whether the coordinator confirmed removing what it still serves.
+ *
+ * Matches Staircase: a live group on the coordinator only allows this on a
+ * single-device account; with linked devices the page hides it because a
+ * sibling with a chat there would publish again.
+ */
+export async function retractLastResortFromCoordinator(coordinatorKey: string): Promise<boolean> {
+	const ownerPubkey = normalizePubKey(getActivePubkey());
+	const normalizedCoordinator = normalizePubKey(coordinatorKey);
+	const linked = isMultiDeviceActive(ownerPubkey);
+	if (linked) {
+		const groups = await (await getChatStorage()).listGroups(ownerPubkey);
+		if (groups.some((group) => normalizePubKey(group.coordinatorKey) === normalizedCoordinator)) {
+			throw new Error(
+				'Stop publishing on this coordinator is not available while it has chats and multi-device is on.'
+			);
+		}
+	}
+	const localLastResortRefs = new Set(
+		chatKeyPackagesStore.keyPackages
+			.filter((entry) => normalizePubKey(entry.ownerPubkey) === ownerPubkey && entry.isLastResort)
+			.map((entry) => entry.keyPackageRef)
+	);
+	const markedRefs = chatKeyPackagesStore.keyPackages
+		.filter(
+			(entry) =>
+				normalizePubKey(entry.ownerPubkey) === ownerPubkey &&
+				entry.isLastResort &&
+				entry.publishedCoordinatorKeys.includes(normalizedCoordinator)
+		)
+		.map((entry) => entry.keyPackageRef);
+	retireAutoCoverage(ownerPubkey, [normalizedCoordinator], { force: !linked });
+	if (markedRefs.length > 0) {
+		await setKeyPackages(
+			chatKeyPackagesStore.keyPackages.map((entry) =>
+				normalizePubKey(entry.ownerPubkey) === ownerPubkey &&
+				entry.isLastResort &&
+				entry.publishedCoordinatorKeys.includes(normalizedCoordinator)
+					? {
+							...entry,
+							publishedCoordinatorKeys: entry.publishedCoordinatorKeys.filter(
+								(key) => key !== normalizedCoordinator
+							)
+						}
+					: entry
+			)
+		);
+		onMetaStateChange();
+	}
+	const account = requireActiveAccount('You must be logged in to manage key packages');
+	let confirmed = true;
+	try {
+		// Ask what the coordinator actually serves, then remove only packages of
+		// ours this device holds — naming a stale ref makes kp_remove refuse the lot.
+		const available = await fetchCoordinatorAvailableKeyPackages(normalizedCoordinator, {
+			force: true,
+			search: [ownerPubkey]
+		});
+		const served = available
+			.filter(
+				(entry) =>
+					normalizePubKey(entry.pk) === ownerPubkey &&
+					entry.last_resort &&
+					localLastResortRefs.has(entry.kp_ref)
+			)
+			.map((entry) => entry.kp_ref);
+		if (served.length > 0) {
+			await withCoordinatorClient(account, normalizedCoordinator, (client) =>
+				client.RemoveKeyPackages({ kp_refs: served })
+			);
+		}
+	} catch (error) {
+		confirmed = false;
+		console.warn(
+			`[key-packages] stop publishing on ${getCoordinatorLabel(normalizedCoordinator)}: removal not confirmed`,
+			error instanceof Error ? error.message : error
+		);
+	}
+	void queryClient.invalidateQueries({
+		queryKey: chatQueryKeys.coordinators(account.pubkey)
+	});
+	return confirmed;
+}
+
+/**
+ * Remove an orphaned (or stale older) remote last-resort and put our held
+ * canonical package in its place, or let ensure mint one when we hold none.
+ * Matches Staircase's KeyPackageSweep: deletion of a stray last-resort must not
+ * leave the account unreachable, and publishing the held canonical directly
+ * avoids trusting a stale local publish marker.
+ */
+export async function removeOrphanedLastResortPackage(
+	keyPackageRef: string,
+	coordinatorKey: string
+): Promise<EnsureLastResortResult | undefined> {
+	const ownerPubkey = normalizePubKey(getActivePubkey());
+	const normalizedCoordinator = normalizePubKey(coordinatorKey);
+	await removeChatKeyPackage(keyPackageRef, { coordinatorKey: normalizedCoordinator });
+	const canonical = pickLastResortRecord(ownerPubkey);
+	if (canonical) {
+		await publishChatKeyPackage(canonical.keyPackageRef, normalizedCoordinator);
+		return undefined;
+	}
+	return ensureLastResortPublished(normalizedCoordinator);
 }
 
 let lastReconciledOwnerPubkey = '';
@@ -1179,6 +1311,65 @@ export function summarizeCoordinatorReachability(input: {
 	};
 }
 
+const FOREIGN_SEEN_KEY = 'cordn.foreignLastResortSeen';
+const FOREIGN_ADOPTED_KEY = 'cordn.foreignLastResortAdopted';
+/** A stray last-resort nobody links to within a day may be replaced by an install that is invitable nowhere. */
+const FOREIGN_ADOPTION_GRACE_MS = 24 * 60 * 60 * 1000;
+let foreignSeenByOwner: Record<string, Record<string, { ref: string; at: number }>> | null = null;
+let foreignAdoptedByOwner: Record<string, boolean> | null = null;
+
+function loadForeignSeen(): Record<string, Record<string, { ref: string; at: number }>> {
+	if (!foreignSeenByOwner) {
+		foreignSeenByOwner = {};
+		if (browser) {
+			try {
+				foreignSeenByOwner = JSON.parse(
+					localStorage.getItem(FOREIGN_SEEN_KEY) ?? '{}'
+				) as typeof foreignSeenByOwner;
+			} catch {
+				/* corrupted → start empty */
+			}
+		}
+	}
+	return foreignSeenByOwner!;
+}
+
+function saveForeignSeen() {
+	if (!browser || !foreignSeenByOwner) return;
+	try {
+		localStorage.setItem(FOREIGN_SEEN_KEY, JSON.stringify(foreignSeenByOwner));
+	} catch {
+		/* storage blocked: memory keeps the pass's view */
+	}
+}
+
+function loadForeignAdopted(): Record<string, boolean> {
+	if (!foreignAdoptedByOwner) {
+		foreignAdoptedByOwner = {};
+		if (browser) {
+			try {
+				foreignAdoptedByOwner = JSON.parse(
+					localStorage.getItem(FOREIGN_ADOPTED_KEY) ?? '{}'
+				) as typeof foreignAdoptedByOwner;
+			} catch {
+				/* corrupted → start empty */
+			}
+		}
+	}
+	return foreignAdoptedByOwner!;
+}
+
+function markForeignAdopted(ownerPubkey: string) {
+	loadForeignAdopted()[ownerPubkey] = true;
+	if (browser) {
+		try {
+			localStorage.setItem(FOREIGN_ADOPTED_KEY, JSON.stringify(foreignAdoptedByOwner));
+		} catch {
+			/* storage blocked: the once-per-session memory flag still bounds it */
+		}
+	}
+}
+
 let maintainReachabilityChain: Promise<void> = Promise.resolve();
 let lastMaintainAt = 0;
 let lastMaintainFingerprint = '';
@@ -1195,8 +1386,9 @@ function reachabilityFingerprint(ownerPubkey: string): string {
  * serves for us, then (unless opted out) publish the local last-resort where it
  * is missing — the staircase KeyPackageReconciler model, last-resort only (it
  * is the one package the meta document replicates, so every device can process
- * a Welcome against it). Never takes over a foreign last-resort and never
- * mints over a fleet-owned identity. Writes the callout's
+ * a Welcome against it). A foreign last-resort is only taken over by a fresh
+ * install that is invitable nowhere after a 24-hour grace; otherwise never
+ * minted over a fleet-owned identity. Writes the callout's
  * {@link reachabilityStore} summary from what was verified: a failed publish or
  * an opted-out run leaves the coordinator listed as uncovered.
  */
@@ -1218,8 +1410,9 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 	// Auto-coverage targets only: coordinators retired by an adopted retraction
 	// (fleet-wide purge) stay out of the automatic pass — explicit per-
 	// coordinator actions still reach them through ensureLastResortPublished.
-	const coordinatorKeys = dedupeStrings(listKnownCoordinatorKeys().map(normalizePubKey)).filter(
-		(key) => !isAutoCoverageRetired(ownerPubkey, key)
+	const allCoordinatorKeys = dedupeStrings(listKnownCoordinatorKeys().map(normalizePubKey));
+	const retiredCoordinatorKeys = new Set(
+		allCoordinatorKeys.filter((key) => isAutoCoverageRetired(ownerPubkey, key))
 	);
 	// Sweep dedupe stamp: the heartbeat sweep skips while this holds — a
 	// changed account or coordinator set (a group's coordinator, an added one)
@@ -1231,7 +1424,7 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 	// Parallel observation: one offline coordinator must not stall the rest
 	// (same as reconcilePublishedKeyPackagesForActiveAccount).
 	const observations = await Promise.all(
-		coordinatorKeys.map(async (coordinatorKey) => {
+		allCoordinatorKeys.map(async (coordinatorKey) => {
 			try {
 				const entries = await queryClient.fetchQuery({
 					queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, coordinatorKey, [ownerPubkey]),
@@ -1241,6 +1434,7 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 				});
 				return {
 					coordinatorKey,
+					entries,
 					summary: summarizeCoordinatorReachability({ entries, ownerPubkey, heldRefs })
 				};
 			} catch (error) {
@@ -1249,35 +1443,119 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 					`[key-packages] maintain: ${getCoordinatorLabel(coordinatorKey)} unreachable, skipping`,
 					error instanceof Error ? error.message : error
 				);
-				return { coordinatorKey, summary: undefined };
+				return { coordinatorKey, entries: undefined, summary: undefined };
 			}
 		})
+	);
+	// Retired coordinators are never published to or healed, but a package of
+	// ours a coordinator still serves after Stop publishing is asked for again.
+	await Promise.all(
+		observations
+			.filter(({ coordinatorKey }) => retiredCoordinatorKeys.has(coordinatorKey))
+			.map(async ({ coordinatorKey, entries }) => {
+				if (!entries) return;
+				const served = entries
+					.filter(
+						(entry) =>
+							normalizePubKey(entry.pk) === ownerPubkey &&
+							entry.last_resort &&
+							heldRefs.has(entry.kp_ref)
+					)
+					.map((entry) => entry.kp_ref);
+				if (served.length === 0) return;
+				try {
+					await withCoordinatorClient(manager.getActive()!, coordinatorKey, (client) =>
+						client.RemoveKeyPackages({ kp_refs: served })
+					);
+				} catch (error) {
+					console.warn(
+						`[key-packages] maintain: retired ${getCoordinatorLabel(coordinatorKey)} still serves our last-resort`,
+						error instanceof Error ? error.message : error
+					);
+				}
+			})
+	);
+	const activeObservations = observations.filter(
+		({ coordinatorKey }) => !retiredCoordinatorKeys.has(coordinatorKey)
 	);
 
 	// Mint gate: a served last-resort we do not hold means the fleet owns a
 	// canonical this device has not adopted — minting here would evict it and
 	// strand invites citing it. The migration banner's link/restore flow
 	// resolves those; this pass only publishes material we already hold.
-	const foreignObserved = observations.some(
+	const now = Date.now();
+	const seen = loadForeignSeen()[ownerPubkey] ?? {};
+	for (const { coordinatorKey, summary } of activeObservations) {
+		if (!summary) continue;
+		if (summary.lastResort && !summary.lastResort.held) {
+			const current = seen[coordinatorKey];
+			if (!current || current.ref !== summary.lastResort.ref) {
+				seen[coordinatorKey] = { ref: summary.lastResort.ref, at: now };
+			}
+		} else {
+			delete seen[coordinatorKey];
+		}
+	}
+	loadForeignSeen()[ownerPubkey] = seen;
+	saveForeignSeen();
+
+	const foreignObserved = activeObservations.some(
 		(observation) => observation.summary?.lastResort && !observation.summary.lastResort.held
 	);
+	const groups = await (await getChatStorage()).listGroups(ownerPubkey);
+	const adoptingFleet =
+		publish &&
+		!loadForeignAdopted()[ownerPubkey] &&
+		!isMultiDeviceActive(ownerPubkey) &&
+		groups.length === 0 &&
+		!localKeyPackages.some(
+			(entry) => entry.isLastResort && entry.publishedCoordinatorKeys.length > 0
+		) &&
+		activeObservations.some(({ coordinatorKey, summary }) => {
+			if (!summary?.lastResort || summary.lastResort.held) return false;
+			const first = seen[coordinatorKey];
+			return first?.ref === summary.lastResort.ref && now - first.at >= FOREIGN_ADOPTION_GRACE_MS;
+		});
+	let adoptedOne = false;
 	const stillUncovered = await Promise.all(
-		observations.map(async ({ coordinatorKey, summary }) => {
+		activeObservations.map(async ({ coordinatorKey, summary }) => {
 			if (!summary) return undefined; // unverifiable: neither a trigger nor a target
 			const uncovered = !summary.reachable;
 			// Observe-only (opted out): report, never write — the paths below
 			// publish (and repair markers), which must never happen behind the
 			// user's back.
 			if (!publish) return uncovered ? coordinatorKey : undefined;
-			// Foreign last-resort: never take over automatically.
-			if (summary.lastResort && !summary.lastResort.held) return undefined;
-			if (!summary.lastResort && !holdsLastResort && foreignObserved) {
+			// Foreign last-resort: never taken over automatically — except a
+			// fresh install invitable nowhere after the stray stood a full day
+			// (the dead previous install's package).
+			if (summary.lastResort && !summary.lastResort.held) {
+				const first = seen[coordinatorKey];
+				if (
+					adoptingFleet &&
+					first?.ref === summary.lastResort.ref &&
+					now - first.at >= FOREIGN_ADOPTION_GRACE_MS
+				) {
+					try {
+						await takeOverLastResort(coordinatorKey);
+						adoptedOne = true;
+						return undefined;
+					} catch (error) {
+						console.warn(
+							`[key-packages] maintain: could not replace stray last-resort on ${getCoordinatorLabel(coordinatorKey)}`,
+							error instanceof Error ? error.message : error
+						);
+					}
+				}
+				return undefined;
+			}
+			if (!summary.lastResort && !holdsLastResort && foreignObserved && !adoptingFleet) {
 				return uncovered ? coordinatorKey : undefined;
 			}
 			try {
 				// Reuses (and re-marks on drift) a held last-resort, publishes
 				// where one is missing; refuses foreign ones on its own observation.
 				await ensureLastResortPublished(coordinatorKey);
+				if (adoptingFleet) adoptedOne = true;
 				return undefined;
 			} catch (error) {
 				console.warn(
@@ -1288,6 +1566,7 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 			}
 		})
 	);
+	if (adoptedOne && adoptingFleet) markForeignAdopted(ownerPubkey);
 	reachabilityStore.ownerPubkey = ownerPubkey;
 	reachabilityStore.uncoveredCoordinatorKeys = stillUncovered.filter(
 		(key): key is string => key !== undefined

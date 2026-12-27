@@ -490,6 +490,52 @@ export async function addMembersToGroup(params: {
 	};
 }
 
+/**
+ * Replace existing members' leaves in one Commit ([RFC 9420 §12.4] Remove +
+ * Add proposals): the account is never left without them between two commits,
+ * and a repair requester whose local copy is broken gets a fresh Welcome
+ * without being churned by a separate removal. Mirrors Staircase
+ * `commitReplaceMembers`.
+ */
+export async function replaceMembersInGroup(params: {
+	state: ClientState;
+	removedLeafIndices: number[];
+	memberKeyPackages: KeyPackage[];
+}): Promise<{
+	newState: ClientState;
+	welcome: Welcome;
+	commitMessageBase64: string;
+	welcomeBase64: string;
+}> {
+	const cipherSuite = await getCordnCipherSuite();
+	const result = await createCommit({
+		context: { cipherSuite, authService: unsafeTestingAuthenticationService },
+		state: params.state,
+		ratchetTreeExtension: true,
+		extraProposals: [
+			...params.removedLeafIndices.map((removed) => ({
+				proposalType: defaultProposalTypes.remove,
+				remove: { removed }
+			})),
+			...params.memberKeyPackages.map((keyPackage) => ({
+				proposalType: defaultProposalTypes.add,
+				add: { keyPackage }
+			}))
+		]
+	});
+
+	if (!result.welcome) {
+		throw new Error('Commit did not produce a welcome message');
+	}
+
+	return {
+		newState: result.newState,
+		welcome: result.welcome.welcome,
+		commitMessageBase64: bytesToBase64(encode(mlsMessageEncoder, result.commit)),
+		welcomeBase64: encodeWelcomeBase64(result.welcome.welcome)
+	};
+}
+
 export function findMemberLeafIndexByStablePubkey(
 	state: ClientState,
 	stablePubkey: string

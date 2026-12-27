@@ -51,6 +51,47 @@ export function nextTipCreatedAt(nowSeconds: number, ...seen: number[]): number 
 	return Math.max(nowSeconds, ...seen.map((createdAt) => createdAt + 1));
 }
 
+/** How long a live group's Blossom sync chain keeps old documents (§12). */
+export const CHAIN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** One document of a group's `prev` chain (newest first) as a trim sees it. */
+export interface ChainTrimLink {
+	address: string;
+	issuedAt: number;
+	epoch: bigint;
+	cursor: number;
+}
+
+/**
+ * Where to cut a group's chain (`links`, newest first) so it keeps what was
+ * issued since `cutoff`: the index of the first document to delete, `links.length`
+ * for none. Mirrors Staircase's `chainTrimStart`: the head and the newest
+ * commit point (the lowest-cursor document of the head's epoch) are kept
+ * whatever their age, and only an old contiguous end is cut. A mid-chain gap
+ * would end every later walk there, so a clock-skewed newer document below
+ * keeps everything above it; an undated document (issuedAt 0) is kept too.
+ */
+export function chainTrimStart(links: readonly ChainTrimLink[], cutoff: number): number {
+	if (links.length === 0) return 0;
+	const headEpoch = links[0]!.epoch;
+	let commitPoint = 0;
+	for (let index = 1; index < links.length; index += 1) {
+		const link = links[index]!;
+		if (link.epoch !== headEpoch) continue;
+		const current = links[commitPoint]!;
+		if (link.cursor < current.cursor || (link.cursor === current.cursor && index > commitPoint)) {
+			commitPoint = index;
+		}
+	}
+	let from = links.length;
+	while (from - 1 > commitPoint) {
+		const issuedAt = links[from - 1]!.issuedAt;
+		if (issuedAt <= 0 || issuedAt >= cutoff) break;
+		from -= 1;
+	}
+	return from;
+}
+
 /**
  * NIP-44 v2 self-seal to the DEK's own pubkey (spec §7). Confidentiality only.
  * The injected seal is bound to the DEK keypair; `pubkey` is the DEK's own
@@ -192,7 +233,7 @@ export interface GroupSnapshot {
 
 /** Per-group outcome of reconciliation (spec §8, §10). */
 export type ReconcileOutcome =
-	'seeded' | 'fast-forwarded' | 'fork-resolved' | 'converged' | 'skipped';
+	'seeded' | 'fast-forwarded' | 'fork-resolved' | 'fork-kept' | 'converged' | 'skipped';
 
 /** The adopted group-document identity for a live group (spec §10 rank input). */
 export interface AppliedDocument {
@@ -239,7 +280,7 @@ export type ForkDecisionSource = 'coordinator-order' | 'third-party' | 'rank';
 export interface StoredForkDecision {
 	/** The FORK epoch (the racing Commits' produced epoch) — not the document's. */
 	epoch: string;
-	/** Epoch fingerprint of the winning branch's state at resolution time. */
+	/** Epoch fingerprint of the winning branch AT `epoch` (never a later epoch's). */
 	fingerprint: string;
 	by: ForkDecisionSource;
 }
@@ -285,17 +326,35 @@ export function decideGroupDocumentApply(params: {
  */
 export async function decideForkResolution(params: {
 	forkEpoch: string;
-	incomingFingerprint: string;
+	/** Incoming branch's fingerprint AT `forkEpoch` (not at the doc's current epoch). */
+	incomingFingerprint?: string;
+	/** Local branch's fingerprint AT `forkEpoch`. */
+	localFingerprint?: string;
 	branch?: { kind: 'live' | 'dead'; sinceEpoch: string };
 	verdict?: boolean;
 	recorded?: StoredForkDecision;
 	rank: () => boolean | Promise<boolean>;
 }): Promise<{ adopt: boolean; by: ForkDecisionSource }> {
-	const { forkEpoch, incomingFingerprint, branch, verdict, recorded } = params;
-	if (branch) return { adopt: branch.kind === 'dead', by: 'coordinator-order' };
+	const { forkEpoch, incomingFingerprint, localFingerprint, branch, verdict, recorded } = params;
+	// A branch mark only speaks for the fork epoch it belongs to.
+	if (branch && branch.sinceEpoch === forkEpoch) {
+		return { adopt: branch.kind === 'dead', by: 'coordinator-order' };
+	}
 	if (verdict !== undefined) return { adopt: verdict, by: 'third-party' };
-	if (recorded && recorded.epoch === forkEpoch) {
-		return { adopt: recorded.fingerprint === incomingFingerprint, by: recorded.by };
+	// Fingerprint is "epochHex:…"; ignore pre-fix records stored at a later epoch.
+	if (
+		recorded &&
+		recorded.epoch === forkEpoch &&
+		recorded.fingerprint.startsWith(`${BigInt(forkEpoch).toString(16)}:`)
+	) {
+		if (incomingFingerprint !== undefined) {
+			return { adopt: recorded.fingerprint === incomingFingerprint, by: recorded.by };
+		}
+		// Incoming doc sits past forkEpoch on its chain: our branch is the recorded
+		// winner iff the recorded fingerprint is OUR fork-epoch fingerprint.
+		if (localFingerprint !== undefined) {
+			return { adopt: recorded.fingerprint !== localFingerprint, by: recorded.by };
+		}
 	}
 	return { adopt: await params.rank(), by: 'rank' };
 }
@@ -318,8 +377,10 @@ export function noteStateFingerprint(
 	state: ClientState,
 	cap: number = RETAINED_FINGERPRINTS
 ): Record<string, string> {
-	const next = { ...(held ?? {}) };
-	next[state.groupContext.epoch.toString()] = stateFingerprint(state);
+	const key = state.groupContext.epoch.toString();
+	const fingerprint = stateFingerprint(state);
+	if (held?.[key] === fingerprint) return held;
+	const next: Record<string, string> = { ...(held ?? {}), [key]: fingerprint };
 	const epochs = Object.keys(next)
 		.map((epoch) => BigInt(epoch))
 		.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -370,8 +431,8 @@ export interface ForkBranchRank {
  * Spec §10.3 fork rank: `true` = adopt `theirs`. With commit-point docs on both
  * sides the LOWER commit cursor wins — the coordinator's order read off the
  * chains. Where a side has none, the live documents decide: higher cursor, then
- * the lexicographically greater content address. A side with no live document
- * loses to anything. Deterministic, commutative, idempotent — the shared floor.
+ * the lexicographically greater content address. If either side has no live
+ * document, adopt the incoming (liveness floor). Deterministic, idempotent.
  */
 export function forkRankAdoptsTheirs(ours: ForkBranchRank, theirs: ForkBranchRank): boolean {
 	if (ours.commit && theirs.commit) {
@@ -973,21 +1034,24 @@ export function diffStaleGroupEpochs(params: {
  * its state cannot support. A linked device seeding from that document starts
  * after the missed Commits and can never open the later epochs (the incident
  * this guard comes from: epoch 9 published at cursor 297, first app message it
- * could apply was 205). `staleMark` and `firstUnopenedCursor` are the durable
- * missed-update evidence; `skippedSiblingCommit` is an epoch transition this
- * device could not derive. Staircase filters the same `behind` groups out of
- * its reseal path.
+ * could apply was 205). Unbridged epoch transitions (`skippedSiblingCommit`,
+ * dead branch, or unopenable evidence while not on the group's line) are the
+ * missed-update signal; Staircase filters the same `behind` groups out.
  */
 export function isGroupDocumentPublishable(group: {
 	staleMark?: unknown;
 	firstUnopenedCursor?: number;
 	skippedSiblingCommit?: unknown;
+	branch?: { kind: 'live' | 'dead'; sinceEpoch: string };
+	lineCursor?: number;
 }): boolean {
-	return (
-		group.staleMark === undefined &&
-		group.firstUnopenedCursor === undefined &&
-		group.skippedSiblingCommit === undefined
-	);
+	// Unapplied epoch transitions (sibling Commit skipped, lost branch) mean the
+	// sealed state cannot support fetchCursor. Historical unopenable payloads on
+	// a group already proven on-line (`lineCursor`, the `foreign-keys` verdict)
+	// are off-line-sender traffic, not missed Commits (staircase `!g.behind`).
+	if (group.skippedSiblingCommit !== undefined || group.branch?.kind === 'dead') return false;
+	if (group.lineCursor !== undefined) return true;
+	return group.staleMark === undefined && group.firstUnopenedCursor === undefined;
 }
 
 /**

@@ -17,9 +17,14 @@ import {
 import {
 	onGroupStateAdvance,
 	isMultiDeviceActive,
+	reconcileMultiDeviceGroupDocument,
 	reconcileMultiDeviceNow,
 	reconcileTipForOutbound
 } from '$lib/services/multiDevice.svelte';
+import {
+	DEFAULT_COORDINATOR_PAGE_LIMIT,
+	fetchGroupMessagesPages
+} from '$lib/services/coordinatorPagination';
 import { createChatKeyPackage, pruneZombieKeyPackages } from '$lib/services/chatKeyPackages.svelte';
 import {
 	addMembersToGroup,
@@ -29,6 +34,7 @@ import {
 	getCordnGroupMetadataExtension,
 	parseConsumedPublishedKeyPackage,
 	removeMemberFromGroup,
+	replaceMembersInGroup,
 	updateGroupMetadataExtension,
 	SelfRemovalNotSupportedError,
 	type CordnGroupMetadata
@@ -829,11 +835,22 @@ export function reloadChatGroupsForOwner(ownerPubkey?: string) {
  * The in-memory store is repopulated by the caller via the active-account
  * reload, or directly via reloadChatGroupsForOwner for the active owner.
  */
-export async function importChatGroups(groups: StoredChatGroup[]): Promise<void> {
+/**
+ * Add missing groups from a backup. A group this device already has is left
+ * exactly as it is (never rolled back to the backup's older state); returns
+ * how many groups were actually added.
+ */
+export async function importChatGroups(groups: StoredChatGroup[]): Promise<number> {
 	const storage = await getChatStorage();
+	const existingIds = new Set((await storage.listGroups()).map((group) => group.id));
+	let added = 0;
 	for (const group of groups) {
+		if (existingIds.has(group.id)) continue;
 		await storage.putGroup(toStoredGroupData(group));
+		existingIds.add(group.id);
+		added += 1;
 	}
+	return added;
 }
 
 function encodeState(state: ClientState): string {
@@ -1034,18 +1051,11 @@ async function catchUpGroupBeforeOutboundOperation(
 	}
 	const hasCursor = group.fetchCursor > 0;
 
-	let result: {
-		messages: Array<{ cursor: number; at: number; msg_64: string }>;
-	};
+	let messages: Array<{ cursor: number; createdAt: number; opaqueMessageBase64: string }>;
 	try {
-		result = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
-			client.FetchManyGroupMessages({
-				groups: [
-					{
-						gid,
-						after: hasCursor ? group.fetchCursor : undefined
-					}
-				]
+		messages = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
+			fetchGroupMessagesPages(client, {
+				groups: [{ gid, after: hasCursor ? group.fetchCursor : undefined }]
 			})
 		);
 	} catch (error) {
@@ -1057,16 +1067,9 @@ async function catchUpGroupBeforeOutboundOperation(
 		return requireChatGroup(group.id);
 	}
 
-	if (result.messages.length > 0) {
+	if (messages.length > 0) {
 		// Ingestion errors (including poison) must propagate - they indicate real problems
-		await applyIncomingChatGroupMessages(
-			group,
-			result.messages.map((message) => ({
-				cursor: message.cursor,
-				createdAt: message.at,
-				opaqueMessageBase64: message.msg_64
-			}))
-		);
+		await applyIncomingChatGroupMessages(group, messages);
 		return requireChatGroup(group.id);
 	}
 
@@ -1116,7 +1119,8 @@ export async function confirmChatGroupDelivery(groupId: string): Promise<boolean
 		const result = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
 			client.FetchManyGroupMessages(
 				{
-					groups: [{ gid, after: group.fetchCursor > 0 ? group.fetchCursor : undefined }]
+					groups: [{ gid, after: group.fetchCursor > 0 ? group.fetchCursor : undefined }],
+					limit: DEFAULT_COORDINATOR_PAGE_LIMIT
 				},
 				// Fail closed and FAST (same 8s as PostGroupMessage): an answer slower
 				// than this just fails the confirm and the head retries next pass —
@@ -1422,19 +1426,18 @@ async function settleUnconfirmedOwnCommit(
 	if (outstanding.length === 0) return;
 	const state = decodeStoredGroupState(group);
 	const gid = groupIdDecoder.decode(state.groupContext.groupId);
-	let messages: Array<{ msg_64: string }>;
+	let messages: Array<{ opaqueMessageBase64: string }>;
 	try {
-		const result = await withCoordinatorClientRetry(account, group.coordinatorKey, (client) =>
-			client.FetchManyGroupMessages({
+		messages = await withCoordinatorClientRetry(account, group.coordinatorKey, (client) =>
+			fetchGroupMessagesPages(client, {
 				groups: [{ gid, after: group.fetchCursor || undefined }]
 			})
 		);
-		messages = result.messages;
 	} catch {
 		throw new CommitUnconfirmedError(group.id);
 	}
 	for (const operation of outstanding) {
-		if (messages.some((message) => message.msg_64 === operation.commitMessageBase64)) {
+		if (messages.some((message) => message.opaqueMessageBase64 === operation.commitMessageBase64)) {
 			throw new CommitUnconfirmedError(group.id);
 		}
 		markOwnCommitLost(
@@ -1565,7 +1568,7 @@ async function adoptOwnCommitEvidence(params: {
 	posted: { cursor: number; msg64: string };
 	/** Post-window messages the caller already fetched (the invite's sync pass
 	 *  covers the identical window) — reused instead of a duplicate fetch. */
-	fetchedMessages?: Array<{ cursor: number; msg_64: string }>;
+	fetchedMessages?: Array<{ cursor: number; opaqueMessageBase64: string }>;
 }): Promise<{
 	epochFingerprints: Record<string, string>;
 	branch?: { kind: 'live' | 'dead'; sinceEpoch: string };
@@ -1584,20 +1587,24 @@ async function adoptOwnCommitEvidence(params: {
 		try {
 			const windowMessages =
 				params.fetchedMessages ??
-				(
-					await withCoordinatorClientRetry(params.account, params.group.coordinatorKey, (client) =>
-						client.FetchManyGroupMessages({
+				(await withCoordinatorClientRetry(params.account, params.group.coordinatorKey, (client) =>
+					fetchGroupMessagesPages(
+						client,
+						{
 							groups: [
 								{
 									gid: groupIdDecoder.decode(params.preState.groupContext.groupId),
 									after: params.group.fetchCursor || undefined
 								}
 							]
-						})
+						},
+						{ maxCursor: params.posted.cursor }
 					)
-				).messages;
+				));
 			const earlier = windowMessages
-				.filter((m) => m.cursor < params.posted.cursor && m.msg_64 !== params.posted.msg64)
+				.filter(
+					(m) => m.cursor < params.posted.cursor && m.opaqueMessageBase64 !== params.posted.msg64
+				)
 				.sort((a, b) => a.cursor - b.cursor);
 			if (earlier.length === 0) {
 				lost = false;
@@ -1608,7 +1615,7 @@ async function adoptOwnCommitEvidence(params: {
 				for (const message of earlier) {
 					const probed = await probeSealedMessage({
 						state: probeState,
-						sealedMsg64: message.msg_64,
+						sealedMsg64: message.opaqueMessageBase64,
 						localStablePubkey: normalizePubKey(params.account.pubkey)
 					});
 					probeState = probed.state;
@@ -1975,6 +1982,8 @@ const KEY_PACKAGE_CONSUME_CONCURRENCY = 8;
 export async function inviteChatGroupMembers(input: {
 	groupId: string;
 	targets: ChatGroupInviteTarget[];
+	/** Re-add existing members in the same Commit (Remove + Add) instead of refusing them. */
+	replaceExisting?: boolean;
 	/** A repair re-add of an existing member: never greeted as a newcomer. */
 	skipGreeting?: boolean;
 }): Promise<ChatGroupInviteResult> {
@@ -1993,6 +2002,7 @@ export async function inviteChatGroupMembers(input: {
 			targetStablePubkey: string;
 			keyPackageReference: string;
 			keyPackage: KeyPackage;
+			replaceLeafIndex?: number;
 		}> = [];
 
 		// Consume in bounded batches: each call targets a distinct identity, so there
@@ -2030,8 +2040,16 @@ export async function inviteChatGroupMembers(input: {
 					);
 				}
 				const targetStablePubkey = consumedPk;
-				if (findMemberLeafIndexByStablePubkey(state, targetStablePubkey) >= 0) {
-					throw new Error('This identity is already a group member. Reinvites are not supported.');
+				const existingLeafIndex = findMemberLeafIndexByStablePubkey(state, targetStablePubkey);
+				if (existingLeafIndex >= 0) {
+					if (!input.replaceExisting) {
+						throw new Error(
+							'This identity is already a group member. Reinvites are not supported.'
+						);
+					}
+					if (targetStablePubkey === normalizePubKey(account.pubkey)) {
+						throw new SelfRemovalNotSupportedError(group.id);
+					}
 				}
 				const memberKeyPackage = await parseConsumedPublishedKeyPackage({
 					stablePubkey: consumedPk,
@@ -2040,7 +2058,8 @@ export async function inviteChatGroupMembers(input: {
 				targets.push({
 					targetStablePubkey,
 					keyPackageReference: consumeResult.keyPackage.kp_ref,
-					keyPackage: memberKeyPackage
+					keyPackage: memberKeyPackage,
+					...(existingLeafIndex >= 0 ? { replaceLeafIndex: existingLeafIndex } : {})
 				});
 			} catch (error) {
 				failures.push({
@@ -2072,10 +2091,20 @@ export async function inviteChatGroupMembers(input: {
 			return { group, failures };
 		}
 
-		const commitResult = await addMembersToGroup({
-			state,
-			memberKeyPackages: uniqueTargets.map((target) => target.keyPackage)
-		});
+		const removedLeafIndices = uniqueTargets
+			.map((target) => target.replaceLeafIndex)
+			.filter((leaf): leaf is number => leaf !== undefined);
+		const commitResult =
+			removedLeafIndices.length > 0
+				? await replaceMembersInGroup({
+						state,
+						removedLeafIndices,
+						memberKeyPackages: uniqueTargets.map((target) => target.keyPackage)
+					})
+				: await addMembersToGroup({
+						state,
+						memberKeyPackages: uniqueTargets.map((target) => target.keyPackage)
+					});
 
 		const sealedAddCommit = await sealForPosting({
 			state,
@@ -2127,8 +2156,8 @@ export async function inviteChatGroupMembers(input: {
 		// the new epoch and marks the group stale.
 		const syncBaseGroup = requireChatGroup(group.id);
 		const hasCursor = group.fetchCursor > 0;
-		const result = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
-			client.FetchManyGroupMessages({
+		const messages = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
+			fetchGroupMessagesPages(client, {
 				groups: [
 					{
 						gid: groupIdDecoder.decode(state.groupContext.groupId),
@@ -2142,11 +2171,7 @@ export async function inviteChatGroupMembers(input: {
 		const sync = await syncChatGroupMessages({
 			group,
 			workingGroup,
-			messages: result.messages.map((message) => ({
-				cursor: message.cursor,
-				createdAt: message.at,
-				opaqueMessageBase64: message.msg_64
-			})),
+			messages,
 			pendingEpochOperations,
 			coordinatorClient: getCoordinatorClient(account, group.coordinatorKey),
 			localStablePubkey: normalizePubKey(account.pubkey),
@@ -2182,7 +2207,7 @@ export async function inviteChatGroupMembers(input: {
 				newStateBase64: syncBaseGroup.stateBase64,
 				posted: { cursor: posted.cursor, msg64: sealedAddCommit.msg_64 },
 				// The sync pass above already fetched this exact post window.
-				fetchedMessages: result.messages
+				fetchedMessages: messages
 			})
 		);
 
@@ -2197,7 +2222,10 @@ export async function inviteChatGroupMembers(input: {
 		nextGroup.snapshots = replaceTentativeSnapshot(nextGroup.snapshots, tentativeSnapshot);
 
 		replaceGroup(group.id, nextGroup);
-		if (!input.skipGreeting) {
+		if (
+			!input.skipGreeting &&
+			uniqueTargets.some((target) => target.replaceLeafIndex === undefined)
+		) {
 			// Fire-and-forget: a greeting that cannot be queued must not fail the invite.
 			void greetNewMembers(nextGroup.id, nextGroup.metadata?.name ?? '').catch(() => {});
 		}
@@ -2212,11 +2240,13 @@ export async function inviteChatGroupMember(input: {
 	groupId: string;
 	identifier: string;
 	expectedStablePubkey: string;
+	replaceExisting?: boolean;
 	skipGreeting?: boolean;
 }): Promise<StoredChatGroup> {
 	const result = await inviteChatGroupMembers({
 		groupId: input.groupId,
 		targets: [{ identifier: input.identifier, expectedStablePubkey: input.expectedStablePubkey }],
+		replaceExisting: input.replaceExisting,
 		skipGreeting: input.skipGreeting
 	});
 	if (result.failures.length > 0) {
@@ -2599,21 +2629,15 @@ async function applyIncomingChatGroupMessages(
 	if (recoveryAfter !== undefined) {
 		const gid = groupIdDecoder.decode(state.groupContext.groupId);
 		try {
-			const result = await withCoordinatorClientRetry(account, group.coordinatorKey, (client) =>
-				client.FetchManyGroupMessages({
-					groups: [{ gid, after: recoveryAfter - 1 }]
-				})
+			const recoveredPages = await withCoordinatorClientRetry(
+				account,
+				group.coordinatorKey,
+				(client) => fetchGroupMessagesPages(client, { groups: [{ gid, after: recoveryAfter - 1 }] })
 			);
 			const cursors = new Set(ingestMessages.map((message) => message.cursor));
 			ingestMessages = [
 				...ingestMessages,
-				...result.messages
-					.filter((message) => message.gid === gid && !cursors.has(message.cursor))
-					.map((message) => ({
-						cursor: message.cursor,
-						createdAt: message.at,
-						opaqueMessageBase64: message.msg_64
-					}))
+				...recoveredPages.filter((message) => message.gid === gid && !cursors.has(message.cursor))
 			].sort((a, b) => a.cursor - b.cursor);
 			recoveryFetched = true;
 		} catch {
@@ -2636,6 +2660,14 @@ async function applyIncomingChatGroupMessages(
 		// were proven unopenable — record it so the fetch never repeats. Only on
 		// a SUCCESSFUL fetch: an unreachable coordinator must retry next pass.
 		workingGroup.syncIssues = markDropIssuesRecovered(workingGroup.syncIssues);
+	}
+
+	// The ingest awaited network/decrypt work; a delete (or a different group
+	// reusing the id after delete+rejoin) that won the race must not be undone by
+	// writing this group back, nor record issues/repairs for it.
+	const liveGroup = getChatGroup(group.id);
+	if (!liveGroup || liveGroup !== group) {
+		return { group, received: [], issues: [], poisoned: false };
 	}
 
 	const nextGroup = buildPersistedChatGroup({
@@ -2932,19 +2964,20 @@ export async function runChatGroupCatchUpCheck(groupId: string): Promise<ChatGro
 
 		const fromCursor = snapshots[0].cursor;
 		const gid = groupIdDecoder.decode(decodeStoredGroupState(group).groupContext.groupId);
-		const result = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
-			client.FetchManyGroupMessages({
-				// The contract requires a positive cursor; a snapshot at 0 means
-				// "from the start", which is an absent `after`.
-				groups: [{ gid, after: fromCursor > 0 ? fromCursor : undefined }]
-			})
-		);
-		const messages = result.messages
+		const messages = (
+			await withCoordinatorClient(account, group.coordinatorKey, (client) =>
+				fetchGroupMessagesPages(client, {
+					// The contract requires a positive cursor; a snapshot at 0 means
+					// "from the start", which is an absent `after`.
+					groups: [{ gid, after: fromCursor > 0 ? fromCursor : undefined }]
+				})
+			)
+		)
 			.filter((message) => message.gid === gid)
 			.map((message) => ({
 				cursor: message.cursor,
-				createdAt: message.at,
-				opaqueMessageBase64: message.msg_64
+				createdAt: message.createdAt,
+				opaqueMessageBase64: message.opaqueMessageBase64
 			}))
 			.sort((a, b) => a.cursor - b.cursor);
 
@@ -3058,6 +3091,8 @@ export async function runChatGroupCatchUpCheck(groupId: string): Promise<ChatGro
 export interface ChatGroupRepairResult {
 	/** True only when the replay advanced the epoch with no unresolved row. */
 	repaired: boolean;
+	/** True when the state came from a linked device's group document instead. */
+	viaDocument?: boolean;
 	/** The replay discovered that this account was removed from the group. */
 	removed: boolean;
 	/** Cursors fetched for the replay (from the beginning of retained history). */
@@ -3095,23 +3130,55 @@ export interface ChatGroupRepairResult {
  *   group's multi-device document (the publish guard skips behind groups).
  */
 export async function repairChatGroup(groupId: string): Promise<ChatGroupRepairResult> {
+	const activeAccount = requireActiveAccount('You must be logged in to repair this group');
+	const initial = requireChatGroup(groupId);
+	assertChatGroupIsActive(initial);
+	const initialEpoch = decodeStoredGroupState(initial).groupContext.epoch;
+
+	// Multi-device: a skipped shared-leaf Commit can never be replayed from the
+	// stream (its UpdatePath private keys exist only in the committer's state).
+	// Converge from the sibling's group document FIRST — before taking the group
+	// lock, because fastForwardGroup takes that lock itself.
+	if (isMultiDeviceActive(normalizePubKey(activeAccount.pubkey))) {
+		const outcome = await reconcileMultiDeviceGroupDocument(groupId).catch(() => 'no-tip' as const);
+		if (outcome === 'fast-forwarded' || outcome === 'fork-resolved') {
+			const adopted = getChatGroup(groupId);
+			if (
+				adopted &&
+				!adopted.skippedSiblingCommit &&
+				decodeStoredGroupState(adopted).groupContext.epoch >= initialEpoch
+			) {
+				return {
+					repaired: true,
+					viaDocument: true,
+					removed: adopted.status === 'removed',
+					checked: 0,
+					recovered: 0,
+					oldEpoch: initialEpoch.toString(),
+					newEpoch: decodeStoredGroupState(adopted).groupContext.epoch.toString()
+				};
+			}
+		}
+	}
+
 	return runGroupOperation(groupId, async () => {
-		const account = requireActiveAccount('You must be logged in to repair this group');
+		const account = activeAccount;
 		const group = requireChatGroup(groupId);
 		assertChatGroupIsActive(group);
 
 		const state = decodeStoredGroupState(group);
 		const oldEpoch = state.groupContext.epoch;
 		const gid = groupIdDecoder.decode(state.groupContext.groupId);
-		const result = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
-			client.FetchManyGroupMessages({ groups: [{ gid }] })
-		);
-		const messages = result.messages
+		const messages = (
+			await withCoordinatorClient(account, group.coordinatorKey, (client) =>
+				fetchGroupMessagesPages(client, { groups: [{ gid }] })
+			)
+		)
 			.filter((message) => message.gid === gid)
 			.map((message) => ({
 				cursor: message.cursor,
-				createdAt: message.at,
-				opaqueMessageBase64: message.msg_64
+				createdAt: message.createdAt,
+				opaqueMessageBase64: message.opaqueMessageBase64
 			}))
 			.sort((a, b) => a.cursor - b.cursor);
 
@@ -3308,26 +3375,14 @@ export async function recoverPoisonedChatGroup(groupId: string): Promise<boolean
 		const gid = groupIdDecoder.decode(state.groupContext.groupId);
 
 		try {
-			const result = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
-				client.FetchManyGroupMessages({
-					groups: [
-						{
-							gid,
-							after: healthySnapshot.cursor
-						}
-					]
+			const replayMessages = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
+				fetchGroupMessagesPages(client, {
+					groups: [{ gid, after: healthySnapshot.cursor }]
 				})
 			);
 
 			// Replay through ingestion pipeline
-			const sync = await applyIncomingChatGroupMessages(
-				restoredGroup,
-				result.messages.map((message) => ({
-					cursor: message.cursor,
-					createdAt: message.at,
-					opaqueMessageBase64: message.msg_64
-				}))
-			);
+			const sync = await applyIncomingChatGroupMessages(restoredGroup, replayMessages);
 
 			// If replay poisoned the group again, it is unrecoverable
 			if (isChatGroupPoisoned(sync.group)) {
@@ -3341,7 +3396,7 @@ export async function recoverPoisonedChatGroup(groupId: string): Promise<boolean
 			console.info('[recovery] successful recovery from snapshot', {
 				groupId,
 				recoveredEpoch: healthySnapshot.epoch,
-				messagesReplayed: result.messages.length
+				messagesReplayed: replayMessages.length
 			});
 
 			return true;

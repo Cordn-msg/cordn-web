@@ -3,6 +3,7 @@ import {
 	chunkCoordinatorAcks,
 	chunkCoordinatorGroups,
 	collectCoordinatorPages,
+	fetchGroupMessagesPages,
 	forEachCoordinatorPage
 } from './coordinatorPagination';
 
@@ -62,5 +63,58 @@ describe('coordinator pagination', () => {
 				'test'
 			)
 		).rejects.toThrow('repeating test continuation');
+	});
+
+	test('fetchGroupMessagesPages always sends a bounded limit and follows continuation pages', async () => {
+		const invoke = vi
+			.fn()
+			.mockResolvedValueOnce({
+				messages: [{ gid: 'g', cursor: 2, at: 20, msg_64: 'b' }],
+				next: { groups: [{ gid: 'g', after: 2 }], limit: 100 }
+			})
+			.mockResolvedValueOnce({ messages: [{ gid: 'g', cursor: 1, at: 10, msg_64: 'a' }] });
+
+		const result = await fetchGroupMessagesPages(
+			{ FetchManyGroupMessages: invoke },
+			{ groups: [{ gid: 'g' }] }
+		);
+
+		expect(invoke.mock.calls[0][0]).toEqual({
+			groups: [{ gid: 'g' }],
+			limit: 100
+		});
+		expect(invoke.mock.calls[1][0]).toEqual({
+			groups: [{ gid: 'g', after: 2 }],
+			limit: 100
+		});
+		expect(result.map((m) => m.cursor)).toEqual([1, 2]);
+	});
+
+	test('fetchGroupMessagesPages stops paging at maxCursor and drops rows above it', async () => {
+		const invoke = vi
+			.fn()
+			.mockResolvedValueOnce({
+				messages: [{ gid: 'g', cursor: 10, at: 10, msg_64: 'a' }],
+				next: { groups: [{ gid: 'g', after: 10 }], limit: 100 }
+			})
+			.mockResolvedValueOnce({
+				messages: [
+					{ gid: 'g', cursor: 15, at: 15, msg_64: 'b' },
+					{ gid: 'g', cursor: 20, at: 20, msg_64: 'c' }
+				],
+				next: { groups: [{ gid: 'g', after: 20 }], limit: 100 }
+			})
+			.mockResolvedValueOnce({
+				messages: [{ gid: 'g', cursor: 25, at: 25, msg_64: 'd' }]
+			});
+
+		const result = await fetchGroupMessagesPages(
+			{ FetchManyGroupMessages: invoke },
+			{ groups: [{ gid: 'g' }] },
+			{ maxCursor: 18 }
+		);
+
+		expect(invoke).toHaveBeenCalledTimes(2);
+		expect(result.map((m) => m.cursor)).toEqual([10, 15]);
 	});
 });

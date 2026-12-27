@@ -180,6 +180,30 @@ describe('foreground recovery triggers', () => {
 		]);
 	});
 
+	test('a timing-out backlog batch neither stops later batches nor excludes groups from the live subscription', async () => {
+		const many = Array.from({ length: 26 }, (_, i) => ({
+			id: `g${i}`,
+			coordinatorKey: 'bb'.repeat(32),
+			fetchCursor: 1
+		}));
+		groups.mockReturnValue(many);
+		const fetchMany = vi
+			.fn()
+			.mockRejectedValueOnce(new Error('Coordinator request timed out after 20000ms'))
+			.mockResolvedValueOnce({ messages: [] });
+		const subscribe = vi.fn((_input: { groups: unknown[] }) => new Promise<never>(() => {}));
+		client.current = { FetchManyGroupMessages: fetchMany, SubscribeManyGroupMessages: subscribe };
+
+		await start();
+
+		await vi.waitFor(() => expect(subscribe).toHaveBeenCalledTimes(1));
+		expect(fetchMany).toHaveBeenCalledTimes(2);
+		expect(fetchMany.mock.calls[0]![0].groups).toHaveLength(25);
+		expect(fetchMany.mock.calls[1]![0].groups).toHaveLength(1);
+		expect(fetchMany.mock.calls[0]![1]).toMatchObject({ timeoutDegraded: false });
+		expect(subscribe.mock.calls[0]![0].groups).toHaveLength(26);
+	});
+
 	test('stopping a group without a watch leaves registered watches intact', async () => {
 		const aborts: Array<ReturnType<typeof vi.fn>> = [];
 		groups.mockReturnValue([{ id: 'group', coordinatorKey: 'bb'.repeat(32), fetchCursor: 1 }]);

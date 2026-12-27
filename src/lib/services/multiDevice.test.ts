@@ -33,6 +33,7 @@ import {
 	classifyChainDescent,
 	forkRankAdoptsTheirs,
 	stateFingerprint,
+	noteStateFingerprint,
 	diffLocalAhead,
 	diffStaleGroupEpochs,
 	isGroupDocumentPublishable,
@@ -66,7 +67,9 @@ import {
 	type TipGroupPointer,
 	type TipPointer,
 	DocumentUnsealError,
-	MultiDeviceError
+	MultiDeviceError,
+	CHAIN_RETENTION_MS,
+	chainTrimStart
 } from './multiDevice';
 import { nip44 } from 'applesauce-core/helpers/encryption';
 import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
@@ -543,6 +546,16 @@ describe('stateFingerprint (spec §10 detection)', () => {
 		// Two Commits from one base epoch (different v) differ — the fork signal.
 		expect(stateFingerprint(state(5, 'g1', 'a'))).not.toBe(stateFingerprint(state(5, 'g1', 'b')));
 	});
+
+	test('noteStateFingerprint reuses the held map when the epoch fingerprint is unchanged', () => {
+		const at = (epoch: number, v: string) =>
+			clientStateDecoder(fakeStateBytes(epoch, 'g1', v), 0)![0];
+		const held = noteStateFingerprint(undefined, at(5, 'a'));
+		expect(noteStateFingerprint(held, at(5, 'a'))).toBe(held);
+		const moved = noteStateFingerprint(held, at(6, 'b'));
+		expect(moved).not.toBe(held);
+		expect(moved['6']).toBe(stateFingerprint(at(6, 'b')));
+	});
 });
 
 describe('decideForkResolution (spec §10 resolution: evidence over rank)', () => {
@@ -555,7 +568,7 @@ describe('decideForkResolution (spec §10 resolution: evidence over rank)', () =
 			await decideForkResolution({
 				forkEpoch: '5',
 				incomingFingerprint: INCOMING,
-				branch: { kind: 'live', sinceEpoch: '6' },
+				branch: { kind: 'live', sinceEpoch: '5' },
 				rank
 			})
 		).toEqual({ adopt: false, by: 'coordinator-order' });
@@ -563,7 +576,7 @@ describe('decideForkResolution (spec §10 resolution: evidence over rank)', () =
 			await decideForkResolution({
 				forkEpoch: '5',
 				incomingFingerprint: INCOMING,
-				branch: { kind: 'dead', sinceEpoch: '6' },
+				branch: { kind: 'dead', sinceEpoch: '5' },
 				rank
 			})
 		).toEqual({ adopt: true, by: 'coordinator-order' });
@@ -590,6 +603,7 @@ describe('decideForkResolution (spec §10 resolution: evidence over rank)', () =
 				forkEpoch: '5',
 				incomingFingerprint: INCOMING,
 				recorded: { epoch: '5', fingerprint: LOCAL, by: 'third-party' },
+				localFingerprint: LOCAL,
 				rank: () => true
 			})
 		).toEqual({ adopt: false, by: 'third-party' });
@@ -611,6 +625,73 @@ describe('decideForkResolution (spec §10 resolution: evidence over rank)', () =
 				rank: () => true
 			})
 		).toEqual({ adopt: true, by: 'rank' });
+	});
+
+	test('a recorded fingerprint stored at the wrong epoch is ignored and rank decides', async () => {
+		// Pre-fix builds stored the resolving state's current-epoch fingerprint (1e = 30)
+		// under the fork epoch key (8): it must never bind as a keep-ours vote.
+		const rank = vi.fn(() => true);
+		expect(
+			await decideForkResolution({
+				forkEpoch: '8',
+				incomingFingerprint: '8:theirs',
+				localFingerprint: '8:ours',
+				recorded: { epoch: '8', fingerprint: '1e:old-current-fp', by: 'third-party' },
+				rank
+			})
+		).toEqual({ adopt: true, by: 'rank' });
+		expect(rank).toHaveBeenCalledTimes(1);
+	});
+
+	test('a branch mark only speaks for its own sinceEpoch, not a different forkEpoch', async () => {
+		const rank = vi.fn(() => true);
+		expect(
+			await decideForkResolution({
+				forkEpoch: '8',
+				incomingFingerprint: INCOMING,
+				branch: { kind: 'live', sinceEpoch: '137' },
+				rank
+			})
+		).toEqual({ adopt: true, by: 'rank' });
+		expect(rank).toHaveBeenCalledTimes(1);
+	});
+
+	test('a recorded fork-epoch winner matches later documents via fork-epoch fingerprints or falls back safely', async () => {
+		// Incoming branch fingerprint at fork epoch 8 still equals recorded winner even
+		// when the incoming document itself has moved on to a later epoch (caller passes
+		// the chain-derived fork-epoch fingerprint, not the doc's epoch-30 fingerprint).
+		expect(
+			await decideForkResolution({
+				forkEpoch: '8',
+				incomingFingerprint: '8:winner',
+				localFingerprint: '8:ours',
+				recorded: { epoch: '8', fingerprint: '8:winner', by: 'third-party' },
+				rank: () => false
+			})
+		).toEqual({ adopt: true, by: 'third-party' });
+
+		// Fork-epoch fingerprint of the incoming branch unavailable on a trimmed
+		// chain: our branch is still the recorded winner iff recorded fp is ours.
+		expect(
+			await decideForkResolution({
+				forkEpoch: '8',
+				localFingerprint: '8:ours',
+				recorded: { epoch: '8', fingerprint: '8:ours', by: 'rank' },
+				rank: () => true
+			})
+		).toEqual({ adopt: false, by: 'rank' });
+
+		// Neither fork-epoch fingerprint known → commutative rank decides, never a
+		// blind keep-ours loop from a mismatched current-epoch fingerprint.
+		const rank = vi.fn(() => true);
+		expect(
+			await decideForkResolution({
+				forkEpoch: '8',
+				recorded: { epoch: '8', fingerprint: '30:old-current-fp', by: 'third-party' },
+				rank
+			})
+		).toEqual({ adopt: true, by: 'rank' });
+		expect(rank).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -1426,6 +1507,27 @@ describe('isGroupDocumentPublishable (never seal a behind state)', () => {
 			})
 		).toBe(false);
 	});
+
+	test('a group on the line (lineCursor) with leftover historical unopenable marks is publishable', () => {
+		// Exact live shape from group 48ea: epoch-138 current state, lineCursor
+		// current, stale firstUnopenedCursor/staleMark from cursor 2354.
+		expect(
+			isGroupDocumentPublishable({
+				staleMark: { cursor: 2354, unopenableCount: 54 },
+				firstUnopenedCursor: 2354,
+				lineCursor: 2643
+			})
+		).toBe(true);
+	});
+
+	test('a dead branch blocks reseal even if a stale lineCursor is present', () => {
+		expect(
+			isGroupDocumentPublishable({
+				lineCursor: 2643,
+				branch: { kind: 'dead', sinceEpoch: '137' }
+			})
+		).toBe(false);
+	});
 });
 
 describe('diffStaleGroupEpochs (spec §10.5 owed-push record: strictly-ahead local epochs)', () => {
@@ -1531,5 +1633,60 @@ describe('DocumentUnsealError (fork-MR scenario G: unopenable documents)', () =>
 
 	test('it refines MultiDeviceError, so existing callers keep their semantics', () => {
 		expect(new DocumentUnsealError('x')).toBeInstanceOf(MultiDeviceError);
+	});
+});
+
+describe('chainTrimStart (spec §12, 30-day group chain history)', () => {
+	const now = 100 * CHAIN_RETENTION_MS;
+	const cutoff = now - CHAIN_RETENTION_MS;
+	const link = (
+		address: string,
+		issuedAt: number,
+		epoch = 1n,
+		cursor = 0
+	): {
+		address: string;
+		issuedAt: number;
+		epoch: bigint;
+		cursor: number;
+	} => ({ address, issuedAt, epoch, cursor });
+
+	test('keeps the head and fresh links, cuts only the old contiguous end', () => {
+		const links = [
+			link('head', now, 3n),
+			link('fresh', cutoff + 1, 2n),
+			link('old-1', cutoff - 1, 1n),
+			link('old-2', cutoff - 100, 0n)
+		];
+		expect(chainTrimStart(links, cutoff)).toBe(2);
+	});
+
+	test('keeps the newest commit point of the head epoch even when old', () => {
+		const links = [
+			link('head', now, 2n, 10),
+			link('commit-point', cutoff - 500, 2n, 5),
+			link('older-epoch', cutoff - 600, 1n, 4)
+		];
+		expect(chainTrimStart(links, cutoff)).toBe(2);
+	});
+
+	test('a clock-skewed newer link stops the cut above it', () => {
+		const links = [
+			link('head', now, 3n),
+			link('old-above', cutoff - 100, 2n),
+			link('newer-clock', cutoff + 1000, 1n),
+			link('oldest', cutoff - 200, 0n)
+		];
+		expect(chainTrimStart(links, cutoff)).toBe(3);
+	});
+
+	test('an undated link is kept with everything above it', () => {
+		const links = [link('head', now, 3n), link('undated', 0, 2n), link('oldest', cutoff - 200, 1n)];
+		expect(chainTrimStart(links, cutoff)).toBe(2);
+	});
+
+	test('nothing to trim or no links', () => {
+		expect(chainTrimStart([], cutoff)).toBe(0);
+		expect(chainTrimStart([link('head', now), link('fresh', cutoff)], cutoff)).toBe(2);
 	});
 });

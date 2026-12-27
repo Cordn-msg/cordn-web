@@ -52,4 +52,19 @@ describe('coordinator read backoff', () => {
 		vi.advanceTimersByTime(2_000);
 		expect(() => throwIfCoordinatorInReadBackoff(COORDINATOR)).not.toThrow();
 	});
+
+	test('a drip of repeated failures inside a window cannot hold the breaker open forever', () => {
+		markCoordinatorDegraded(COORDINATOR, 'offline');
+		for (let i = 0; i < 5; i++) {
+			vi.advanceTimersByTime(10_000);
+			markCoordinatorDegraded(COORDINATOR, 'still failing');
+		}
+		// 50 s of repeated failures: the original window still governs.
+		expect(() => throwIfCoordinatorInReadBackoff(COORDINATOR)).toThrow(/unreachable/);
+		vi.advanceTimersByTime(11_000);
+		expect(() => throwIfCoordinatorInReadBackoff(COORDINATOR)).not.toThrow();
+		// Once expired, a new real failure re-arms a fresh half-open window.
+		markCoordinatorDegraded(COORDINATOR, 'failed probe');
+		expect(() => throwIfCoordinatorInReadBackoff(COORDINATOR)).toThrow(/unreachable/);
+	});
 });

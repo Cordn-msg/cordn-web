@@ -10,9 +10,11 @@ import {
 	createCordnMetadataCapabilities,
 	createCredential,
 	encodeWelcomeBase64,
+	findMemberLeafIndexByStablePubkey,
 	getCordnCipherSuite,
 	joinGroupFromWelcome,
-	makeNobleEd25519Signature
+	makeNobleEd25519Signature,
+	replaceMembersInGroup
 } from './chatMlsUtils';
 
 describe('addMembersToGroup()', () => {
@@ -66,6 +68,55 @@ describe('addMembersToGroup()', () => {
 			expect(getGroupMembers(joinedState)).toHaveLength(3);
 		}
 	});
+	test('replaces an existing member in one Commit with one Welcome for the new key package', async () => {
+		const cipherSuite = await getCordnCipherSuite();
+		const context = { cipherSuite, authService: unsafeTestingAuthenticationService };
+		const creator = await generateKeyPackage({
+			credential: createCredential('aa'.repeat(32)),
+			capabilities: createCordnMetadataCapabilities(),
+			cipherSuite
+		});
+		const state = await createGroup({
+			context,
+			groupId: new TextEncoder().encode('replace-member-test'),
+			keyPackage: creator.publicPackage,
+			privateKeyPackage: creator.privatePackage
+		});
+		const oldBob = await generateKeyPackage({
+			credential: createCredential('bb'.repeat(32)),
+			capabilities: createCordnMetadataCapabilities(),
+			cipherSuite
+		});
+		const added = await addMembersToGroup({
+			state,
+			memberKeyPackages: [oldBob.publicPackage]
+		});
+		const newBob = await generateKeyPackage({
+			credential: createCredential('bb'.repeat(32)),
+			capabilities: createCordnMetadataCapabilities(),
+			cipherSuite
+		});
+		const leaf = findMemberLeafIndexByStablePubkey(added.newState, 'bb'.repeat(32));
+
+		const replaced = await replaceMembersInGroup({
+			state: added.newState,
+			removedLeafIndices: [leaf],
+			memberKeyPackages: [newBob.publicPackage]
+		});
+
+		expect(replaced.newState.groupContext.epoch).toBe(2n);
+		expect(getGroupMembers(replaced.newState)).toHaveLength(2);
+		expect(
+			findMemberLeafIndexByStablePubkey(replaced.newState, 'bb'.repeat(32))
+		).toBeGreaterThanOrEqual(0);
+		const joined = await joinGroupFromWelcome({
+			welcomeBase64: encodeWelcomeBase64(replaced.welcome),
+			keyPackage: newBob.publicPackage,
+			privateKeyPackage: newBob.privatePackage
+		});
+		expect(joined.groupContext.epoch).toBe(2n);
+	});
+
 	describe('Ed25519 noble fallback', () => {
 		test('roundtrips and stays interoperable with subtle-generated PKCS8 keys', async () => {
 			const sig = makeNobleEd25519Signature();

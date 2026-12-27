@@ -119,6 +119,8 @@ export interface GroupMessageIngestionTarget {
 	 *  resolved, so a re-offered old cursor must neither re-raise it nor hold
 	 *  the stream. */
 	healedCursor?: number;
+	/** Fork race mark for one epoch (`sinceEpoch` = racing branch epoch). */
+	branch?: { kind: 'live' | 'dead'; sinceEpoch: string };
 }
 
 export interface RawChatGroupMessage {
@@ -673,6 +675,9 @@ function recordSyncIssue(
  *  recovery keys on. Shared by the writer and the matchers so rewording the
  *  message can't silently disable recovery. */
 const DECRYPT_FAILED_DETAIL = 'Sealed payload decrypt failed';
+/** Off-line sender payload moved past while on the group's line (not a drop). */
+export const OFF_LINE_SENDER_DETAIL =
+	"Moved past a message sealed with keys this group does not use (a member's client is out of step)";
 
 function isUnrecoveredDropIssue(issue: StoredChatSyncIssue): boolean {
 	return !issue.recovered && issue.detail.startsWith(DECRYPT_FAILED_DETAIL);
@@ -954,6 +959,26 @@ export async function ingestChatGroupMessages(params: {
 					continue;
 				}
 				const detail = errorMessage(error);
+				// On the group's line (staircase onLineNow): another member's message
+				// already opened at this epoch and nothing since put it in doubt, so a
+				// group Commit would have opened here. What does not open was sealed
+				// with keys the group does not use — record and move past immediately,
+				// never park or mark behind / unpublishable.
+				if (
+					group.lineCursor !== undefined &&
+					group.skippedSiblingCommit === undefined &&
+					group.staleMark === undefined &&
+					group.branch?.kind !== 'dead'
+				) {
+					recordSyncIssue(group, issues, {
+						cursor: message.cursor,
+						createdAt: message.createdAt,
+						detail: `${OFF_LINE_SENDER_DETAIL}: ${detail}`
+					});
+					group.fetchCursor = message.cursor;
+					group.lastCursor = Math.max(group.lastCursor, message.cursor);
+					continue;
+				}
 				// Multi-device (§10.6): the seal hides the epoch, so a device behind a
 				// sibling Commit cannot distinguish "ahead of my epoch" from "corrupt"
 				// at this layer — the epochAhead gate below never gets to see these.
@@ -1211,10 +1236,21 @@ export async function ingestChatGroupMessages(params: {
 				sender !== undefined &&
 				params.localStablePubkey !== undefined &&
 				safeNormalizePubKey(sender) !== safeNormalizePubKey(params.localStablePubkey);
-			if (group.state.groupContext?.epoch !== epochBefore) {
+			const epochAfter =
+				processed.kind === 'applicationMessage' || processed.kind === 'newState'
+					? (processed.newState?.groupContext.epoch ?? epochBefore)
+					: epochBefore;
+			if (
+				processed.kind === 'newState' &&
+				group.branch?.kind === 'live' &&
+				!wasMessageRejectedByCallback(processed)
+			) {
+				// Applying a stream Commit on this line settles the fork mark for good.
+				group.branch = undefined;
+			}
+			if (epochAfter !== epochBefore && !thirdParty) {
 				// The line does not cross an epoch this device produced itself.
-				if (thirdParty) group.lineCursor = Math.max(group.lineCursor ?? 0, message.cursor);
-				else group.lineCursor = undefined;
+				group.lineCursor = undefined;
 			} else if (thirdParty) {
 				group.lineCursor = Math.max(group.lineCursor ?? 0, message.cursor);
 			}

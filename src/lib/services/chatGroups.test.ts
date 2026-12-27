@@ -9,10 +9,13 @@ const createWorkingChatGroupSessionMock = vi.fn();
 const buildPersistedChatGroupMock = vi.fn();
 const enqueuePendingEpochOperationMock = vi.fn();
 const removeMemberFromGroupMock = vi.fn();
+const replaceMembersInGroupMock = vi.fn();
 const getCoordinatorClientMock = vi.fn();
 const pruneZombieKeyPackagesMock = vi.fn().mockResolvedValue(undefined);
 const createSelfUpdateCommitMock = vi.fn();
 const reconcileTipForOutboundMock = vi.fn();
+const mdActiveMock = vi.fn((_owner?: string) => false);
+const reconcileMultiDeviceGroupDocMock = vi.fn(async (_gid: string) => 'no-tip');
 const greetNewMembersMock = vi.fn().mockResolvedValue(undefined);
 const unrecoveredDropHorizonMock = vi
 	.fn<(group: unknown) => number | undefined>()
@@ -115,7 +118,9 @@ vi.mock('$lib/services/multiDevice.svelte', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/services/multiDevice.svelte')>();
 	return {
 		...actual,
-		reconcileTipForOutbound: reconcileTipForOutboundMock
+		reconcileTipForOutbound: reconcileTipForOutboundMock,
+		isMultiDeviceActive: mdActiveMock,
+		reconcileMultiDeviceGroupDocument: reconcileMultiDeviceGroupDocMock
 	};
 });
 
@@ -139,6 +144,7 @@ vi.mock('$lib/services/chatMlsUtils', async (importOriginal) => ({
 	getCordnGroupMetadataExtension: vi.fn(),
 	parseConsumedPublishedKeyPackage: vi.fn(),
 	removeMemberFromGroup: removeMemberFromGroupMock,
+	replaceMembersInGroup: replaceMembersInGroupMock,
 	SelfRemovalNotSupportedError: class SelfRemovalNotSupportedError extends Error {
 		constructor(groupId: string) {
 			super(`Removing the active member is not supported in group: ${groupId}`);
@@ -749,9 +755,10 @@ describe('inviteChatGroupMembers()', () => {
 		// the adopt probe reuses its bytes (no duplicate fetch), and the fresh
 		// group skips the pre-op catch-up. No `after: 0` on the wire, ever.
 		expect(fetchManyGroupMessages).toHaveBeenCalledTimes(1);
-		expect(fetchManyGroupMessages).toHaveBeenCalledWith({
-			groups: [{ gid: 'd', after: undefined }]
-		});
+		expect(fetchManyGroupMessages).toHaveBeenCalledWith(
+			{ groups: [{ gid: 'd', after: undefined }], limit: 100 },
+			{ timeout: 20000, timeoutDegraded: undefined }
+		);
 		expect(listAvailableKeyPackages).not.toHaveBeenCalled();
 	});
 
@@ -812,6 +819,38 @@ describe('inviteChatGroupMembers()', () => {
 			skipGreeting: true
 		});
 
+		expect(greetNewMembersMock).not.toHaveBeenCalled();
+	});
+
+	test('re-adds an existing member with one atomic replace Commit, never a greeting', async () => {
+		const { inviteChatGroupMembers } = await import('./chatGroups.svelte');
+		const mls = await import('$lib/services/chatMlsUtils');
+		await setupHappyInvite();
+		vi.mocked(mls.findMemberLeafIndexByStablePubkey).mockReturnValue(4);
+		replaceMembersInGroupMock.mockReset().mockResolvedValue({
+			newState: {
+				groupContext: {
+					groupId: new Uint8Array([100]),
+					epoch: 3n,
+					treeHash: new Uint8Array([1]),
+					confirmedTranscriptHash: new Uint8Array([2])
+				}
+			},
+			commitMessageBase64: 'replace-commit',
+			welcome: {}
+		});
+
+		await inviteChatGroupMembers({
+			groupId: 'demo',
+			targets: [{ identifier: 'ref-1', expectedStablePubkey: carolPk }],
+			replaceExisting: true,
+			skipGreeting: true
+		});
+
+		expect(replaceMembersInGroupMock).toHaveBeenCalledWith(
+			expect.objectContaining({ removedLeafIndices: [4] })
+		);
+		expect(mls.addMembersToGroup).not.toHaveBeenCalled();
 		expect(greetNewMembersMock).not.toHaveBeenCalled();
 	});
 });
@@ -985,6 +1024,156 @@ describe('snapshot persistence', () => {
 		expect(loaded2!.snapshots).toBeUndefined();
 
 		await storage.deleteGroup(groupId);
+	});
+});
+
+describe('importChatGroups()', () => {
+	test('adds missing groups and leaves an existing group untouched', async () => {
+		const { importChatGroups } = await import('./chatGroups.svelte');
+		const { getChatStorage } = await import('$lib/storage/chatStorage');
+		const storage = await getChatStorage();
+		const existingId = 'import-existing';
+		const missingId = 'import-missing';
+		await storage.putGroup({
+			id: existingId,
+			ownerPubkey: 'aa'.repeat(32),
+			coordinatorKey: 'cc'.repeat(32),
+			createdAt: 1,
+			lastCursor: 9,
+			fetchCursor: 9,
+			status: 'active',
+			stateBytes: new Uint8Array([9]),
+			messages: [],
+			syncIssues: []
+		});
+		const base = {
+			ownerPubkey: 'aa'.repeat(32),
+			coordinatorKey: 'cc'.repeat(32),
+			createdAt: 2,
+			stateBase64: 'AQ==',
+			lastCursor: 1,
+			fetchCursor: 1,
+			messages: [],
+			syncIssues: [],
+			snapshots: [],
+			joinEpoch: 0n,
+			metadata: { name: 'from backup' }
+		};
+		try {
+			const added = await importChatGroups([
+				{ ...base, id: existingId },
+				{ ...base, id: missingId }
+			]);
+			expect(added).toBe(1);
+			expect((await storage.getGroup(existingId))?.stateBytes).toEqual(new Uint8Array([9]));
+			expect(await storage.getGroup(missingId)).toBeDefined();
+		} finally {
+			await storage.deleteGroup(existingId);
+			await storage.deleteGroup(missingId);
+		}
+	});
+});
+
+describe('delete during in-flight ingestion', () => {
+	async function setupRace(groupId: string) {
+		const mod = await import('./chatGroups.svelte');
+		const sessions = await import('$lib/services/chatGroupSessions.svelte');
+		await mod.ensureGroupsLoaded();
+		const group = {
+			id: groupId,
+			ownerPubkey: 'aa'.repeat(32),
+			coordinatorKey: 'ee'.repeat(32),
+			createdAt: 1,
+			stateBase64: 'AA==',
+			lastCursor: 0,
+			fetchCursor: 0,
+			messages: [],
+			syncIssues: [],
+			snapshots: [],
+			joinEpoch: 0n,
+			metadata: { name: 'race' }
+		};
+		clientStateDecoderMock.mockReset().mockReturnValue([
+			{
+				groupContext: {
+					groupId: new Uint8Array([100]),
+					epoch: 1n,
+					treeHash: new Uint8Array([1]),
+					confirmedTranscriptHash: new Uint8Array([2])
+				},
+				ratchetTree: [],
+				groupActiveState: { kind: 'active' }
+			}
+		]);
+		requireActiveAccountMock.mockReset().mockReturnValue({ pubkey: 'aa'.repeat(32) });
+		createWorkingChatGroupSessionMock.mockReset().mockReturnValue({
+			messages: [],
+			syncIssues: [],
+			fetchCursor: 0,
+			lastCursor: 0
+		});
+		let release!: () => void;
+		vi.mocked(sessions.syncChatGroupMessages)
+			.mockReset()
+			.mockImplementation(
+				() =>
+					new Promise((resolve) => {
+						release = () =>
+							resolve({
+								workingGroup: { messages: [], syncIssues: [] },
+								received: [],
+								issues: []
+							} as never);
+					})
+			);
+		mod.chatGroupsStore.groups = [group as StoredChatGroup];
+		getCoordinatorClientMock.mockReturnValue({});
+		const pending = mod.ingestIncomingChatGroupMessages(groupId, [
+			{ cursor: 1, createdAt: 1, opaqueMessageBase64: 'echo' }
+		]);
+		await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+		return { ...mod, pending, release, group: group as StoredChatGroup };
+	}
+
+	test('an ingest batch finishing after delete does not resurrect the group', async () => {
+		const { chatGroupsStore, deleteChatGroup, pending, release } = await setupRace('delete-race');
+		deleteChatGroup('delete-race');
+		release();
+		await pending;
+
+		expect(
+			chatGroupsStore.groups.find((candidate) => candidate.id === 'delete-race')
+		).toBeUndefined();
+	});
+
+	test('an ingest batch cannot overwrite a group recreated with the same id', async () => {
+		const { chatGroupsStore, deleteChatGroup, persistGroup, pending, release } =
+			await setupRace('delete-rejoin-race');
+		deleteChatGroup('delete-rejoin-race');
+		const replacement = {
+			id: 'delete-rejoin-race',
+			ownerPubkey: 'aa'.repeat(32),
+			coordinatorKey: 'ee'.repeat(32),
+			createdAt: 2,
+			stateBase64: 'AQ==',
+			lastCursor: 9,
+			fetchCursor: 9,
+			messages: [],
+			syncIssues: [],
+			snapshots: [],
+			joinEpoch: 0n,
+			metadata: { name: 'new copy' }
+		};
+		persistGroup(replacement);
+		release();
+		await pending;
+
+		const current = chatGroupsStore.groups.find(
+			(candidate) => candidate.id === 'delete-rejoin-race'
+		);
+		expect(current?.stateBase64).toBe('AQ==');
+		expect(current?.metadata?.name).toBe('new copy');
+		deleteChatGroup('delete-rejoin-race');
 	});
 });
 
@@ -1802,7 +1991,10 @@ describe('runChatGroupCatchUpCheck()', () => {
 
 		const result = await runChatGroupCatchUpCheck(group.id);
 
-		expect(fetch).toHaveBeenCalledWith({ groups: [{ gid: 'd', after: undefined }] });
+		expect(fetch).toHaveBeenCalledWith(
+			{ groups: [{ gid: 'd', after: undefined }], limit: 100 },
+			{ timeout: 20000, timeoutDegraded: undefined }
+		);
 		// Each snapshot sees only what came after it: replaying cursor 3 on the
 		// cursor-5 state would re-apply messages that state already contains.
 		expect(
@@ -1944,6 +2136,8 @@ describe('repairChatGroup()', () => {
 				groupActiveState: { kind: 'active' }
 			}
 		]);
+		mdActiveMock.mockReset().mockReturnValue(false);
+		reconcileMultiDeviceGroupDocMock.mockReset().mockResolvedValue('no-tip');
 		requireActiveAccountMock.mockReset();
 		requireActiveAccountMock.mockReturnValue({ pubkey: myPk });
 		createWorkingChatGroupSessionMock.mockReset();
@@ -2001,7 +2195,10 @@ describe('repairChatGroup()', () => {
 
 		const result = await repairChatGroup(group.id);
 
-		expect(fetch).toHaveBeenCalledWith({ groups: [{ gid: 'd' }] });
+		expect(fetch).toHaveBeenCalledWith(
+			{ groups: [{ gid: 'd' }], limit: 100 },
+			{ timeout: 20000, timeoutDegraded: undefined }
+		);
 		expect(result).toEqual({
 			repaired: true,
 			removed: false,
@@ -2025,6 +2222,66 @@ describe('repairChatGroup()', () => {
 		expect(after.messages.at(-1)?.cursor).toBe(457);
 		expect(after.messages.map((message) => message.cursor)).toContain(336);
 		expect(after.epochFingerprints?.['15']).toBeDefined();
+	});
+
+	test('with multi-device, converges from the sibling document before any history replay', async () => {
+		const { chatGroupsStore, repairChatGroup } = await import('./chatGroups.svelte');
+		const group = makeGroup('repair-md-doc');
+		chatGroupsStore.groups = [group];
+		mdActiveMock.mockReturnValue(true);
+		clientStateDecoderMock.mockImplementation(() => [
+			{
+				groupContext: {
+					groupId: new Uint8Array([100]),
+					epoch: group.stateBase64 === 'AQ==' ? 15n : 9n,
+					treeHash: new Uint8Array([1]),
+					confirmedTranscriptHash: new Uint8Array([2])
+				},
+				ratchetTree: [],
+				groupActiveState: { kind: 'active' }
+			}
+		]);
+		reconcileMultiDeviceGroupDocMock.mockImplementationOnce(async () => {
+			group.stateBase64 = 'AQ==';
+			group.skippedSiblingCommit = undefined;
+			return 'fast-forwarded';
+		});
+		const fetch = vi.fn();
+		getCoordinatorClientMock.mockReturnValue({ FetchManyGroupMessages: fetch });
+
+		const result = await repairChatGroup(group.id);
+
+		expect(reconcileMultiDeviceGroupDocMock).toHaveBeenCalledWith(group.id);
+		expect(fetch).not.toHaveBeenCalled();
+		expect(result).toMatchObject({
+			repaired: true,
+			viaDocument: true,
+			oldEpoch: '9',
+			newEpoch: '15'
+		});
+	});
+
+	test('with multi-device, stops after an equal-epoch fork-resolved document adoption', async () => {
+		const { chatGroupsStore, repairChatGroup } = await import('./chatGroups.svelte');
+		const group = makeGroup('repair-md-fork-equal');
+		chatGroupsStore.groups = [group];
+		mdActiveMock.mockReturnValue(true);
+		reconcileMultiDeviceGroupDocMock.mockImplementationOnce(async () => {
+			group.skippedSiblingCommit = undefined;
+			return 'fork-resolved';
+		});
+		const fetch = vi.fn();
+		getCoordinatorClientMock.mockReturnValue({ FetchManyGroupMessages: fetch });
+
+		const result = await repairChatGroup(group.id);
+
+		expect(fetch).not.toHaveBeenCalled();
+		expect(result).toMatchObject({
+			repaired: true,
+			viaDocument: true,
+			oldEpoch: '9',
+			newEpoch: '9'
+		});
 	});
 
 	test('writes nothing when the replay does not advance the epoch', async () => {

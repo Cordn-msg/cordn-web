@@ -726,4 +726,31 @@ describe('healed floor (resolved unopenable evidence)', () => {
 		expect(group.staleMark).toEqual({ cursor: 11, unopenableCount: 1 });
 		expect(group.syncIssues.map((issue) => issue.cursor)).toEqual([11]);
 	});
+
+	test('on the group line (lineCursor, no behind marks) an unopenable payload moves past without behind marks', async () => {
+		const group = { ...makeGroup(undefined), lineCursor: 105 };
+		const result = await ingestChatGroupMessages({
+			group,
+			messages: [message(106)],
+			mdActive: true
+		});
+
+		expect(group.fetchCursor).toBe(106);
+		expect(group.staleMark).toBeUndefined();
+		expect(group.firstUnopenedCursor).toBeUndefined();
+		expect(result.issues[0]?.detail).toMatch(/keys this group does not use/);
+	});
+
+	test('lineCursor does NOT move past unopenable payloads while a sibling Commit is skipped', async () => {
+		const group = {
+			...makeGroup(undefined),
+			id: 'sibling-skip-hold-test',
+			lineCursor: 105,
+			skippedSiblingCommit: { epoch: '5', cursor: 105 }
+		};
+		await ingestChatGroupMessages({ group, messages: [message(106)], mdActive: true });
+
+		expect(group.staleMark).toEqual({ cursor: 106, unopenableCount: 1 });
+		expect(group.fetchCursor).toBeLessThan(106);
+	});
 });

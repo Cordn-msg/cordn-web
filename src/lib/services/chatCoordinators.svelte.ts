@@ -435,9 +435,14 @@ export function markCoordinatorUsed(pubkey: string, relayHints?: string[]) {
 }
 
 /** Retire coordinators from automatic coverage for `ownerPubkey` (see
- *  `autoPublishRetiredByOwner`). Only existing profiles with no live group of
- *  that owner are retired: usage is the re-arm. */
-export function retireAutoCoverage(ownerPubkey: string, pubkeys: string[]): void {
+ *  `autoPublishRetiredByOwner`). Unless `force` is set (the account's own
+ *  single-device Stop publishing), only existing profiles with no live group
+ *  of that owner are retired: usage is the re-arm. */
+export function retireAutoCoverage(
+	ownerPubkey: string,
+	pubkeys: string[],
+	options: { force?: boolean } = {}
+): void {
 	const owner = normalizePubKey(ownerPubkey);
 	const targets = pubkeys.map(normalizePubKey);
 	if (!targets.length) return;
@@ -446,7 +451,7 @@ export function retireAutoCoverage(ownerPubkey: string, pubkeys: string[]): void
 	);
 	let changed = false;
 	for (const coordinatorKey of targets) {
-		if (liveCoordinators.has(coordinatorKey)) continue;
+		if (!options.force && liveCoordinators.has(coordinatorKey)) continue;
 		if (!getChatCoordinator(coordinatorKey)) continue; // no profile → never an auto target
 		autoPublishRetiredByOwner[owner] ??= {};
 		if (autoPublishRetiredByOwner[owner]![coordinatorKey] !== undefined) continue;
