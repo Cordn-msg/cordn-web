@@ -954,6 +954,7 @@ class IndexedDbChatStorage implements ChatStorage {
 			const messageStore = transaction.objectStore(MESSAGE_STORE);
 			const messageLedgerStore = transaction.objectStore(MESSAGE_LEDGER_STORE);
 			const syncIssueStore = transaction.objectStore(SYNC_ISSUE_STORE);
+			const syncIssueIndex = syncIssueStore.index('groupId');
 			const snapshotStore = transaction.objectStore(SNAPSHOT_STORE);
 			const writtenMessageCursors: number[] = [];
 			transaction.onerror = () =>
@@ -1031,6 +1032,18 @@ class IndexedDbChatStorage implements ChatStorage {
 							writeMissing(known);
 						};
 					}
+				}
+			};
+			// Keyed by [groupId, cursor, detail]: plain put never removes rows whose
+			// detail changed or that were cleared in memory — they resurrect on the
+			// next load. Mirror exactly by deleting stale keys in this transaction.
+			const keepIssues = new Set(
+				group.syncIssues.map((issue) => `${issue.cursor}\u0000${issue.detail}`)
+			);
+			const issueKeysRequest = syncIssueIndex.getAllKeys(IDBKeyRange.only(group.id));
+			issueKeysRequest.onsuccess = () => {
+				for (const key of issueKeysRequest.result as Array<[string, number, string]>) {
+					if (!keepIssues.has(`${key[1]}\u0000${key[2]}`)) syncIssueStore.delete(key);
 				}
 			};
 			for (const issue of group.syncIssues) {

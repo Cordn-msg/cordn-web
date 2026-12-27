@@ -110,4 +110,28 @@ describe('getGroupMessagesPage (indexeddb)', () => {
 
 		await storage.deleteGroup(id);
 	});
+
+	test('putGroup removes stored sync issues that were dropped or renamed in memory', async () => {
+		const storage = await getChatStorage();
+		const id = `issues-${crypto.randomUUID()}`;
+		const base = makeGroup(id, [5]);
+		await storage.putGroup({
+			...base,
+			syncIssues: [
+				{ cursor: 3, createdAt: 1, detail: 'Sealed payload decrypt failed: old tag' },
+				{ cursor: 4, createdAt: 1, detail: 'Sealed payload decrypt failed: other' }
+			]
+		});
+		await storage.putGroup({
+			...base,
+			syncIssues: [{ cursor: 4, createdAt: 1, detail: 'Sealed payload decrypt failed: other' }]
+		});
+
+		const group = await storage.getGroup(id);
+		expect(group?.syncIssues).toEqual([
+			{ cursor: 4, createdAt: 1, detail: 'Sealed payload decrypt failed: other' }
+		]);
+
+		await storage.deleteGroup(id);
+	});
 });
