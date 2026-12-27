@@ -33,6 +33,7 @@ import {
 	classifyChainDescent,
 	forkRankAdoptsTheirs,
 	stateFingerprint,
+	noteStateFingerprint,
 	diffLocalAhead,
 	diffStaleGroupEpochs,
 	isGroupDocumentPublishable,
@@ -545,6 +546,16 @@ describe('stateFingerprint (spec §10 detection)', () => {
 		// Two Commits from one base epoch (different v) differ — the fork signal.
 		expect(stateFingerprint(state(5, 'g1', 'a'))).not.toBe(stateFingerprint(state(5, 'g1', 'b')));
 	});
+
+	test('noteStateFingerprint reuses the held map when the epoch fingerprint is unchanged', () => {
+		const at = (epoch: number, v: string) =>
+			clientStateDecoder(fakeStateBytes(epoch, 'g1', v), 0)![0];
+		const held = noteStateFingerprint(undefined, at(5, 'a'));
+		expect(noteStateFingerprint(held, at(5, 'a'))).toBe(held);
+		const moved = noteStateFingerprint(held, at(6, 'b'));
+		expect(moved).not.toBe(held);
+		expect(moved['6']).toBe(stateFingerprint(at(6, 'b')));
+	});
 });
 
 describe('decideForkResolution (spec §10 resolution: evidence over rank)', () => {
@@ -614,6 +625,22 @@ describe('decideForkResolution (spec §10 resolution: evidence over rank)', () =
 				rank: () => true
 			})
 		).toEqual({ adopt: true, by: 'rank' });
+	});
+
+	test('a recorded fingerprint stored at the wrong epoch is ignored and rank decides', async () => {
+		// Pre-fix builds stored the resolving state's current-epoch fingerprint (1e = 30)
+		// under the fork epoch key (8): it must never bind as a keep-ours vote.
+		const rank = vi.fn(() => true);
+		expect(
+			await decideForkResolution({
+				forkEpoch: '8',
+				incomingFingerprint: '8:theirs',
+				localFingerprint: '8:ours',
+				recorded: { epoch: '8', fingerprint: '1e:old-current-fp', by: 'third-party' },
+				rank
+			})
+		).toEqual({ adopt: true, by: 'rank' });
+		expect(rank).toHaveBeenCalledTimes(1);
 	});
 
 	test('a branch mark only speaks for its own sinceEpoch, not a different forkEpoch', async () => {

@@ -651,14 +651,9 @@ async function fetchCoordinatorGroupBacklog(input: {
 	account: IAccount;
 	client: coordinatorClient;
 	groups: WatchableGroup[];
-}): Promise<{
-	completedGroupIds: Set<string>;
-	failedGroupIds: Set<string>;
-	ingestedCount: number;
-}> {
+}): Promise<{ completedGroupIds: Set<string>; ingestedCount: number }> {
 	const groupsByGid = new Map(input.groups.map((group) => [group.gid, group]));
 	const completedGroupIds = new Set<string>();
-	const failedGroupIds = new Set<string>();
 	const failedGids = new Set<string>();
 	let ingestedCount = 0;
 
@@ -715,7 +710,6 @@ async function fetchCoordinatorGroupBacklog(input: {
 					input.account
 				);
 				for (const groupId of failed) {
-					failedGroupIds.add(groupId);
 					const gid = input.groups.find((group) => group.id === groupId)?.gid;
 					if (gid) failedGids.add(gid);
 				}
@@ -740,7 +734,7 @@ async function fetchCoordinatorGroupBacklog(input: {
 		}
 	}
 
-	return { completedGroupIds, failedGroupIds, ingestedCount };
+	return { completedGroupIds, ingestedCount };
 }
 
 /**

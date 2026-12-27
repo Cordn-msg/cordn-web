@@ -190,13 +190,9 @@ export function buildPersistedChatGroup<TGroup extends PersistedChatGroupLike>(p
 		skippedSiblingCommit:
 			params.workingGroup.skippedSiblingCommit ?? params.group.skippedSiblingCommit,
 		branch: params.workingGroup.branch,
-		...(params.group.epochFingerprints
-			? {
-					epochFingerprints: noteStateFingerprint(
-						params.group.epochFingerprints,
-						params.workingGroup.state
-					)
-				}
-			: {})
+		epochFingerprints: noteStateFingerprint(
+			params.group.epochFingerprints,
+			params.workingGroup.state
+		)
 	};
 }

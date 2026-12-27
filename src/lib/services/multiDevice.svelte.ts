@@ -3806,11 +3806,14 @@ async function resolveGroupFork(params: {
 	if (!decision.adopt) {
 		// Keep ours: record + surface (spec §10 — a fork MUST be surfaced, not
 		// silent) and leave the state untouched.
-		replaceGroup(params.existing.id, {
-			...params.existing,
+		// Re-read after the async verdict/rank probes so stream commits, messages
+		// and issues recorded meanwhile are not overwritten by a stale snapshot.
+		const fresh = getChatGroup(params.existing.id) ?? params.existing;
+		replaceGroup(fresh.id, {
+			...fresh,
 			...(forkDecision ? { forkDecision } : {}),
 			syncIssues: [
-				...params.existing.syncIssues.filter((issue) => issue.cursor !== params.doc.cursor),
+				...fresh.syncIssues.filter((issue) => issue.cursor !== params.doc.cursor),
 				{
 					cursor: params.doc.cursor,
 					createdAt: Date.now(),

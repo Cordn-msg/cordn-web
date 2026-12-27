@@ -89,4 +89,32 @@ describe('coordinator pagination', () => {
 		});
 		expect(result.map((m) => m.cursor)).toEqual([1, 2]);
 	});
+
+	test('fetchGroupMessagesPages stops paging at maxCursor and drops rows above it', async () => {
+		const invoke = vi
+			.fn()
+			.mockResolvedValueOnce({
+				messages: [{ gid: 'g', cursor: 10, at: 10, msg_64: 'a' }],
+				next: { groups: [{ gid: 'g', after: 10 }], limit: 100 }
+			})
+			.mockResolvedValueOnce({
+				messages: [
+					{ gid: 'g', cursor: 15, at: 15, msg_64: 'b' },
+					{ gid: 'g', cursor: 20, at: 20, msg_64: 'c' }
+				],
+				next: { groups: [{ gid: 'g', after: 20 }], limit: 100 }
+			})
+			.mockResolvedValueOnce({
+				messages: [{ gid: 'g', cursor: 25, at: 25, msg_64: 'd' }]
+			});
+
+		const result = await fetchGroupMessagesPages(
+			{ FetchManyGroupMessages: invoke },
+			{ groups: [{ gid: 'g' }] },
+			{ maxCursor: 18 }
+		);
+
+		expect(invoke).toHaveBeenCalledTimes(2);
+		expect(result.map((m) => m.cursor)).toEqual([10, 15]);
+	});
 });

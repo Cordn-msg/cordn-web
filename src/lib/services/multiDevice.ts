@@ -341,7 +341,12 @@ export async function decideForkResolution(params: {
 		return { adopt: branch.kind === 'dead', by: 'coordinator-order' };
 	}
 	if (verdict !== undefined) return { adopt: verdict, by: 'third-party' };
-	if (recorded && recorded.epoch === forkEpoch) {
+	// Fingerprint is "epochHex:…"; ignore pre-fix records stored at a later epoch.
+	if (
+		recorded &&
+		recorded.epoch === forkEpoch &&
+		recorded.fingerprint.startsWith(`${BigInt(forkEpoch).toString(16)}:`)
+	) {
 		if (incomingFingerprint !== undefined) {
 			return { adopt: recorded.fingerprint === incomingFingerprint, by: recorded.by };
 		}
@@ -372,8 +377,10 @@ export function noteStateFingerprint(
 	state: ClientState,
 	cap: number = RETAINED_FINGERPRINTS
 ): Record<string, string> {
-	const next = { ...(held ?? {}) };
-	next[state.groupContext.epoch.toString()] = stateFingerprint(state);
+	const key = state.groupContext.epoch.toString();
+	const fingerprint = stateFingerprint(state);
+	if (held?.[key] === fingerprint) return held;
+	const next: Record<string, string> = { ...(held ?? {}), [key]: fingerprint };
 	const epochs = Object.keys(next)
 		.map((epoch) => BigInt(epoch))
 		.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -424,8 +431,8 @@ export interface ForkBranchRank {
  * Spec §10.3 fork rank: `true` = adopt `theirs`. With commit-point docs on both
  * sides the LOWER commit cursor wins — the coordinator's order read off the
  * chains. Where a side has none, the live documents decide: higher cursor, then
- * the lexicographically greater content address. A side with no live document
- * loses to anything. Deterministic, commutative, idempotent — the shared floor.
+ * the lexicographically greater content address. If either side has no live
+ * document, adopt the incoming (liveness floor). Deterministic, idempotent.
  */
 export function forkRankAdoptsTheirs(ours: ForkBranchRank, theirs: ForkBranchRank): boolean {
 	if (ours.commit && theirs.commit) {

@@ -1600,14 +1600,18 @@ async function adoptOwnCommitEvidence(params: {
 				params.fetchedMessages ??
 				(
 					await withCoordinatorClientRetry(params.account, params.group.coordinatorKey, (client) =>
-						fetchGroupMessagesPages(client, {
-							groups: [
-								{
-									gid: groupIdDecoder.decode(params.preState.groupContext.groupId),
-									after: params.group.fetchCursor || undefined
-								}
-							]
-						})
+						fetchGroupMessagesPages(
+							client,
+							{
+								groups: [
+									{
+										gid: groupIdDecoder.decode(params.preState.groupContext.groupId),
+										after: params.group.fetchCursor || undefined
+									}
+								]
+							},
+							{ maxCursor: params.posted.cursor }
+						)
 					)
 				).map((m) => ({ cursor: m.cursor, msg_64: m.opaqueMessageBase64 }));
 			const earlier = windowMessages

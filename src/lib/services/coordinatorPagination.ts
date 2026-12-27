@@ -33,6 +33,8 @@ export type FetchedGroupMessageItem = {
  * unpaginated dump under a single 20 s deadline — a guaranteed timeout on long
  * histories. Page failures throw after earlier pages were already delivered to
  * `onPage` (or collected); callers wanting partial progress handle per batch.
+ * `maxCursor` stops paging once a page reaches past that cursor (pages are
+ * cursor-ordered) and drops any collected rows above it.
  */
 export async function fetchGroupMessagesPages(
 	client: {
@@ -42,7 +44,7 @@ export async function fetchGroupMessagesPages(
 		) => Promise<FetchManyGroupMessagesOutput>;
 	},
 	input: FetchManyGroupMessagesInput,
-	options: { timeoutMs?: number; timeoutDegraded?: boolean } = {}
+	options: { timeoutMs?: number; timeoutDegraded?: boolean; maxCursor?: number } = {}
 ): Promise<FetchedGroupMessageItem[]> {
 	const out: FetchedGroupMessageItem[] = [];
 	await forEachCoordinatorPage<
@@ -64,7 +66,9 @@ export async function fetchGroupMessagesPages(
 				opaqueMessageBase64: m.msg_64
 			})),
 		(page) => {
-			out.push(...page);
+			const max = options.maxCursor;
+			out.push(...(max === undefined ? page : page.filter((m) => m.cursor <= max)));
+			return !(max !== undefined && page.some((m) => m.cursor >= max));
 		},
 		'msg_fetch_many'
 	);
@@ -73,7 +77,7 @@ export async function fetchGroupMessagesPages(
 
 type PageInput = { limit?: number };
 
-/** Follow self-contained continuations, exposing one bounded page at a time. */
+/** Follow self-contained continuations; `consume` returning `false` stops early. */
 export async function forEachCoordinatorPage<
 	TInput extends PageInput,
 	TResult extends { next?: TInput },
@@ -82,7 +86,7 @@ export async function forEachCoordinatorPage<
 	input: TInput,
 	invoke: (input: TInput) => Promise<TResult>,
 	select: (result: TResult) => TItem[],
-	consume: (items: TItem[]) => void | Promise<void>,
+	consume: (items: TItem[]) => void | boolean | Promise<void | boolean>,
 	methodName: string
 ): Promise<void> {
 	let pageInput: TInput = { ...input, limit: input.limit ?? DEFAULT_COORDINATOR_PAGE_LIMIT };
@@ -96,8 +100,8 @@ export async function forEachCoordinatorPage<
 		seen.add(requestKey);
 
 		const result = await invoke(pageInput);
-		await consume(select(result));
-		if (!result.next) return;
+		const keepGoing = await consume(select(result));
+		if (keepGoing === false || !result.next) return;
 		pageInput = result.next;
 	}
 }
