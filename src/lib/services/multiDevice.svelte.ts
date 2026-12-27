@@ -739,6 +739,8 @@ function makeBlossomStore(signer: BlossomSigner, servers: string[]): BlobStore {
 }
 
 const REAP_MAX_ATTEMPTS = 8;
+/** Max concurrent Blossom DELETEs per pass (bounds signing + socket bursts). */
+const BLOSSOM_DELETE_CONCURRENCY = 8;
 const CHAIN_TRIM_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const REAP_STATE_STORAGE_KEY = 'cordn.multiDeviceReap';
 
@@ -868,18 +870,17 @@ async function retryQueuedReaps(
 	const initial = getOwnerReapState(ownerPubkey);
 	if (initial.retry.length === 0) return;
 	const snapshot = [...initial.retry];
-	const results = await Promise.all(
-		snapshot.map(async (entry) => ({
-			entry,
-			ok: await deleteOneBlob(entry.server, entry.address, signer)
-		}))
+	const results = await mapPool(snapshot, BLOSSOM_DELETE_CONCURRENCY, (entry) =>
+		deleteOneBlob(entry.server, entry.address, signer)
 	);
 	const current = getMultiDeviceConfig(ownerPubkey);
 	if (!current || current.dTag !== dTag) return;
 	const state = getOwnerReapState(ownerPubkey);
 	const byKey = new Map(state.retry.map((entry) => [reapEntryKey(entry), entry]));
 	let dropped = 0;
-	for (const { entry, ok } of results) {
+	for (let i = 0; i < snapshot.length; i++) {
+		const entry = snapshot[i]!;
+		const ok = results[i]!;
 		const key = reapEntryKey(entry);
 		const existing = byKey.get(key);
 		if (!existing) continue;
@@ -1022,12 +1023,12 @@ async function reapAddresses(
 	if (targets.length === 0) return [];
 	const clean = [...new Set(servers.map((s) => s.replace(/\/+$/, '')))].filter(Boolean);
 	const pairs = targets.flatMap((address) => clean.map((server) => ({ address, server })));
-	const results = await Promise.allSettled(
-		pairs.map((pair) => deleteBlob({ serverUrl: pair.server, sha256Hex: pair.address, signer }))
+	const results = await mapPool(pairs, BLOSSOM_DELETE_CONCURRENCY, (pair) =>
+		deleteOneBlob(pair.server, pair.address, signer)
 	);
 	const failures: Array<{ address: string; server: string }> = [];
-	results.forEach((result, index) => {
-		if (result.status === 'rejected' || !result.value.ok) failures.push(pairs[index]!);
+	results.forEach((ok, index) => {
+		if (!ok) failures.push(pairs[index]!);
 	});
 	dbg('reap addresses', {
 		addresses: targets.length,
@@ -3556,14 +3557,7 @@ async function recoverRangeAboveAdoptedCursor(
 	);
 	const batchSize = 100;
 	for (let i = 0; i < messages.length; i += batchSize) {
-		await ingestIncomingChatGroupMessages(
-			groupId,
-			messages.slice(i, i + batchSize).map((m) => ({
-				cursor: m.cursor,
-				createdAt: m.createdAt,
-				opaqueMessageBase64: m.opaqueMessageBase64
-			}))
-		);
+		await ingestIncomingChatGroupMessages(groupId, messages.slice(i, i + batchSize));
 	}
 }
 
@@ -3837,18 +3831,13 @@ async function fetchMessageGap(
 	after: number
 ): Promise<{ cursor: number; createdAt: number; opaqueMessageBase64: string }[]> {
 	const account = requireActiveAccount('You must be logged in to catch up group messages');
-	const pages = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
+	return withCoordinatorClient(account, group.coordinatorKey, (client) =>
 		fetchGroupMessagesPages(
 			client,
 			{ groups: [{ gid, after: after > 0 ? after : undefined }] },
 			{ timeoutDegraded: true }
 		)
 	);
-	return pages.map((m) => ({
-		cursor: m.cursor,
-		createdAt: m.createdAt,
-		opaqueMessageBase64: m.opaqueMessageBase64
-	}));
 }
 
 /**

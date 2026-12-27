@@ -45,7 +45,7 @@ export interface AutoApproveGroupContext {
 	isAdmin: boolean;
 	/** Current member pubkeys. */
 	members: string[];
-	/** Pubkeys with a member-removed system message in the durable history. */
+	/** Pubkeys turned away by a removal (self-leaves and later re-adds excluded). */
 	removed: string[];
 	/** Session attempt counts by request id. */
 	attempts: Record<string, number>;

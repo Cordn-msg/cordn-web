@@ -755,9 +755,10 @@ describe('inviteChatGroupMembers()', () => {
 		// the adopt probe reuses its bytes (no duplicate fetch), and the fresh
 		// group skips the pre-op catch-up. No `after: 0` on the wire, ever.
 		expect(fetchManyGroupMessages).toHaveBeenCalledTimes(1);
-		expect(fetchManyGroupMessages).toHaveBeenCalledWith({
-			groups: [{ gid: 'd', after: undefined }]
-		});
+		expect(fetchManyGroupMessages).toHaveBeenCalledWith(
+			{ groups: [{ gid: 'd', after: undefined }], limit: 100 },
+			{ timeout: 20000, timeoutDegraded: undefined }
+		);
 		expect(listAvailableKeyPackages).not.toHaveBeenCalled();
 	});
 
@@ -2257,6 +2258,29 @@ describe('repairChatGroup()', () => {
 			viaDocument: true,
 			oldEpoch: '9',
 			newEpoch: '15'
+		});
+	});
+
+	test('with multi-device, stops after an equal-epoch fork-resolved document adoption', async () => {
+		const { chatGroupsStore, repairChatGroup } = await import('./chatGroups.svelte');
+		const group = makeGroup('repair-md-fork-equal');
+		chatGroupsStore.groups = [group];
+		mdActiveMock.mockReturnValue(true);
+		reconcileMultiDeviceGroupDocMock.mockImplementationOnce(async () => {
+			group.skippedSiblingCommit = undefined;
+			return 'fork-resolved';
+		});
+		const fetch = vi.fn();
+		getCoordinatorClientMock.mockReturnValue({ FetchManyGroupMessages: fetch });
+
+		const result = await repairChatGroup(group.id);
+
+		expect(fetch).not.toHaveBeenCalled();
+		expect(result).toMatchObject({
+			repaired: true,
+			viaDocument: true,
+			oldEpoch: '9',
+			newEpoch: '9'
 		});
 	});
 
