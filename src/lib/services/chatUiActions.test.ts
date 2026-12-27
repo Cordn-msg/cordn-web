@@ -156,7 +156,7 @@ describe('requestGroupRepairAction', () => {
 
 	test('asks on the account shared last-resort key instead of minting a one-time package', async () => {
 		expect(await requestGroupRepairAction('repair-gid')).toBe(true);
-		expect(ensureLastResortPublished).toHaveBeenCalledWith(COORDINATOR);
+		expect(ensureLastResortPublished).toHaveBeenCalledWith(COORDINATOR, { force: true });
 		expect(storeJoinRequest).toHaveBeenCalledWith(COORDINATOR, 'repair-gid', 'shared-kp');
 		expect(sentJoinRequestsStore.entries[0]).toMatchObject({
 			gid: 'repair-gid',

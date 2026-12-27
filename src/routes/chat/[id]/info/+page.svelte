@@ -483,6 +483,43 @@
 					</div>
 				{/if}
 
+				{#if group && !isRemoved && !isPoisoned && !unopenedVerdict && (group.snapshots?.length ?? 0) > 0}
+					<div class="flex flex-col gap-2 rounded-2xl border border-border px-4 py-3 text-xs">
+						<div>
+							<Button
+								type="button"
+								variant="ghost"
+								size="sm"
+								disabled={chatGroupInfoActionsStore.catchUpSubmitting ||
+									chatGroupInfoActionsStore.repairSubmitting}
+								onclick={() => checkChatGroupMessagesAction(group.id)}
+							>
+								{#if chatGroupInfoActionsStore.catchUpSubmitting && chatGroupInfoActionsStore.catchUpGroupId === group.id}
+									<Spinner class="mr-2 size-4" />
+									Checking…
+								{:else}
+									Check for missing messages
+								{/if}
+							</Button>
+						</div>
+						{#if catchUpResult && chatGroupInfoActionsStore.catchUpGroupId === group.id}
+							<p class="text-muted-foreground">
+								{#if catchUpResult.recovered > 0}
+									Recovered {catchUpResult.recovered}
+									{catchUpResult.recovered === 1 ? 'message' : 'messages'} from saved states; current
+									state unchanged.
+								{:else}
+									Checked {catchUpResult.checked}
+									{catchUpResult.checked === 1 ? 'message' : 'messages'}: nothing these saved states
+									can recover is missing.
+								{/if}
+							</p>
+						{:else if chatGroupInfoActionsStore.error && chatGroupInfoActionsStore.catchUpGroupId === group.id}
+							<p class="text-destructive">{chatGroupInfoActionsStore.error}</p>
+						{/if}
+					</div>
+				{/if}
+
 				{#if group && repairResult}
 					<div
 						class="rounded-2xl border px-4 py-4 text-sm {repairResult.repaired &&
@@ -498,11 +535,19 @@
 							</p>
 						{:else if repairResult.repaired}
 							<p class="font-semibold text-green-700 dark:text-green-400">You're caught up</p>
-							<p class="mt-1 text-xs text-muted-foreground">
-								Recovered {repairResult.recovered}
-								{repairResult.recovered === 1 ? 'message' : 'messages'}. This device is now at epoch
-								{repairResult.newEpoch}. Sending is available again.
-							</p>
+							{#if repairResult.viaDocument}
+								<p class="mt-1 text-xs text-muted-foreground">
+									Updated from your other device. This device is now at epoch {repairResult.newEpoch}.
+									Sending is available again.
+								</p>
+							{:else}
+								<p class="mt-1 text-xs text-muted-foreground">
+									Recovered {repairResult.recovered}
+									{repairResult.recovered === 1 ? 'message' : 'messages'}. This device is now at
+									epoch
+									{repairResult.newEpoch}. Sending is available again.
+								</p>
+							{/if}
 							<p class="mt-1 text-xs text-muted-foreground">
 								Messages sent while this chat was out of sync may still be unreadable to other
 								members. They stay in your history here.

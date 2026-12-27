@@ -71,10 +71,23 @@ export function markCoordinatorDegraded(coordinatorKey: string, error: string) {
 		return;
 	}
 	console.debug('[coordinator] degraded mark', { coordinatorKey, error });
-	writeHealth(coordinatorKey, {
+	// Keep the start of the open read-breaker window inside its 60 s span so a
+	// steady drip of background failures cannot hold polling reads closed forever;
+	// once the window expires the next real failure re-arms it (half-open).
+	const normalized = normalizePubKey(coordinatorKey);
+	const previous = readHealth(normalized);
+	const now = Date.now();
+	const lastFailureAt =
+		previous.status === 'degraded' &&
+		previous.lastFailureAt !== undefined &&
+		now - previous.lastFailureAt >= 0 &&
+		now - previous.lastFailureAt < COORDINATOR_READ_BACKOFF_MS
+			? previous.lastFailureAt
+			: now;
+	writeHealth(normalized, {
 		status: 'degraded',
 		lastError: error,
-		lastFailureAt: Date.now()
+		lastFailureAt
 	});
 }
 

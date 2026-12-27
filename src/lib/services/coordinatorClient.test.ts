@@ -236,6 +236,52 @@ describe('coordinator client lifetime', () => {
 		await expect(instance.FetchPendingWelcomes({})).rejects.toThrow('Connection closed');
 	});
 
+	test('timeouts count per lane and non-degrading bulk page timeouts neither mark health nor retire the owner', async () => {
+		vi.useFakeTimers();
+		const onHealth = vi.fn();
+		const relay = new OfflineRelay();
+		const instance = new cordnClient({ serverPubkey, relayHandler: relay, onHealth });
+		clients.push(instance);
+		relay.stallPublish = true;
+
+		// Two bulk page timeouts: no degraded signal, no teardown counter.
+		for (let i = 0; i < 2; i++) {
+			const read = instance.FetchManyGroupMessages(
+				{ groups: [{ gid: 'group' }] },
+				{ timeout: 20_000, timeoutDegraded: false }
+			);
+			const failed = expect(read).rejects.toThrow(/timed out/);
+			await requestAt(relay, i);
+			await vi.advanceTimersByTimeAsync(20_000);
+			await failed;
+		}
+		expect(onHealth.mock.calls.some(([s]) => s.status === 'degraded')).toBe(false);
+		expect(instance.isClosed).toBe(false);
+
+		// One normal ephemeral timeout + one stable timeout: different lanes, neither
+		// reaches 2 in a row, so the owner survives both.
+		const e1 = instance.FetchManyGroupMessages({ groups: [{ gid: 'group' }] });
+		const e1Failed = expect(e1).rejects.toThrow(/timed out/);
+		await requestAt(relay, 2);
+		await vi.advanceTimersByTimeAsync(20_000);
+		await e1Failed;
+
+		const s1 = instance.StoreJoinRequest({ gid: 'group', kp_ref: 'kp-1' });
+		const s1Failed = expect(s1).rejects.toThrow(/timed out/);
+		await requestAt(relay, 3);
+		await vi.advanceTimersByTimeAsync(20_000);
+		await s1Failed;
+		expect(instance.isClosed).toBe(false);
+
+		// A second consecutive EPHEMERAL timeout retires the owner.
+		const e2 = instance.FetchManyGroupMessages({ groups: [{ gid: 'group' }] });
+		const e2Failed = expect(e2).rejects.toThrow(/timed out/);
+		await requestAt(relay, 4);
+		await vi.advanceTimersByTimeAsync(20_000);
+		await e2Failed;
+		expect(instance.isClosed).toBe(true);
+	});
+
 	test('progress cannot extend a finite request beyond its absolute budget', async () => {
 		vi.useFakeTimers();
 		const { instance, relay } = client();

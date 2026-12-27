@@ -3,6 +3,7 @@ import {
 	chunkCoordinatorAcks,
 	chunkCoordinatorGroups,
 	collectCoordinatorPages,
+	fetchGroupMessagesPages,
 	forEachCoordinatorPage
 } from './coordinatorPagination';
 
@@ -62,5 +63,30 @@ describe('coordinator pagination', () => {
 				'test'
 			)
 		).rejects.toThrow('repeating test continuation');
+	});
+
+	test('fetchGroupMessagesPages always sends a bounded limit and follows continuation pages', async () => {
+		const invoke = vi
+			.fn()
+			.mockResolvedValueOnce({
+				messages: [{ gid: 'g', cursor: 2, at: 20, msg_64: 'b' }],
+				next: { groups: [{ gid: 'g', after: 2 }], limit: 100 }
+			})
+			.mockResolvedValueOnce({ messages: [{ gid: 'g', cursor: 1, at: 10, msg_64: 'a' }] });
+
+		const result = await fetchGroupMessagesPages(
+			{ FetchManyGroupMessages: invoke },
+			{ groups: [{ gid: 'g' }] }
+		);
+
+		expect(invoke.mock.calls[0][0]).toEqual({
+			groups: [{ gid: 'g' }],
+			limit: 100
+		});
+		expect(invoke.mock.calls[1][0]).toEqual({
+			groups: [{ gid: 'g', after: 2 }],
+			limit: 100
+		});
+		expect(result.map((m) => m.cursor)).toEqual([1, 2]);
 	});
 });

@@ -14,6 +14,8 @@ const getCoordinatorClientMock = vi.fn();
 const pruneZombieKeyPackagesMock = vi.fn().mockResolvedValue(undefined);
 const createSelfUpdateCommitMock = vi.fn();
 const reconcileTipForOutboundMock = vi.fn();
+const mdActiveMock = vi.fn((_owner?: string) => false);
+const reconcileMultiDeviceGroupDocMock = vi.fn(async (_gid: string) => 'no-tip');
 const greetNewMembersMock = vi.fn().mockResolvedValue(undefined);
 const unrecoveredDropHorizonMock = vi
 	.fn<(group: unknown) => number | undefined>()
@@ -116,7 +118,9 @@ vi.mock('$lib/services/multiDevice.svelte', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/services/multiDevice.svelte')>();
 	return {
 		...actual,
-		reconcileTipForOutbound: reconcileTipForOutboundMock
+		reconcileTipForOutbound: reconcileTipForOutboundMock,
+		isMultiDeviceActive: mdActiveMock,
+		reconcileMultiDeviceGroupDocument: reconcileMultiDeviceGroupDocMock
 	};
 });
 
@@ -1986,7 +1990,10 @@ describe('runChatGroupCatchUpCheck()', () => {
 
 		const result = await runChatGroupCatchUpCheck(group.id);
 
-		expect(fetch).toHaveBeenCalledWith({ groups: [{ gid: 'd', after: undefined }] });
+		expect(fetch).toHaveBeenCalledWith(
+			{ groups: [{ gid: 'd', after: undefined }], limit: 100 },
+			{ timeout: 20000, timeoutDegraded: undefined }
+		);
 		// Each snapshot sees only what came after it: replaying cursor 3 on the
 		// cursor-5 state would re-apply messages that state already contains.
 		expect(
@@ -2128,6 +2135,8 @@ describe('repairChatGroup()', () => {
 				groupActiveState: { kind: 'active' }
 			}
 		]);
+		mdActiveMock.mockReset().mockReturnValue(false);
+		reconcileMultiDeviceGroupDocMock.mockReset().mockResolvedValue('no-tip');
 		requireActiveAccountMock.mockReset();
 		requireActiveAccountMock.mockReturnValue({ pubkey: myPk });
 		createWorkingChatGroupSessionMock.mockReset();
@@ -2185,7 +2194,10 @@ describe('repairChatGroup()', () => {
 
 		const result = await repairChatGroup(group.id);
 
-		expect(fetch).toHaveBeenCalledWith({ groups: [{ gid: 'd' }] });
+		expect(fetch).toHaveBeenCalledWith(
+			{ groups: [{ gid: 'd' }], limit: 100 },
+			{ timeout: 20000, timeoutDegraded: undefined }
+		);
 		expect(result).toEqual({
 			repaired: true,
 			removed: false,
@@ -2209,6 +2221,43 @@ describe('repairChatGroup()', () => {
 		expect(after.messages.at(-1)?.cursor).toBe(457);
 		expect(after.messages.map((message) => message.cursor)).toContain(336);
 		expect(after.epochFingerprints?.['15']).toBeDefined();
+	});
+
+	test('with multi-device, converges from the sibling document before any history replay', async () => {
+		const { chatGroupsStore, repairChatGroup } = await import('./chatGroups.svelte');
+		const group = makeGroup('repair-md-doc');
+		chatGroupsStore.groups = [group];
+		mdActiveMock.mockReturnValue(true);
+		clientStateDecoderMock.mockImplementation(() => [
+			{
+				groupContext: {
+					groupId: new Uint8Array([100]),
+					epoch: group.stateBase64 === 'AQ==' ? 15n : 9n,
+					treeHash: new Uint8Array([1]),
+					confirmedTranscriptHash: new Uint8Array([2])
+				},
+				ratchetTree: [],
+				groupActiveState: { kind: 'active' }
+			}
+		]);
+		reconcileMultiDeviceGroupDocMock.mockImplementationOnce(async () => {
+			group.stateBase64 = 'AQ==';
+			group.skippedSiblingCommit = undefined;
+			return 'fast-forwarded';
+		});
+		const fetch = vi.fn();
+		getCoordinatorClientMock.mockReturnValue({ FetchManyGroupMessages: fetch });
+
+		const result = await repairChatGroup(group.id);
+
+		expect(reconcileMultiDeviceGroupDocMock).toHaveBeenCalledWith(group.id);
+		expect(fetch).not.toHaveBeenCalled();
+		expect(result).toMatchObject({
+			repaired: true,
+			viaDocument: true,
+			oldEpoch: '9',
+			newEpoch: '15'
+		});
 	});
 
 	test('writes nothing when the replay does not advance the epoch', async () => {

@@ -557,7 +557,7 @@ describe('decideForkResolution (spec §10 resolution: evidence over rank)', () =
 			await decideForkResolution({
 				forkEpoch: '5',
 				incomingFingerprint: INCOMING,
-				branch: { kind: 'live', sinceEpoch: '6' },
+				branch: { kind: 'live', sinceEpoch: '5' },
 				rank
 			})
 		).toEqual({ adopt: false, by: 'coordinator-order' });
@@ -565,7 +565,7 @@ describe('decideForkResolution (spec §10 resolution: evidence over rank)', () =
 			await decideForkResolution({
 				forkEpoch: '5',
 				incomingFingerprint: INCOMING,
-				branch: { kind: 'dead', sinceEpoch: '6' },
+				branch: { kind: 'dead', sinceEpoch: '5' },
 				rank
 			})
 		).toEqual({ adopt: true, by: 'coordinator-order' });
@@ -592,6 +592,7 @@ describe('decideForkResolution (spec §10 resolution: evidence over rank)', () =
 				forkEpoch: '5',
 				incomingFingerprint: INCOMING,
 				recorded: { epoch: '5', fingerprint: LOCAL, by: 'third-party' },
+				localFingerprint: LOCAL,
 				rank: () => true
 			})
 		).toEqual({ adopt: false, by: 'third-party' });
@@ -613,6 +614,57 @@ describe('decideForkResolution (spec §10 resolution: evidence over rank)', () =
 				rank: () => true
 			})
 		).toEqual({ adopt: true, by: 'rank' });
+	});
+
+	test('a branch mark only speaks for its own sinceEpoch, not a different forkEpoch', async () => {
+		const rank = vi.fn(() => true);
+		expect(
+			await decideForkResolution({
+				forkEpoch: '8',
+				incomingFingerprint: INCOMING,
+				branch: { kind: 'live', sinceEpoch: '137' },
+				rank
+			})
+		).toEqual({ adopt: true, by: 'rank' });
+		expect(rank).toHaveBeenCalledTimes(1);
+	});
+
+	test('a recorded fork-epoch winner matches later documents via fork-epoch fingerprints or falls back safely', async () => {
+		// Incoming branch fingerprint at fork epoch 8 still equals recorded winner even
+		// when the incoming document itself has moved on to a later epoch (caller passes
+		// the chain-derived fork-epoch fingerprint, not the doc's epoch-30 fingerprint).
+		expect(
+			await decideForkResolution({
+				forkEpoch: '8',
+				incomingFingerprint: '8:winner',
+				localFingerprint: '8:ours',
+				recorded: { epoch: '8', fingerprint: '8:winner', by: 'third-party' },
+				rank: () => false
+			})
+		).toEqual({ adopt: true, by: 'third-party' });
+
+		// Fork-epoch fingerprint of the incoming branch unavailable on a trimmed
+		// chain: our branch is still the recorded winner iff recorded fp is ours.
+		expect(
+			await decideForkResolution({
+				forkEpoch: '8',
+				localFingerprint: '8:ours',
+				recorded: { epoch: '8', fingerprint: '8:ours', by: 'rank' },
+				rank: () => true
+			})
+		).toEqual({ adopt: false, by: 'rank' });
+
+		// Neither fork-epoch fingerprint known → commutative rank decides, never a
+		// blind keep-ours loop from a mismatched current-epoch fingerprint.
+		const rank = vi.fn(() => true);
+		expect(
+			await decideForkResolution({
+				forkEpoch: '8',
+				recorded: { epoch: '8', fingerprint: '30:old-current-fp', by: 'third-party' },
+				rank
+			})
+		).toEqual({ adopt: true, by: 'rank' });
+		expect(rank).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -1425,6 +1477,27 @@ describe('isGroupDocumentPublishable (never seal a behind state)', () => {
 		expect(
 			isGroupDocumentPublishable({
 				skippedSiblingCommit: { epoch: '9', cursor: 206 }
+			})
+		).toBe(false);
+	});
+
+	test('a group on the line (lineCursor) with leftover historical unopenable marks is publishable', () => {
+		// Exact live shape from group 48ea: epoch-138 current state, lineCursor
+		// current, stale firstUnopenedCursor/staleMark from cursor 2354.
+		expect(
+			isGroupDocumentPublishable({
+				staleMark: { cursor: 2354, unopenableCount: 54 },
+				firstUnopenedCursor: 2354,
+				lineCursor: 2643
+			})
+		).toBe(true);
+	});
+
+	test('a dead branch blocks reseal even if a stale lineCursor is present', () => {
+		expect(
+			isGroupDocumentPublishable({
+				lineCursor: 2643,
+				branch: { kind: 'dead', sinceEpoch: '137' }
 			})
 		).toBe(false);
 	});

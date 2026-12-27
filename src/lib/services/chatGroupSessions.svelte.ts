@@ -13,6 +13,7 @@ import {
 } from '$lib/services/chatGroupProtocol';
 import type { cordnClient } from '$lib/services/coordinatorClient';
 import type { CordnGroupMetadata } from '$lib/services/chatMlsUtils';
+import { noteStateFingerprint } from '$lib/services/multiDevice';
 
 export interface PersistedChatGroupLike {
 	id: string;
@@ -41,6 +42,8 @@ export interface PersistedChatGroupLike {
 	formerPayloadKeys?: Record<string, string>;
 	/** Healed floor for unopenable evidence (see GroupMessageIngestionTarget). */
 	healedCursor?: number;
+	branch?: { kind: 'live' | 'dead'; sinceEpoch: string };
+	epochFingerprints?: Record<string, string>;
 }
 
 export interface WorkingChatGroupSession {
@@ -67,6 +70,7 @@ export interface WorkingChatGroupSession {
 	formerPayloadKeys?: Record<string, string>;
 	/** Healed floor for unopenable evidence (see GroupMessageIngestionTarget). */
 	healedCursor?: number;
+	branch?: { kind: 'live' | 'dead'; sinceEpoch: string };
 }
 
 export function createWorkingChatGroupSession(
@@ -88,7 +92,8 @@ export function createWorkingChatGroupSession(
 		lineCursor: group.lineCursor,
 		firstUnopenedCursor: group.firstUnopenedCursor,
 		formerPayloadKeys: group.formerPayloadKeys,
-		healedCursor: group.healedCursor
+		healedCursor: group.healedCursor,
+		branch: group.branch
 	};
 }
 
@@ -183,6 +188,15 @@ export function buildPersistedChatGroup<TGroup extends PersistedChatGroupLike>(p
 		// 1) — a fresh skip replaces, no skip keeps the previous one (cleared on
 		// document adoption).
 		skippedSiblingCommit:
-			params.workingGroup.skippedSiblingCommit ?? params.group.skippedSiblingCommit
+			params.workingGroup.skippedSiblingCommit ?? params.group.skippedSiblingCommit,
+		branch: params.workingGroup.branch,
+		...(params.group.epochFingerprints
+			? {
+					epochFingerprints: noteStateFingerprint(
+						params.group.epochFingerprints,
+						params.workingGroup.state
+					)
+				}
+			: {})
 	};
 }

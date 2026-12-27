@@ -17,9 +17,11 @@ import {
 import {
 	onGroupStateAdvance,
 	isMultiDeviceActive,
+	reconcileMultiDeviceGroupDocument,
 	reconcileMultiDeviceNow,
 	reconcileTipForOutbound
 } from '$lib/services/multiDevice.svelte';
+import { fetchGroupMessagesPages } from '$lib/services/coordinatorPagination';
 import { createChatKeyPackage, pruneZombieKeyPackages } from '$lib/services/chatKeyPackages.svelte';
 import {
 	addMembersToGroup,
@@ -1598,7 +1600,7 @@ async function adoptOwnCommitEvidence(params: {
 				params.fetchedMessages ??
 				(
 					await withCoordinatorClientRetry(params.account, params.group.coordinatorKey, (client) =>
-						client.FetchManyGroupMessages({
+						fetchGroupMessagesPages(client, {
 							groups: [
 								{
 									gid: groupIdDecoder.decode(params.preState.groupContext.groupId),
@@ -1607,7 +1609,7 @@ async function adoptOwnCommitEvidence(params: {
 							]
 						})
 					)
-				).messages;
+				).map((m) => ({ cursor: m.cursor, msg_64: m.opaqueMessageBase64 }));
 			const earlier = windowMessages
 				.filter((m) => m.cursor < params.posted.cursor && m.msg_64 !== params.posted.msg64)
 				.sort((a, b) => a.cursor - b.cursor);
@@ -2979,19 +2981,20 @@ export async function runChatGroupCatchUpCheck(groupId: string): Promise<ChatGro
 
 		const fromCursor = snapshots[0].cursor;
 		const gid = groupIdDecoder.decode(decodeStoredGroupState(group).groupContext.groupId);
-		const result = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
-			client.FetchManyGroupMessages({
-				// The contract requires a positive cursor; a snapshot at 0 means
-				// "from the start", which is an absent `after`.
-				groups: [{ gid, after: fromCursor > 0 ? fromCursor : undefined }]
-			})
-		);
-		const messages = result.messages
+		const messages = (
+			await withCoordinatorClient(account, group.coordinatorKey, (client) =>
+				fetchGroupMessagesPages(client, {
+					// The contract requires a positive cursor; a snapshot at 0 means
+					// "from the start", which is an absent `after`.
+					groups: [{ gid, after: fromCursor > 0 ? fromCursor : undefined }]
+				})
+			)
+		)
 			.filter((message) => message.gid === gid)
 			.map((message) => ({
 				cursor: message.cursor,
-				createdAt: message.at,
-				opaqueMessageBase64: message.msg_64
+				createdAt: message.createdAt,
+				opaqueMessageBase64: message.opaqueMessageBase64
 			}))
 			.sort((a, b) => a.cursor - b.cursor);
 
@@ -3105,6 +3108,8 @@ export async function runChatGroupCatchUpCheck(groupId: string): Promise<ChatGro
 export interface ChatGroupRepairResult {
 	/** True only when the replay advanced the epoch with no unresolved row. */
 	repaired: boolean;
+	/** True when the state came from a linked device's group document instead. */
+	viaDocument?: boolean;
 	/** The replay discovered that this account was removed from the group. */
 	removed: boolean;
 	/** Cursors fetched for the replay (from the beginning of retained history). */
@@ -3142,23 +3147,55 @@ export interface ChatGroupRepairResult {
  *   group's multi-device document (the publish guard skips behind groups).
  */
 export async function repairChatGroup(groupId: string): Promise<ChatGroupRepairResult> {
+	const activeAccount = requireActiveAccount('You must be logged in to repair this group');
+	const initial = requireChatGroup(groupId);
+	assertChatGroupIsActive(initial);
+	const initialEpoch = decodeStoredGroupState(initial).groupContext.epoch;
+
+	// Multi-device: a skipped shared-leaf Commit can never be replayed from the
+	// stream (its UpdatePath private keys exist only in the committer's state).
+	// Converge from the sibling's group document FIRST — before taking the group
+	// lock, because fastForwardGroup takes that lock itself.
+	if (isMultiDeviceActive(normalizePubKey(activeAccount.pubkey))) {
+		const outcome = await reconcileMultiDeviceGroupDocument(groupId).catch(() => 'no-tip' as const);
+		if (outcome === 'fast-forwarded' || outcome === 'fork-resolved') {
+			const adopted = getChatGroup(groupId);
+			if (
+				adopted &&
+				!adopted.skippedSiblingCommit &&
+				decodeStoredGroupState(adopted).groupContext.epoch > initialEpoch
+			) {
+				return {
+					repaired: true,
+					viaDocument: true,
+					removed: adopted.status === 'removed',
+					checked: 0,
+					recovered: 0,
+					oldEpoch: initialEpoch.toString(),
+					newEpoch: decodeStoredGroupState(adopted).groupContext.epoch.toString()
+				};
+			}
+		}
+	}
+
 	return runGroupOperation(groupId, async () => {
-		const account = requireActiveAccount('You must be logged in to repair this group');
+		const account = activeAccount;
 		const group = requireChatGroup(groupId);
 		assertChatGroupIsActive(group);
 
 		const state = decodeStoredGroupState(group);
 		const oldEpoch = state.groupContext.epoch;
 		const gid = groupIdDecoder.decode(state.groupContext.groupId);
-		const result = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
-			client.FetchManyGroupMessages({ groups: [{ gid }] })
-		);
-		const messages = result.messages
+		const messages = (
+			await withCoordinatorClient(account, group.coordinatorKey, (client) =>
+				fetchGroupMessagesPages(client, { groups: [{ gid }] })
+			)
+		)
 			.filter((message) => message.gid === gid)
 			.map((message) => ({
 				cursor: message.cursor,
-				createdAt: message.at,
-				opaqueMessageBase64: message.msg_64
+				createdAt: message.createdAt,
+				opaqueMessageBase64: message.opaqueMessageBase64
 			}))
 			.sort((a, b) => a.cursor - b.cursor);
 

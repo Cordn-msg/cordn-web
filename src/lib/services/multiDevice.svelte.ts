@@ -22,6 +22,7 @@ import { nip19 } from 'nostr-tools';
 import type { NostrEvent } from 'nostr-tools';
 
 import { manager } from '$lib/services/accountManager.svelte';
+import { fetchGroupMessagesPages } from '$lib/services/coordinatorPagination';
 import { relayPool, requestCompletion } from '$lib/services/relay-pool';
 import { eventStore } from '$lib/services/eventStore';
 import { mapEventsToStore } from 'applesauce-core/observable';
@@ -40,6 +41,7 @@ import {
 	replaceGroup,
 	deleteChatGroup,
 	decodeStoredGroupState,
+	ingestIncomingChatGroupMessages,
 	runGroupOperation,
 	type StoredChatGroup
 } from '$lib/services/chatGroups.svelte';
@@ -1792,6 +1794,9 @@ type PublishPlan = {
 // bytes on a saturated (slow-internet) link, it inflates per-item latency and
 // starves the small coordinator RTTs behind blob transfers.
 const MD_GROUP_RECONCILE_CONCURRENCY = 8;
+/** Max rate of read-path republishing a kept fork branch per gid (§10 anti-storm). */
+const FORK_KEEP_REPUBLISH_COOLDOWN_MS = 30_000;
+const localAheadRepublishAt = new Map<string, number>();
 
 /** Minimal order-preserving concurrency-limited map. No dependency for a pool
  * this small. */
@@ -1827,8 +1832,9 @@ async function applyTip(
 		ignored: 0
 	};
 	// Gids whose fetched document was STRICTLY older than local (the §8 'skipped'
-	// outcome). A same-state re-seal is 'converged' and must not echo another
-	// publish. Collected for §8/§10.5 "local ahead of tip"; the write path ignores it.
+	// outcome), plus fork-kept branches (re-asserted once per cooldown so the peer
+	// can fetch and judge them — never in a hot tip ping-pong). A same-state
+	// re-seal is 'converged' and must not echo another publish.
 	const localAheadGids: string[] = [];
 	// Epochs reflected by the tip this pass (seed / fast-forward / same-state
 	// converged): recording them keeps the stale-epoch diff quiet WITHOUT a push.
@@ -1879,10 +1885,23 @@ async function applyTip(
 					counts.ignored++;
 				} else {
 					counts.skipped++;
-					// A skip leaves local strictly ahead of the fetched document.
-					localAheadGids.push(group.gid);
+					// Read-path local-ahead republishes (strictly-older doc or kept fork
+					// branch) are bounded per gid: a genuine local advance publishes via
+					// onGroupStateAdvance immediately, while two diverged devices must
+					// never trade republishes at tip-reconcile speed.
+					const now = Date.now();
+					const last = localAheadRepublishAt.get(group.gid) ?? 0;
+					if (now - last >= FORK_KEEP_REPUBLISH_COOLDOWN_MS) {
+						localAheadRepublishAt.set(group.gid, now);
+						localAheadGids.push(group.gid);
+					}
 				}
-				if (outcome !== 'skipped') {
+				if (
+					outcome === 'seeded' ||
+					outcome === 'fast-forwarded' ||
+					outcome === 'fork-resolved' ||
+					outcome === 'converged'
+				) {
 					const epoch = groupEpoch(doc);
 					if (epoch !== undefined) adoptionEpochs[group.gid] = epoch.toString();
 				}
@@ -2658,6 +2677,7 @@ function scheduleOwedPublish(): void {
  * re-reconciles for the new owner. */
 export function resetMultiDeviceSession(): void {
 	mdReconcilePromise = null;
+	localAheadRepublishAt.clear();
 	stopTipSubscription();
 	// Kill the retry ladder with the session: a pending plan is this account's,
 	// and a timer that fires after an account switch would publish it under the
@@ -2711,6 +2731,57 @@ export async function reconcileMultiDeviceNow(): Promise<MultiDeviceReconcileRes
 	if (!counts) return { status: 'unreadable-tip' };
 	dbg('reconcileMultiDeviceNow done', { counts });
 	return { status: 'ok', counts };
+}
+
+/**
+ * Targeted group-document reconcile for one group (repair action): fetches the
+ * current tip and reconciles ONLY that group's document, bypassing tip-address
+ * dedup so an explicit retry always re-evaluates the document. Does not touch
+ * unrelated groups and never takes the group's per-group lock itself beyond
+ * the reconcile target's own adoption.
+ */
+export async function reconcileMultiDeviceGroupDocument(
+	groupId: string
+): Promise<ReconcileOutcome | 'not-in-tip' | 'no-tip'> {
+	if (!browser) return 'no-tip';
+	const config = getMultiDeviceConfig();
+	if (!config) return 'no-tip';
+	const account = manager.getActive();
+	if (!account || !account.nip44) return 'no-tip';
+	try {
+		const ownerPubkey = normalizePubKey(account.pubkey);
+		const tipEvent = await fetchLatestTipEvent(config);
+		if (!tipEvent) return 'no-tip';
+		const parsed = await parseTipEvent(tipEvent, ownerPubkey);
+		if (!parsed) return 'no-tip';
+		if (parsed.dekPrivateKey && parsed.dekPrivateKey !== config.dekPrivateKey) {
+			config.dekPrivateKey = parsed.dekPrivateKey;
+			saveConfig(config);
+		}
+		const dek = getDekSeal(config);
+		if (!dek) return 'no-tip';
+		adoptFleetBlossomServers(config, parsed.pointer.servers);
+		const groupPointer = parsed.pointer.groups.find((g) => g.gid === groupId);
+		if (!groupPointer) return 'not-in-tip';
+		const { outcome } = await pullAndReconcileGroup(
+			groupPointer,
+			parsed.pointer,
+			dek.seal,
+			dek.dekPubkey,
+			config
+		);
+		if (config.unresolvedDocumentPulls?.[groupId]) {
+			delete config.unresolvedDocumentPulls[groupId];
+			saveConfig(config);
+		}
+		return outcome;
+	} catch (error) {
+		console.warn('[multi-device] targeted group reconcile failed', {
+			groupId: groupId.slice(0, 8),
+			error: errorMessage(error)
+		});
+		return 'no-tip';
+	}
 }
 
 let unresolvedRetryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -3183,14 +3254,24 @@ function makeReconcileTarget(catchUp?: {
 						dekPubkey: catchUp.dekPubkey
 					}
 				: undefined;
+			let theirFingerprintAtFork: string | undefined;
 			if (decision === 'fast-forwarded' && chain && incomingState) {
 				const links = await fetchChainFingerprints({
 					startPrev: doc.prev,
 					groupId: doc.gid,
 					...chain
 				});
-				const descent = classifyChainDescent(links, existing.epochFingerprints ?? {}, localEpoch);
-				if (descent !== 'unknown' && descent !== 'descends') forkEpoch = descent.epoch;
+				// Include the document's own state in what we hold so an unrecorded
+				// localEpoch fingerprint cannot fake a jump over localEpoch.
+				const heldFingerprints = {
+					...(existing.epochFingerprints ?? {}),
+					[localEpoch.toString()]: stateFingerprint(localState)
+				};
+				const descent = classifyChainDescent(links, heldFingerprints, localEpoch);
+				if (descent !== 'unknown' && descent !== 'descends') {
+					forkEpoch = descent.epoch;
+					theirFingerprintAtFork = links.find((l) => l.epoch === forkEpoch)?.fingerprint;
+				}
 			}
 			if (forkEpoch !== undefined && incomingState) {
 				return resolveGroupFork({
@@ -3200,6 +3281,7 @@ function makeReconcileTarget(catchUp?: {
 					doc,
 					address,
 					forkEpoch,
+					theirFingerprintAtFork,
 					chain
 				});
 			}
@@ -3340,6 +3422,7 @@ async function fastForwardGroup(
 	address?: string,
 	opts?: { allowEqualEpoch?: boolean; forkDecision?: StoredForkDecision }
 ): Promise<void> {
+	let adoptedOverLocalCursor: { fromCursor: number } | undefined;
 	await runGroupOperation(doc.gid, async () => {
 		const existing = getChatGroup(doc.gid);
 		if (!existing) return; // vanished (soft-deleted) while waiting for the lock
@@ -3354,14 +3437,20 @@ async function fastForwardGroup(
 		const stale = isStaleAdoption(incomingEpoch, localEpoch, opts?.allowEqualEpoch === true);
 		if (stale) return;
 		const fingerprint = stateFingerprint(decoded);
+		// Adopted cursors match what doc.clientState actually folded in (like
+		// seedGroup): keeping a higher local fetchCursor that ran ahead through
+		// earlier unopenable holds would never re-fetch a skipped Commit above
+		// doc.cursor (and would publish a cursor the state cannot support).
+		if (existing.fetchCursor > doc.cursor) {
+			adoptedOverLocalCursor = { fromCursor: doc.cursor };
+		}
 		replaceGroup(existing.id, {
 			...existing,
 			stateBase64: doc.clientState,
 			metadata: groupMetadata(doc),
 			coordinatorKey: doc.coordinator,
-			// Cursor advances to the document's (the adopted state processed through it).
-			fetchCursor: Math.max(existing.fetchCursor, doc.cursor),
-			lastCursor: Math.max(existing.lastCursor, doc.cursor),
+			fetchCursor: doc.cursor,
+			lastCursor: doc.cursor,
 			// Adopted document identity (spec §10) — fork detection needs it;
 			// absent when the fetched address was unknown (pre-fork docs).
 			...(address ? { appliedDocument: { address, cursor: doc.cursor, fingerprint } } : {}),
@@ -3431,6 +3520,51 @@ async function fastForwardGroup(
 			unpoisoned: existing.status === 'poisoned'
 		});
 	});
+	if (adoptedOverLocalCursor) {
+		// Outside the group lock: ingestIncomingChatGroupMessages takes it itself.
+		void recoverRangeAboveAdoptedCursor(
+			doc.gid,
+			doc.coordinator,
+			adoptedOverLocalCursor.fromCursor
+		).catch((error) =>
+			dbg('post-adoption cursor re-fetch failed; watch retries', {
+				gid: doc.gid,
+				error: errorMessage(error)
+			})
+		);
+	}
+}
+
+/**
+ * After adopting a document whose cursor was below local `fetchCursor`, re-fetch
+ * from `doc.cursor` upward and ingest on the adopted state. Durable message rows
+ * dedup already-read items; Commits skipped by earlier unopenable holds apply now.
+ */
+async function recoverRangeAboveAdoptedCursor(
+	groupId: string,
+	coordinatorKey: string,
+	after: number
+): Promise<void> {
+	const account = manager.getActive();
+	if (!account) return;
+	const messages = await withCoordinatorClient(account, coordinatorKey, (client) =>
+		fetchGroupMessagesPages(
+			client,
+			{ groups: [{ gid: groupId, after: after > 0 ? after : undefined }] },
+			{ timeoutDegraded: true }
+		)
+	);
+	const batchSize = 100;
+	for (let i = 0; i < messages.length; i += batchSize) {
+		await ingestIncomingChatGroupMessages(
+			groupId,
+			messages.slice(i, i + batchSize).map((m) => ({
+				cursor: m.cursor,
+				createdAt: m.createdAt,
+				opaqueMessageBase64: m.opaqueMessageBase64
+			}))
+		);
+	}
 }
 
 /** Decode a base64 gen-0 ClientState (throws if undecodable). */
@@ -3631,6 +3765,7 @@ async function resolveGroupFork(params: {
 	doc: GroupDocument;
 	address?: string;
 	forkEpoch: bigint;
+	theirFingerprintAtFork?: string;
 	chain?: {
 		store: BlobStore;
 		addressToUrl: (a: string) => string;
@@ -3638,31 +3773,42 @@ async function resolveGroupFork(params: {
 		dekPubkey: string;
 	};
 }): Promise<ReconcileOutcome> {
-	const incomingFingerprint = stateFingerprint(params.theirs);
-	// Step 2 runs only where the mark cannot answer — it costs a fetch + probes.
-	const verdict = params.existing.branch
-		? undefined
-		: await thirdPartyVerdict({ group: params.existing, theirs: params.theirs });
+	const forkEpochKey = params.forkEpoch.toString();
+	const localDocFingerprint = stateFingerprint(params.theirs);
+	// Fork-epoch identity (spec §10: recorded for the fork epoch, so later epochs
+	// on the winning branch are ordinary descendants, never a fingerprint mismatch).
+	const ourFpAtFork =
+		params.localState.groupContext.epoch === params.forkEpoch
+			? stateFingerprint(params.localState)
+			: params.existing.epochFingerprints?.[forkEpochKey];
+	const theirFpAtFork =
+		params.theirs.groupContext.epoch === params.forkEpoch
+			? localDocFingerprint
+			: params.theirFingerprintAtFork;
+	// Step 2 runs only where the mark for THIS fork epoch cannot answer.
+	const verdict =
+		params.existing.branch?.sinceEpoch === forkEpochKey
+			? undefined
+			: await thirdPartyVerdict({ group: params.existing, theirs: params.theirs });
 	const decision = await decideForkResolution({
-		forkEpoch: params.forkEpoch.toString(),
-		incomingFingerprint,
+		forkEpoch: forkEpochKey,
+		incomingFingerprint: theirFpAtFork,
+		localFingerprint: ourFpAtFork,
 		branch: params.existing.branch,
 		verdict,
 		recorded: params.existing.forkDecision,
 		rank: () => forkRank({ ...params, chain: params.chain })
 	});
-	const winner = decision.adopt ? incomingFingerprint : stateFingerprint(params.localState);
-	const forkDecision: StoredForkDecision = {
-		epoch: params.forkEpoch.toString(),
-		fingerprint: winner,
-		by: decision.by
-	};
+	const winner = decision.adopt ? theirFpAtFork : ourFpAtFork;
+	const forkDecision: StoredForkDecision | undefined = winner
+		? { epoch: forkEpochKey, fingerprint: winner, by: decision.by }
+		: undefined;
 	if (!decision.adopt) {
 		// Keep ours: record + surface (spec §10 — a fork MUST be surfaced, not
 		// silent) and leave the state untouched.
 		replaceGroup(params.existing.id, {
 			...params.existing,
-			forkDecision,
+			...(forkDecision ? { forkDecision } : {}),
 			syncIssues: [
 				...params.existing.syncIssues.filter((issue) => issue.cursor !== params.doc.cursor),
 				{
@@ -3672,9 +3818,13 @@ async function resolveGroupFork(params: {
 				}
 			]
 		});
-		return 'skipped';
+		return 'fork-kept';
 	}
 	await fastForwardGroup(params.doc, params.address, { allowEqualEpoch: true, forkDecision });
+	const adopted = getChatGroup(params.doc.gid);
+	if (!adopted || stateFingerprint(decodeStoredGroupState(adopted)) !== localDocFingerprint) {
+		return 'fork-kept';
+	}
 	return 'fork-resolved';
 }
 
@@ -3684,20 +3834,17 @@ async function fetchMessageGap(
 	after: number
 ): Promise<{ cursor: number; createdAt: number; opaqueMessageBase64: string }[]> {
 	const account = requireActiveAccount('You must be logged in to catch up group messages');
-	const result = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
-		client.FetchManyGroupMessages({
-			groups: [
-				{
-					gid,
-					after: after > 0 ? after : undefined
-				}
-			]
-		})
+	const pages = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
+		fetchGroupMessagesPages(
+			client,
+			{ groups: [{ gid, after: after > 0 ? after : undefined }] },
+			{ timeoutDegraded: true }
+		)
 	);
-	return result.messages.map((m) => ({
+	return pages.map((m) => ({
 		cursor: m.cursor,
-		createdAt: m.at,
-		opaqueMessageBase64: m.msg_64
+		createdAt: m.createdAt,
+		opaqueMessageBase64: m.opaqueMessageBase64
 	}));
 }
 

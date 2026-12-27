@@ -487,7 +487,8 @@ export async function detectForeignKeyPackage(coordinatorKey: string): Promise<b
  * job (multi-device flow), not done inline here.
  */
 export async function ensureLastResortPublished(
-	coordinatorKey: string
+	coordinatorKey: string,
+	options: { force?: boolean } = {}
 ): Promise<EnsureLastResortResult> {
 	const ownerPubkey = normalizePubKey(getActivePubkey());
 	const normalizedCoordinator = normalizePubKey(coordinatorKey);
@@ -507,7 +508,10 @@ export async function ensureLastResortPublished(
 	const available = await queryClient.fetchQuery({
 		queryKey: chatQueryKeys.availableKeyPackages(ownerPubkey, normalizedCoordinator, [ownerPubkey]),
 		queryFn: () =>
-			fetchCoordinatorAvailableKeyPackages(normalizedCoordinator, { search: [ownerPubkey] }),
+			fetchCoordinatorAvailableKeyPackages(normalizedCoordinator, {
+				search: [ownerPubkey],
+				force: options.force
+			}),
 		staleTime: 30 * 1000
 	});
 	const coordinatorLastResort = available

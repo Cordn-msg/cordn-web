@@ -101,7 +101,7 @@ export type coordinatorClient = {
 	PostGroupMessage: (input: PostGroupMessageInput) => Promise<PostGroupMessageOutput>;
 	FetchManyGroupMessages: (
 		input: FetchManyGroupMessagesInput,
-		options?: { timeout?: number }
+		options?: { timeout?: number; timeoutDegraded?: boolean }
 	) => Promise<FetchManyGroupMessagesOutput>;
 	SubscribeManyGroupMessages: (input: SubscribeManyGroupMessagesInput) => Promise<{
 		stream: AsyncIterable<GroupMessage>;
@@ -234,8 +234,8 @@ export class cordnClient implements coordinatorClient {
 	readonly relays: string[];
 	private disconnectPromise: Promise<void> | undefined;
 	private signerOperations = 0;
-	/** Deadlines hit since the last successful call — 2 in a row = wedged transport. */
-	private consecutiveTimeouts = 0;
+	/** Deadlines hit since the last successful call on that lane — 2 in a row = wedged. */
+	private consecutiveTimeouts = { stable: 0, ephemeral: 0 };
 	private readonly streamStarts = new Map<string, () => void>();
 
 	get isClosed(): boolean {
@@ -440,9 +440,11 @@ export class cordnClient implements coordinatorClient {
 
 	private async withDeadline<T>(
 		operation: () => Promise<T>,
-		timeout = REQUEST_TIMEOUT_MS
+		timeout = REQUEST_TIMEOUT_MS,
+		opts: { lane?: 'stable' | 'ephemeral'; reportTimeoutHealth?: boolean } = {}
 	): Promise<T> {
 		this.signal.throwIfAborted();
+		const lane = opts.lane ?? 'ephemeral';
 		let onAbort!: () => void;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const interrupted = new Promise<never>((_, reject) => {
@@ -450,25 +452,24 @@ export class cordnClient implements coordinatorClient {
 			this.signal.addEventListener('abort', onAbort, { once: true });
 			timer = setTimeout(() => {
 				const error = new Error(`Coordinator request timed out after ${timeout}ms`);
-				this.onHealth?.({ status: 'degraded', error: error.message });
+				if (opts.reportTimeoutHealth !== false) {
+					this.onHealth?.({ status: 'degraded', error: error.message });
+				}
 				reject(error);
-				// One timeout is a blip — tearing down here kills healthy group
-				// streams for a single slow RPC. Teardown is still the only garbage
-				// collection for the SDK's infinite publish retries (no per-request
-				// abort reaches pool.publish), so retire the owner on the SECOND
-				// timeout with no intervening success — a wedged transport.
-				// ponytail: only success resets the counter — error responses would
-				// leave strays unbounded on flaky transports (bounded strays beat
-				// perfect wedge detection); strays die with the next teardown/swap,
-				// not per request. Upgrade path: abort signal into pool.publish.
-				this.consecutiveTimeouts += 1;
-				if (this.consecutiveTimeouts >= 2) void this.disconnect();
+				// One timeout is a blip — retire the owner on the SECOND consecutive
+				// timeout on the SAME lane (whole-client teardown is what cancels
+				// infinite pool.publish retries via lifecycle.abort). Non-degrading
+				// bulk page timeouts never count toward teardown.
+				if (opts.reportTimeoutHealth !== false) {
+					this.consecutiveTimeouts[lane] += 1;
+					if (this.consecutiveTimeouts[lane] >= 2) void this.disconnect();
+				}
 			}, timeout);
 		});
 		try {
 			const result = await Promise.race([operation(), interrupted]);
 			this.signal.throwIfAborted();
-			this.consecutiveTimeouts = 0;
+			this.consecutiveTimeouts[lane] = 0;
 			return result;
 		} finally {
 			clearTimeout(timer);
@@ -476,15 +477,32 @@ export class cordnClient implements coordinatorClient {
 		}
 	}
 
-	private connect(client: Client, transport: NostrClientTransport): Promise<void> {
-		return this.withDeadline(async () => {
-			try {
-				await client.connect(transport);
-			} finally {
-				// SDK start is not abortable. A late start must not resurrect subscriptions.
-				if (this.isClosed) void transport.close().catch(() => undefined);
-			}
-		});
+	/** Drop a stale stable session so the next stable call redials from scratch. */
+	private resetStableTransport(): void {
+		const transport = this.stableTransport;
+		this.stableClient = null;
+		this.stableTransport = null;
+		this.stableConnected = null;
+		void transport?.close().catch(() => undefined);
+	}
+
+	private connect(
+		client: Client,
+		transport: NostrClientTransport,
+		lane: 'stable' | 'ephemeral' = 'ephemeral'
+	): Promise<void> {
+		return this.withDeadline(
+			async () => {
+				try {
+					await client.connect(transport);
+				} finally {
+					// SDK start is not abortable. A late start must not resurrect subscriptions.
+					if (this.isClosed) void transport.close().catch(() => undefined);
+				}
+			},
+			REQUEST_TIMEOUT_MS,
+			{ lane }
+		);
 	}
 
 	private connectStable(): Promise<void> {
@@ -492,16 +510,23 @@ export class cordnClient implements coordinatorClient {
 		if (!this.stableConnected) {
 			// Lazy-construct the stable transport + client on first stable call.
 			// Most sessions are receive-only (ephemeral) and never need this.
-			this.stableClient = new Client({
+			const client = new Client({
 				name: 'CvmMlsDeliveryServiceClient',
 				version: '1.0.0'
 			});
-			this.stableTransport = new NostrClientTransport({
+			const transport = new NostrClientTransport({
 				...this.transportBase,
 				signer: this.stableSigner
 			});
-			this.stableConnected = this.connect(this.stableClient, this.stableTransport);
-			void this.stableConnected.catch(() => undefined);
+			this.stableClient = client;
+			this.stableTransport = transport;
+			const connected = this.connect(client, transport, 'stable');
+			this.stableConnected = connected;
+			void connected.catch(() => {
+				// Never cache a rejected connect promise: the next call redials instead
+				// of rethrowing an old failure forever. Only clear OUR attempt.
+				if (this.stableConnected === connected) this.resetStableTransport();
+			});
 		}
 
 		return this.stableConnected;
@@ -512,8 +537,9 @@ export class cordnClient implements coordinatorClient {
 		name: string,
 		args: Record<string, unknown>,
 		schema?: ZodType<T>,
-		options: { timeout?: number } = {}
+		options: { timeout?: number; timeoutDegraded?: boolean } = {}
 	): Promise<T> {
+		const timeoutLane = transportKind;
 		try {
 			// Fail fast: a signer without NIP-44 v2 cannot decrypt the coordinator's
 			// gift-wrapped responses on the stable lane (key packages, join requests,
@@ -534,18 +560,25 @@ export class cordnClient implements coordinatorClient {
 				}
 				throw new Error('Your signer does not support NIP-44 v2, which this action requires');
 			}
-			const result = await this.withDeadline(async () => {
-				await (transportKind === 'stable' ? this.connectStable() : this.ephemeralConnected);
-				this.signal.throwIfAborted();
-				const client = transportKind === 'stable' ? this.stableClient! : this.ephemeralClient;
-				return client.callTool({ name, arguments: { ...args } }, undefined, {
-					// Progress tokens are also required for oversized transfers. Progress
-					// must not extend a finite operation's deadline, though.
-					onprogress: () => undefined,
-					resetTimeoutOnProgress: false,
-					timeout: options.timeout ?? REQUEST_TIMEOUT_MS
-				});
-			}, options.timeout);
+			const result = await this.withDeadline(
+				async () => {
+					await (transportKind === 'stable' ? this.connectStable() : this.ephemeralConnected);
+					this.signal.throwIfAborted();
+					const client = transportKind === 'stable' ? this.stableClient! : this.ephemeralClient;
+					return client.callTool({ name, arguments: { ...args } }, undefined, {
+						// Progress tokens are also required for oversized transfers. Progress
+						// must not extend a finite operation's deadline, though.
+						onprogress: () => undefined,
+						resetTimeoutOnProgress: false,
+						timeout: options.timeout ?? REQUEST_TIMEOUT_MS
+					});
+				},
+				options.timeout,
+				{
+					lane: timeoutLane,
+					reportTimeoutHealth: options.timeoutDegraded !== false
+				}
+			);
 
 			// Check if the server returned an error
 			if (result.isError) {
@@ -569,7 +602,10 @@ export class cordnClient implements coordinatorClient {
 			return parsed;
 		} catch (error) {
 			const detail = errorMessage(error);
-			if (!this.isClosed) this.onHealth?.({ status: 'degraded', error: detail });
+			const quietTimeout = options.timeoutDegraded === false && /timeout|timed out/i.test(detail);
+			if (!this.isClosed && !quietTimeout) {
+				this.onHealth?.({ status: 'degraded', error: detail });
+			}
 			throw error;
 		}
 	}
@@ -735,7 +771,7 @@ export class cordnClient implements coordinatorClient {
 
 	async FetchManyGroupMessages(
 		input: FetchManyGroupMessagesInput,
-		options: { timeout?: number } = {}
+		options: { timeout?: number; timeoutDegraded?: boolean } = {}
 	): Promise<FetchManyGroupMessagesOutput> {
 		return this.call(
 			'ephemeral',

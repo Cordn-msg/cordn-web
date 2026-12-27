@@ -233,7 +233,7 @@ export interface GroupSnapshot {
 
 /** Per-group outcome of reconciliation (spec §8, §10). */
 export type ReconcileOutcome =
-	'seeded' | 'fast-forwarded' | 'fork-resolved' | 'converged' | 'skipped';
+	'seeded' | 'fast-forwarded' | 'fork-resolved' | 'fork-kept' | 'converged' | 'skipped';
 
 /** The adopted group-document identity for a live group (spec §10 rank input). */
 export interface AppliedDocument {
@@ -280,7 +280,7 @@ export type ForkDecisionSource = 'coordinator-order' | 'third-party' | 'rank';
 export interface StoredForkDecision {
 	/** The FORK epoch (the racing Commits' produced epoch) — not the document's. */
 	epoch: string;
-	/** Epoch fingerprint of the winning branch's state at resolution time. */
+	/** Epoch fingerprint of the winning branch AT `epoch` (never a later epoch's). */
 	fingerprint: string;
 	by: ForkDecisionSource;
 }
@@ -326,17 +326,30 @@ export function decideGroupDocumentApply(params: {
  */
 export async function decideForkResolution(params: {
 	forkEpoch: string;
-	incomingFingerprint: string;
+	/** Incoming branch's fingerprint AT `forkEpoch` (not at the doc's current epoch). */
+	incomingFingerprint?: string;
+	/** Local branch's fingerprint AT `forkEpoch`. */
+	localFingerprint?: string;
 	branch?: { kind: 'live' | 'dead'; sinceEpoch: string };
 	verdict?: boolean;
 	recorded?: StoredForkDecision;
 	rank: () => boolean | Promise<boolean>;
 }): Promise<{ adopt: boolean; by: ForkDecisionSource }> {
-	const { forkEpoch, incomingFingerprint, branch, verdict, recorded } = params;
-	if (branch) return { adopt: branch.kind === 'dead', by: 'coordinator-order' };
+	const { forkEpoch, incomingFingerprint, localFingerprint, branch, verdict, recorded } = params;
+	// A branch mark only speaks for the fork epoch it belongs to.
+	if (branch && branch.sinceEpoch === forkEpoch) {
+		return { adopt: branch.kind === 'dead', by: 'coordinator-order' };
+	}
 	if (verdict !== undefined) return { adopt: verdict, by: 'third-party' };
 	if (recorded && recorded.epoch === forkEpoch) {
-		return { adopt: recorded.fingerprint === incomingFingerprint, by: recorded.by };
+		if (incomingFingerprint !== undefined) {
+			return { adopt: recorded.fingerprint === incomingFingerprint, by: recorded.by };
+		}
+		// Incoming doc sits past forkEpoch on its chain: our branch is the recorded
+		// winner iff the recorded fingerprint is OUR fork-epoch fingerprint.
+		if (localFingerprint !== undefined) {
+			return { adopt: recorded.fingerprint !== localFingerprint, by: recorded.by };
+		}
 	}
 	return { adopt: await params.rank(), by: 'rank' };
 }
@@ -1014,21 +1027,24 @@ export function diffStaleGroupEpochs(params: {
  * its state cannot support. A linked device seeding from that document starts
  * after the missed Commits and can never open the later epochs (the incident
  * this guard comes from: epoch 9 published at cursor 297, first app message it
- * could apply was 205). `staleMark` and `firstUnopenedCursor` are the durable
- * missed-update evidence; `skippedSiblingCommit` is an epoch transition this
- * device could not derive. Staircase filters the same `behind` groups out of
- * its reseal path.
+ * could apply was 205). Unbridged epoch transitions (`skippedSiblingCommit`,
+ * dead branch, or unopenable evidence while not on the group's line) are the
+ * missed-update signal; Staircase filters the same `behind` groups out.
  */
 export function isGroupDocumentPublishable(group: {
 	staleMark?: unknown;
 	firstUnopenedCursor?: number;
 	skippedSiblingCommit?: unknown;
+	branch?: { kind: 'live' | 'dead'; sinceEpoch: string };
+	lineCursor?: number;
 }): boolean {
-	return (
-		group.staleMark === undefined &&
-		group.firstUnopenedCursor === undefined &&
-		group.skippedSiblingCommit === undefined
-	);
+	// Unapplied epoch transitions (sibling Commit skipped, lost branch) mean the
+	// sealed state cannot support fetchCursor. Historical unopenable payloads on
+	// a group already proven on-line (`lineCursor`, the `foreign-keys` verdict)
+	// are off-line-sender traffic, not missed Commits (staircase `!g.behind`).
+	if (group.skippedSiblingCommit !== undefined || group.branch?.kind === 'dead') return false;
+	if (group.lineCursor !== undefined) return true;
+	return group.staleMark === undefined && group.firstUnopenedCursor === undefined;
 }
 
 /**

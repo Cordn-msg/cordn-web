@@ -23,14 +23,10 @@ import { focusManager } from '@tanstack/svelte-query';
 import { App } from '@capacitor/app';
 import type { IAccount } from 'applesauce-accounts';
 import type { coordinatorClient } from '$lib/services/coordinatorClient';
-import type {
-	FetchManyGroupMessagesInput,
-	FetchManyGroupMessagesOutput,
-	GroupMessage
-} from '$lib/contracts';
+import type { FetchManyGroupMessagesInput, FetchManyGroupMessagesOutput } from '$lib/contracts';
 import {
-	chunkCoordinatorGroups,
-	forEachCoordinatorPage
+	DEFAULT_COORDINATOR_PAGE_LIMIT,
+	chunkCoordinatorGroups
 } from '$lib/services/coordinatorPagination';
 import {
 	clearChatReconnectStatus,
@@ -190,6 +186,8 @@ const WATCH_SETUP_DEADLINE_MS = 45_000;
  * no longer kills the watch (see startCoordinatorWatches).
  */
 const WATCH_BACKLOG_FETCH_TIMEOUT_MS = 20_000;
+/** Groups per msg_fetch_many backlog batch (staircase backlogGroupsPerFetch). */
+const BACKLOG_GROUPS_PER_FETCH = 25;
 /** Foreground heartbeat — the convergence backstop for keepalive-green zombies. */
 const HEARTBEAT_INTERVAL_MS = 60_000;
 /** A beat older than this means timers stopped while nothing else could tell — suspension. */
@@ -653,48 +651,62 @@ async function fetchCoordinatorGroupBacklog(input: {
 	account: IAccount;
 	client: coordinatorClient;
 	groups: WatchableGroup[];
-}): Promise<{ failedGroupIds: Set<string>; ingestedCount: number }> {
+}): Promise<{
+	completedGroupIds: Set<string>;
+	failedGroupIds: Set<string>;
+	ingestedCount: number;
+}> {
 	const groupsByGid = new Map(input.groups.map((group) => [group.gid, group]));
+	const completedGroupIds = new Set<string>();
 	const failedGroupIds = new Set<string>();
 	const failedGids = new Set<string>();
 	let ingestedCount = 0;
-	let fetchMs = 0;
 
-	// One request carries at most MAX_COORDINATOR_GROUPS_PER_REQUEST groups.
-	for (const groups of chunkCoordinatorGroups(input.groups)) {
-		await forEachCoordinatorPage<
-			FetchManyGroupMessagesInput,
-			FetchManyGroupMessagesOutput,
-			GroupMessage
-		>(
-			{
-				groups: groups.map((group) => ({
-					gid: group.gid,
-					after: group.after
-				}))
-			},
-			async (pageInput) => {
+	// Bounded batches (25 groups): one slow group batch neither holds up nor
+	// fails the coordinator's other groups (staircase fetchBacklog).
+	for (
+		let batchStart = 0;
+		batchStart < input.groups.length;
+		batchStart += BACKLOG_GROUPS_PER_FETCH
+	) {
+		const batch = input.groups.slice(batchStart, batchStart + BACKLOG_GROUPS_PER_FETCH);
+		let pageInput: FetchManyGroupMessagesInput = {
+			groups: batch.map((group) => ({ gid: group.gid, after: group.after })),
+			limit: DEFAULT_COORDINATOR_PAGE_LIMIT
+		};
+		while (true) {
+			let result: FetchManyGroupMessagesOutput;
+			let fetchMs: number;
+			try {
 				const startedAt = performance.now();
-				const result = await input.client.FetchManyGroupMessages(pageInput, {
-					timeout: WATCH_BACKLOG_FETCH_TIMEOUT_MS
+				// timeoutDegraded: a bulk page timeout says nothing new about coordinator
+				// reachability — pages already read stand, stream + catch-up take the rest.
+				result = await input.client.FetchManyGroupMessages(pageInput, {
+					timeout: WATCH_BACKLOG_FETCH_TIMEOUT_MS,
+					timeoutDegraded: false
 				});
 				fetchMs = Math.round(performance.now() - startedAt);
+			} catch (error) {
 				if (
 					manager.getActive()?.id !== input.account.id ||
 					!isCurrentCoordinatorClient(input.groups[0].coordinatorKey, input.client, input.account)
 				) {
-					throw new Error('Connection closed during backlog fetch');
+					throw new Error('Connection closed during backlog fetch', { cause: error });
 				}
-				return result;
-			},
-			(result) => result.messages,
-			async (messages) => {
-				const pending = messages.filter((message) => !failedGids.has(message.gid));
-				if (pending.length === 0) return;
+				console.debug('[watch] backlog page stopped early', {
+					coordinatorKey: input.groups[0].coordinatorKey,
+					groups: batch.length,
+					detail: errorMessage(error)
+				});
+				break;
+			}
+
+			const messages = result.messages.filter((message) => !failedGids.has(message.gid));
+			if (messages.length > 0) {
 				const startedAt = performance.now();
 				const failed = await ingestGroupMessagesFromCoordinatorFetch(
 					groupsByGid,
-					pending.map((message) => ({
+					messages.map((message) => ({
 						gid: message.gid,
 						cursor: message.cursor,
 						createdAt: message.at,
@@ -707,21 +719,28 @@ async function fetchCoordinatorGroupBacklog(input: {
 					const gid = input.groups.find((group) => group.id === groupId)?.gid;
 					if (gid) failedGids.add(gid);
 				}
-				ingestedCount += pending.length;
-				// Boot cost split: relay round trip vs decrypt/apply (see docs/long-history.md).
+				ingestedCount += messages.length;
 				traceChat('watch backlog', {
 					coordinatorKey: input.groups[0].coordinatorKey,
 					groups: input.groups.length,
-					messages: pending.length,
+					messages: messages.length,
 					fetchMs,
 					ingestMs: Math.round(performance.now() - startedAt)
 				});
-			},
-			'msg_fetch_many'
-		);
+			}
+
+			const stillPending = new Set((result.next?.groups ?? []).map((group) => group.gid));
+			for (const group of batch) {
+				if (!stillPending.has(group.gid) && !failedGids.has(group.gid)) {
+					completedGroupIds.add(group.id);
+				}
+			}
+			if (!result.next) break;
+			pageInput = result.next;
+		}
 	}
 
-	return { failedGroupIds, ingestedCount };
+	return { completedGroupIds, failedGroupIds, ingestedCount };
 }
 
 /**
@@ -807,11 +826,15 @@ async function startCoordinatorWatches(
 			// fetch must not cost the group its live subscription.
 			const client = getCoordinatorClient(account, coordinatorKey);
 			handle.client = client;
-			let failedGroupIds = new Set<string>();
 			try {
-				({ failedGroupIds } = await fetchCoordinatorGroupBacklog({ account, client, groups }));
+				const { completedGroupIds } = await fetchCoordinatorGroupBacklog({
+					account,
+					client,
+					groups
+				});
 				if (handle.closing) return false;
-				markGroupsBacklogComplete(groupIds.filter((id) => !failedGroupIds.has(id)));
+				markGroupsBacklogComplete([...completedGroupIds]);
+				markGroupsBacklogIncomplete(groupIds.filter((id) => !completedGroupIds.has(id)));
 			} catch (error) {
 				if (handle.closing || !isCurrentCoordinatorClient(coordinatorKey, client, account))
 					return false;
@@ -821,10 +844,10 @@ async function startCoordinatorWatches(
 				});
 				markGroupsBacklogIncomplete(groupIds);
 			}
-			if (failedGroupIds.size > 0) markGroupsBacklogIncomplete([...failedGroupIds]);
 			if (handle.closing) return false;
+			// Subscribe to every group even when its backlog or ingest pass failed:
+			// cursors are idempotent and the stream is the recovery path.
 			const subscriptionGroups = groupIds
-				.filter((groupId) => !failedGroupIds.has(groupId))
 				.map((groupId) => toWatchableGroup(groupId))
 				.filter((group): group is WatchableGroup => Boolean(group));
 			if (subscriptionGroups.length === 0) {
@@ -1044,7 +1067,7 @@ async function catchUpWatchedCoordinators(
 			try {
 				const client = getCoordinatorClient(account, coordinatorKey);
 				let wholeFetchFailed = false;
-				const { failedGroupIds, ingestedCount } = await fetchCoordinatorGroupBacklog({
+				const { completedGroupIds, ingestedCount } = await fetchCoordinatorGroupBacklog({
 					account,
 					client,
 					groups
@@ -1058,7 +1081,7 @@ async function catchUpWatchedCoordinators(
 					// on the MD send path) until a fetch succeeds.
 					wholeFetchFailed = true;
 					return {
-						failedGroupIds: new Set<string>(groups.map((group) => group.id)),
+						completedGroupIds: new Set<string>(),
 						ingestedCount: 0
 					};
 				});
@@ -1067,10 +1090,10 @@ async function catchUpWatchedCoordinators(
 					!isCurrentCoordinatorClient(coordinatorKey, client, account)
 				)
 					return;
-				markGroupsBacklogComplete(
-					groups.filter((group) => !failedGroupIds.has(group.id)).map((group) => group.id)
+				markGroupsBacklogComplete([...completedGroupIds]);
+				markGroupsBacklogIncomplete(
+					groups.filter((group) => !completedGroupIds.has(group.id)).map((group) => group.id)
 				);
-				markGroupsBacklogIncomplete([...failedGroupIds]);
 				if (ingestedCount > 0) {
 					// Found something: stay at the base cadence.
 					heartbeatCatchUpBackoff.delete(coordinatorKey);

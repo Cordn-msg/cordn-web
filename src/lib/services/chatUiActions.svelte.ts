@@ -573,7 +573,7 @@ export async function requestGroupRepairAction(
 			// A repair goes out on the account's shared last-resort key, so any
 			// linked device can open the Welcome and the request does not mint a
 			// one-time package that only this install can use.
-			const shared = await ensureLastResortPublished(group.coordinatorKey);
+			const shared = await ensureLastResortPublished(group.coordinatorKey, { force: true });
 			const keyPackageRef =
 				shared.kind === 'ready'
 					? shared.keyPackageRef
@@ -655,8 +655,9 @@ export async function repairChatGroupAction(groupId?: string) {
 			});
 		} else if (result.repaired) {
 			toast.success("You're caught up", {
-				description:
-					result.recovered === 1
+				description: result.viaDocument
+					? 'Updated from your other device. Sending is available again.'
+					: result.recovered === 1
 						? 'Recovered 1 message. Sending is available again.'
 						: `Recovered ${result.recovered} messages. Sending is available again.`
 			});
