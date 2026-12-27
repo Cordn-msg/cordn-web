@@ -48,6 +48,7 @@ import {
 	createUnsignedCordnMessageEvent,
 	encodeAuthenticatedSender,
 	ingestChatGroupMessages,
+	isUnrecoveredDropIssue,
 	markDropIssuesRecovered,
 	nextUnopenedCursor,
 	noteFormerPayloadKey,
@@ -116,6 +117,7 @@ import {
 	withCoordinatorClientRetry
 } from '$lib/services/chatRuntime';
 import {
+	dedupeSyncIssues,
 	getChatStorage,
 	type ChatStorage,
 	type StoredChatGroupData
@@ -2517,18 +2519,9 @@ export function listChatGroupMessages(groupId: string): StoredChatMessage[] {
 }
 
 export function listChatGroupSyncIssues(groupId: string): StoredChatSyncIssue[] {
+	// Deduped by cursor: duplicate cursor keys crash the info page's keyed {#each}.
 	const group = getChatGroup(groupId);
-	if (!group) return [];
-	// One issue per cursor — duplicate cursors in stored records (possible before
-	// ingestion deduped them) crash the info page's keyed {#each} (each_key_duplicate
-	// tears down the whole render tree). Dedupe here so existing records heal on read;
-	// newest createdAt wins.
-	const byCursor = new Map<number, StoredChatSyncIssue>();
-	for (const issue of group.syncIssues) {
-		const existing = byCursor.get(issue.cursor);
-		if (!existing || issue.createdAt >= existing.createdAt) byCursor.set(issue.cursor, issue);
-	}
-	return [...byCursor.values()].sort((a, b) => a.cursor - b.cursor);
+	return group ? dedupeSyncIssues(group.syncIssues) : [];
 }
 
 export function clearChatGroupSyncIssues(groupId: string): void {
@@ -3028,7 +3021,11 @@ export async function runChatGroupCatchUpCheck(groupId: string): Promise<ChatGro
 
 		let recoveredMessages = [...opened.values()];
 		let durableCursors = new Set<number>();
-		if (recoveredMessages.length > 0 || group.firstUnopenedCursor !== undefined) {
+		if (
+			recoveredMessages.length > 0 ||
+			group.firstUnopenedCursor !== undefined ||
+			group.syncIssues.some(isUnrecoveredDropIssue)
+		) {
 			const storage = await getChatStorage();
 			durableCursors = await storage.getPersistedMessageCursors(groupId, [
 				...recoveredMessages.map((message) => message.cursor),
@@ -3048,12 +3045,19 @@ export async function runChatGroupCatchUpCheck(groupId: string): Promise<ChatGro
 		// Rows a replay opened are real whatever the other snapshots did; only
 		// issue recovery needs the whole window checked.
 		const fullReplay = replayed === snapshots.length;
-		// Every retained state replayed over the whole window: any drop issue is
-		// now either opened or proven unopenable from local history, so the
-		// automatic drop-refetch loop must not repeat it.
+		// A drop issue whose row is ALREADY durable (it opened later, or sits
+		// outside the loaded window) is not missing evidence and must clear on
+		// any pass — even a partial replay. On a full pass every snapshot also
+		// ran, so remaining drop issues were either just replayed above
+		// fromCursor or sit below the oldest snapshot where no replay can reach
+		// them; marking the pass settles them so Recover never loops forever.
 		const syncIssues = fullReplay
-			? markDropIssuesRecovered(group.syncIssues, fromCursor)
-			: group.syncIssues;
+			? markDropIssuesRecovered(group.syncIssues)
+			: group.syncIssues.map((issue) =>
+					isUnrecoveredDropIssue(issue) && durableCursors.has(issue.cursor)
+						? { ...issue, recovered: true }
+						: issue
+				);
 		const openedCursors = new Set([
 			...liveCursors,
 			...durableCursors,

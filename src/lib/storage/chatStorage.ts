@@ -297,6 +297,17 @@ function cloneIssue(issue: StoredChatSyncIssue): StoredChatSyncIssue {
 	return { ...issue };
 }
 
+/** One issue per cursor (info page keys rows by cursor): newest createdAt wins,
+ *  ties to the later entry, sorted by cursor. */
+export function dedupeSyncIssues<T extends StoredChatSyncIssue>(issues: T[]): T[] {
+	const byCursor = new Map<number, T>();
+	for (const issue of issues) {
+		const existing = byCursor.get(issue.cursor);
+		if (!existing || issue.createdAt >= existing.createdAt) byCursor.set(issue.cursor, issue);
+	}
+	return [...byCursor.values()].sort((a, b) => a.cursor - b.cursor);
+}
+
 function cloneMessageRecord(message: StoredChatMessageRecord): StoredChatMessageRecord {
 	return {
 		...cloneMessage(message),
@@ -385,13 +396,12 @@ function materializeGroupData(params: {
 				return cloneMessage(message);
 			})
 			.sort((a, b) => a.cursor - b.cursor),
-		syncIssues: params.syncIssues
-			.filter((issue) => issue.groupId === params.group.id)
-			.map(({ groupId, ...issue }) => {
-				void groupId;
-				return cloneIssue(issue);
-			})
-			.sort((a, b) => a.cursor - b.cursor),
+		syncIssues: dedupeSyncIssues(
+			params.syncIssues.filter((issue) => issue.groupId === params.group.id)
+		).map(({ groupId, ...issue }) => {
+			void groupId;
+			return cloneIssue(issue);
+		}),
 		snapshots: params.group.snapshots?.map(cloneSnapshot)
 	};
 }
@@ -954,6 +964,7 @@ class IndexedDbChatStorage implements ChatStorage {
 			const messageStore = transaction.objectStore(MESSAGE_STORE);
 			const messageLedgerStore = transaction.objectStore(MESSAGE_LEDGER_STORE);
 			const syncIssueStore = transaction.objectStore(SYNC_ISSUE_STORE);
+			const syncIssueIndex = syncIssueStore.index('groupId');
 			const snapshotStore = transaction.objectStore(SNAPSHOT_STORE);
 			const writtenMessageCursors: number[] = [];
 			transaction.onerror = () =>
@@ -1031,6 +1042,18 @@ class IndexedDbChatStorage implements ChatStorage {
 							writeMissing(known);
 						};
 					}
+				}
+			};
+			// Keyed by [groupId, cursor, detail]: plain put never removes rows whose
+			// detail changed or that were cleared in memory — they resurrect on the
+			// next load. Mirror exactly by deleting stale keys in this transaction.
+			const keepIssues = new Set(
+				group.syncIssues.map((issue) => `${issue.cursor}\u0000${issue.detail}`)
+			);
+			const issueKeysRequest = syncIssueIndex.getAllKeys(IDBKeyRange.only(group.id));
+			issueKeysRequest.onsuccess = () => {
+				for (const key of issueKeysRequest.result as Array<[string, number, string]>) {
+					if (!keepIssues.has(`${key[1]}\u0000${key[2]}`)) syncIssueStore.delete(key);
 				}
 			};
 			for (const issue of group.syncIssues) {

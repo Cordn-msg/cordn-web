@@ -2023,7 +2023,83 @@ describe('runChatGroupCatchUpCheck()', () => {
 		// Cursor 10 is durable/open; 12 never opened, so the frontier moves there
 		// instead of clearing (the warning must survive a partial recovery).
 		expect(after.firstUnopenedCursor).toBe(12);
-		expect(markDropIssuesRecoveredMock).toHaveBeenCalledWith(group.syncIssues, 0);
+		expect(markDropIssuesRecoveredMock).toHaveBeenCalledWith(group.syncIssues, undefined);
+
+		await storage.deleteGroup(group.id);
+	});
+
+	test('settles old drop issues below the oldest snapshot and rows already durable', async () => {
+		const { chatGroupsStore, runChatGroupCatchUpCheck } = await import('./chatGroups.svelte');
+		const { getChatStorage } = await import('$lib/storage/chatStorage');
+		const storage = await getChatStorage();
+		const group = {
+			...makeGroup('catch-up-below-snap'),
+			// Snapshot starts at cursor 20; drop issues sit below it at 10 and 12.
+			snapshots: [snapshot('catch-up-below-snap', 20)],
+			firstUnopenedCursor: undefined,
+			syncIssues: [dropIssue, laterDropIssue]
+		} as StoredChatGroup;
+		await storage.putGroup({
+			id: group.id,
+			ownerPubkey: myPk,
+			coordinatorKey: group.coordinatorKey,
+			createdAt: 1,
+			lastCursor: 30,
+			fetchCursor: 30,
+			status: 'active',
+			stateBytes: new Uint8Array([1]),
+			messages: [row(10)], // cursor 10 already durable; 12 is not
+			syncIssues: []
+		});
+		chatGroupsStore.groups = [group];
+		getCoordinatorClientMock.mockReturnValue({
+			FetchManyGroupMessages: vi.fn().mockResolvedValue({ messages: [] })
+		});
+		ingestChatGroupMessagesMock.mockResolvedValue({ received: [] });
+
+		const result = await runChatGroupCatchUpCheck(group.id);
+
+		expect(result.recovered).toBe(0);
+		const after = chatGroupsStore.groups.find((candidate) => candidate.id === group.id)!;
+		expect(after.syncIssues).toHaveLength(2);
+		expect(after.syncIssues.every((issue) => issue.recovered === true)).toBe(true);
+
+		await storage.deleteGroup(group.id);
+	});
+
+	test('clears only durable drop issues when a saved state fails to replay', async () => {
+		const { chatGroupsStore, runChatGroupCatchUpCheck } = await import('./chatGroups.svelte');
+		const { getChatStorage } = await import('$lib/storage/chatStorage');
+		const storage = await getChatStorage();
+		const group = makeGroup('catch-up-partial-durable');
+		await storage.putGroup({
+			id: group.id,
+			ownerPubkey: myPk,
+			coordinatorKey: group.coordinatorKey,
+			createdAt: 1,
+			lastCursor: 30,
+			fetchCursor: 30,
+			status: 'active',
+			stateBytes: new Uint8Array([1]),
+			messages: [row(10)], // cursor 10 durable; 12 not
+			syncIssues: []
+		});
+		chatGroupsStore.groups = [group];
+		getCoordinatorClientMock.mockReturnValue({
+			FetchManyGroupMessages: vi.fn().mockResolvedValue({ messages: [] })
+		});
+		ingestChatGroupMessagesMock.mockResolvedValue({ received: [] });
+		createWorkingChatGroupSessionMock.mockImplementationOnce(() => {
+			throw new Error('broken snapshot');
+		});
+
+		const result = await runChatGroupCatchUpCheck(group.id);
+
+		expect(result.failedSnapshots).toBe(1);
+		expect(markDropIssuesRecoveredMock).not.toHaveBeenCalled();
+		const after = chatGroupsStore.groups.find((candidate) => candidate.id === group.id)!;
+		expect(after.syncIssues.find((issue) => issue.cursor === 10)?.recovered).toBe(true);
+		expect(after.syncIssues.find((issue) => issue.cursor === 12)?.recovered).toBeFalsy();
 
 		await storage.deleteGroup(group.id);
 	});
@@ -2049,9 +2125,10 @@ describe('runChatGroupCatchUpCheck()', () => {
 			failedSnapshots: 1,
 			fromCursor: 0
 		});
-		// A partial replay proves nothing about the drop window: no issue may be
-		// marked recovered. Rows it did open are real, and the frontier must move
-		// past the one that opened or it would stay stuck on a seen cursor.
+		// A partial replay proves nothing beyond the durable rows it opened: only
+		// those issues may be marked recovered (none here — storage is empty).
+		// Rows it did open are real, and the frontier must move past the one that
+		// opened or it would stay stuck on a seen cursor.
 		expect(markDropIssuesRecoveredMock).not.toHaveBeenCalled();
 		const after = chatGroupsStore.groups.find((candidate) => candidate.id === group.id)!;
 		expect(after.stateBase64).toBe(group.stateBase64);

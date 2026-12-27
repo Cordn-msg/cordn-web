@@ -7,6 +7,7 @@ const {
 	goto,
 	promptForeignLastResort,
 	repairChatGroup,
+	runChatGroupCatchUpCheck,
 	storeJoinRequest,
 	toastInfo,
 	toastSuccess
@@ -17,6 +18,7 @@ const {
 	goto: vi.fn(),
 	promptForeignLastResort: vi.fn(),
 	repairChatGroup: vi.fn(),
+	runChatGroupCatchUpCheck: vi.fn(),
 	storeJoinRequest: vi.fn(),
 	toastInfo: vi.fn(),
 	toastSuccess: vi.fn()
@@ -61,6 +63,7 @@ vi.mock('$lib/services/chatGroups.svelte', () => ({
 	listChatGroups: () => joinedGroupsForTest,
 	recoverPoisonedChatGroup: vi.fn(),
 	repairChatGroup,
+	runChatGroupCatchUpCheck,
 	removeChatGroupMember: vi.fn(),
 	sendChatGroupMessage: vi.fn(),
 	updateChatGroupMetadata: vi.fn()
@@ -254,5 +257,45 @@ describe('autoAcceptJoinRequestWelcomesAction', () => {
 		await autoAcceptJoinRequestWelcomesAction();
 
 		expect(acceptChatWelcome).not.toHaveBeenCalled();
+	});
+});
+
+describe('checkChatGroupMessagesAction()', () => {
+	test('gives feedback when nothing new is recovered', async () => {
+		const { checkChatGroupMessagesAction } = await import('./chatUiActions.svelte');
+		vi.mocked(runChatGroupCatchUpCheck).mockResolvedValueOnce({
+			checked: 100,
+			recovered: 0,
+			snapshots: 2,
+			failedSnapshots: 0,
+			fromCursor: 10
+		});
+
+		await checkChatGroupMessagesAction('repair-gid');
+
+		expect(toastInfo).toHaveBeenCalledWith(
+			'Checked saved states — no new messages to recover',
+			expect.any(Object)
+		);
+	});
+
+	test('reports failed saved states when nothing was recovered', async () => {
+		const { checkChatGroupMessagesAction } = await import('./chatUiActions.svelte');
+		toastInfo.mockClear();
+		vi.mocked(runChatGroupCatchUpCheck).mockResolvedValueOnce({
+			checked: 0,
+			recovered: 0,
+			snapshots: 2,
+			failedSnapshots: 2,
+			fromCursor: 10
+		});
+
+		await checkChatGroupMessagesAction('repair-gid');
+
+		expect(toastInfo).toHaveBeenCalledTimes(1);
+		expect(toastInfo).toHaveBeenCalledWith(
+			'Some saved states could not be checked',
+			expect.any(Object)
+		);
 	});
 });

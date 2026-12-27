@@ -679,7 +679,7 @@ const DECRYPT_FAILED_DETAIL = 'Sealed payload decrypt failed';
 export const OFF_LINE_SENDER_DETAIL =
 	"Moved past a message sealed with keys this group does not use (a member's client is out of step)";
 
-function isUnrecoveredDropIssue(issue: StoredChatSyncIssue): boolean {
+export function isUnrecoveredDropIssue(issue: StoredChatSyncIssue): boolean {
 	return !issue.recovered && issue.detail.startsWith(DECRYPT_FAILED_DETAIL);
 }
 

@@ -694,6 +694,17 @@ export async function checkChatGroupMessagesAction(groupId?: string) {
 				result.recovered === 1 ? 'Recovered 1 message' : `Recovered ${result.recovered} messages`,
 				{ description: "The rest of this device's state was left as it was." }
 			);
+		} else if (result.failedSnapshots > 0) {
+			toast.info('Some saved states could not be checked', {
+				description: `Could not check ${result.failedSnapshots} of ${result.snapshots} saved states. No new messages were recovered.`
+			});
+		} else {
+			toast.info('Checked saved states — no new messages to recover', {
+				description:
+					result.snapshots === 0
+						? 'No saved group states on this device to replay.'
+						: "This device's current group state was left unchanged."
+			});
 		}
 	} catch (error) {
 		chatGroupInfoActionsStore.error =
