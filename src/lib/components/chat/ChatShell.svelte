@@ -4,6 +4,10 @@
 	import ChatComposer from './ChatComposer.svelte';
 	import ChatHeader from './ChatHeader.svelte';
 	import ChatSelectionBar from './ChatSelectionBar.svelte';
+	import ChatReactionPicker from './ChatReactionPicker.svelte';
+	import EmojiPicker from './EmojiPicker.svelte';
+	import { persistCustomReaction } from './reactionPicker.svelte';
+	import { DropdownMenuRoot, DropdownMenuContent } from '$lib/components/ui/dropdown-menu';
 	import ChatMessageList from './ChatMessageList.svelte';
 	import ChatPinnedRibbon from './ChatPinnedRibbon.svelte';
 	import ChatDetailSidebar from './ChatDetailSidebar.svelte';
@@ -1399,6 +1403,50 @@
 			: handleReact(message, reaction);
 	}
 
+	// Single-message selection floats the same reaction picker above (or below,
+	// via collision flip) the selected bubble as well as keeping the header
+	// fallback button.
+	let chatColumnEl = $state<HTMLDivElement | null>(null);
+	let reactionAnchorEl = $state<HTMLElement | null>(null);
+	let reactionMenuEl = $state<HTMLElement | null>(null);
+	let floatingReactionOpen = $state(false);
+	let lastFloatingReactionId: string | null = null;
+	let reactionEmojiPickerOpen = $state(false);
+	const floatingReactionTarget = $derived(
+		!bulkDeleting && singleSelectedMessage && canReplySelected ? singleSelectedMessage : null
+	);
+
+	function updateReactionAnchor() {
+		const id = floatingReactionTarget?.id;
+		reactionAnchorEl = id
+			? (chatColumnEl?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`) ?? null)
+			: null;
+	}
+
+	$effect(() => {
+		void floatingReactionTarget?.id;
+		void messages;
+		updateReactionAnchor();
+	});
+
+	// Open once per newly single-selected message; dismissing the picker leaves
+	// the selection (and multi-select) intact.
+	$effect(() => {
+		const id = floatingReactionTarget?.id ?? null;
+		if (!id) {
+			lastFloatingReactionId = null;
+			floatingReactionOpen = false;
+		} else if (id !== lastFloatingReactionId) {
+			lastFloatingReactionId = id;
+			floatingReactionOpen = true;
+		}
+	});
+
+	function openReactionCustomEmoji() {
+		floatingReactionOpen = false;
+		reactionEmojiPickerOpen = true;
+	}
+
 	async function handleCopySelection() {
 		const text = formatSelectedMessagesForCopy(selectedMessages);
 		if (!text) return;
@@ -1641,6 +1689,10 @@
 	     picker (the accessible equivalent), so no ARIA role is attached. -->
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div
+		bind:this={chatColumnEl}
+		onscrollcapture={() => {
+			if (floatingReactionTarget) updateReactionAnchor();
+		}}
 		class="flex h-full min-h-0 min-w-0 flex-col"
 		class:ring-2={dragOver}
 		class:ring-primary={dragOver}
@@ -1688,6 +1740,42 @@
 				onEditEvent={() => withSingleSelected(handleEditEvent)}
 				onCancelEvent={() => withSingleSelected(handleCancelEvent)}
 				onDownload={() => withSingleSelected(downloadSelectedMessage)}
+			/>
+			{#if floatingReactionTarget && reactionAnchorEl && floatingReactionOpen}
+				<!-- Prevent the picker's first tabbable (the custom-reaction input) from
+				     stealing focus on long-press and popping the mobile keyboard. -->
+				<DropdownMenuRoot bind:open={floatingReactionOpen}>
+					<DropdownMenuContent
+						bind:ref={reactionMenuEl}
+						customAnchor={reactionAnchorEl}
+						side="top"
+						align="center"
+						sideOffset={8}
+						collisionPadding={8}
+						collisionBoundary={chatColumnEl ? [chatColumnEl] : []}
+						hideWhenDetached
+						preventScroll={false}
+						onOpenAutoFocus={(event) => {
+							event.preventDefault();
+							reactionMenuEl?.focus({ preventScroll: true });
+						}}
+						onCloseAutoFocus={(event) => event.preventDefault()}
+						class="w-72 max-w-[calc(100vw-1rem)] p-2"
+					>
+						<ChatReactionPicker
+							onReact={(reaction) =>
+								withSingleSelected((message) => handleToggleReaction(message, reaction))}
+							onOpenCustomEmoji={openReactionCustomEmoji}
+						/>
+					</DropdownMenuContent>
+				</DropdownMenuRoot>
+			{/if}
+			<EmojiPicker
+				bind:open={reactionEmojiPickerOpen}
+				onPick={(code) => {
+					persistCustomReaction(code);
+					withSingleSelected((message) => handleToggleReaction(message, code));
+				}}
 			/>
 		{:else}
 			<ChatHeader
