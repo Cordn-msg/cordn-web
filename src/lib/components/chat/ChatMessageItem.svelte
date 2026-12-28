@@ -184,6 +184,7 @@
 	const systemMessageIcon = $derived.by(() => {
 		switch (message.systemKind) {
 			case 'member-added':
+			case 'member-readded':
 				return Plus;
 			case 'member-removed':
 				return X;
@@ -536,6 +537,11 @@
 					removed
 					{@render systemName(systemTargetName)}
 					from the group
+				{:else if message.systemKind === 'member-readded'}
+					{@render systemName(systemCommitterName)}
+					re-added
+					{@render systemName(systemTargetName)}
+					to the group
 				{:else if message.systemKind === 'metadata-changed'}
 					{@render systemName(systemCommitterName)}
 					changed {message.systemDetail ?? 'group settings'}

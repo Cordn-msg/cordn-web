@@ -54,7 +54,7 @@ import { fetchCoordinatorAvailableKeyPackages } from '$lib/queries/chatKeyPackag
 import { fetchCoordinatorWelcomeNotifications } from '$lib/queries/chatWelcomeQueries';
 import { fetchCoordinatorJoinRequests } from '$lib/queries/chatJoinRequestQueries';
 import { requireActiveAccount } from '$lib/services/chatRuntime';
-import { ensureLastResortPublished } from '$lib/services/chatKeyPackages.svelte';
+import { ensureLastResortPublished, getChatKeyPackage } from '$lib/services/chatKeyPackages.svelte';
 import { promptForeignLastResort } from '$lib/services/lastResortConflict.svelte';
 import { getDefaultChatCoordinator } from '$lib/services/chatCoordinators.svelte';
 import { DEFAULT_CHAT_COORDINATOR_PUBKEY } from '$lib/constants/chat';
@@ -440,9 +440,11 @@ export async function acceptWelcomeAction(welcomeId: string, options: { navigate
  *
  * Matching is by the group id the Welcome opens into, never by key package: a
  * last-resort package can carry an invitation to any group, so a kp_ref match
- * would silently accept a group the reader never asked for. A Welcome that will
- * not open here (its private material is held by another device) previews to
- * nothing and simply stays a normal invitation.
+ * would silently accept a group the reader never asked for. We ALSO require
+ * holding `welcome.kpRef`'s private key material on this device (Staircase's
+ * takesOnItsOwn): a Welcome sealed to a package only a sibling holds is left
+ * un-accepted and un-acked here, so that sibling can open it — and once a
+ * sibling does, its group document heals this device.
  *
  * Sequential on purpose: two acceptances in one tick would both write group state
  * and solve nothing by racing. A failed acceptance keeps the Welcome, so the
@@ -457,6 +459,8 @@ export async function autoAcceptJoinRequestWelcomesAction(): Promise<void> {
 	for (const welcome of listWelcomeNotifications()) {
 		const gid = welcome.preview?.gid;
 		if (!gid || isWelcomeSubmitting(welcome.id)) continue;
+		const keyRecord = getChatKeyPackage(welcome.kpRef);
+		if (!keyRecord?.privateKeyPackageBase64) continue;
 		const entry = pending.get(gid);
 		// Re-read: an earlier acceptance in this pass removes its own record.
 		if (!entry || !hasJoinRequestBeenSent(gid)) continue;

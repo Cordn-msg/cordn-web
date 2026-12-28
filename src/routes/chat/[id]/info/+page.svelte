@@ -45,6 +45,7 @@
 	import { getChatGroupDisplayTitle } from '$lib/components/chat/chatGroupDisplay';
 	import { getCoordinatorLabel } from '$lib/services/chatCoordinators.svelte';
 	import { hasJoinRequestBeenSent } from '$lib/services/chatJoinRequests.svelte';
+	import { isMultiDeviceActive } from '$lib/services/multiDevice.svelte';
 	import {
 		getAutoApproveCap,
 		isAutoApproveEnabled,
@@ -114,6 +115,9 @@
 		return getNewestHealthySnapshot(group.snapshots ?? []) !== undefined;
 	});
 	const repairRequested = $derived.by(() => (group ? hasJoinRequestBeenSent(group.id) : false));
+	const multiDeviceSyncOn = $derived(
+		$activeAccount ? isMultiDeviceActive($activeAccount.pubkey) : false
+	);
 	// Only this group's own attempt: the route is reused when the id changes.
 	const recoveryResult = $derived(
 		chatGroupInfoActionsStore.recoveryGroupId === group?.id
@@ -312,8 +316,56 @@
 					<div
 						class="rounded-2xl border border-destructive/30 bg-destructive/5 px-4 py-4 text-sm text-destructive"
 					>
-						You were removed from this group. Sending and live watching are disabled. Deleting the
-						local group below is recommended.
+						<p class="font-semibold">This group is inactive on this device</p>
+						<p class="mt-1 text-xs">
+							Sending and live watching are disabled here. Your local messages stay on this device.
+							{#if multiDeviceSyncOn}
+								If one of your other devices is still in the group, syncing from it can restore this
+								device without asking an admin. Otherwise you can ask an admin to let you back in.
+							{:else}
+								You can ask a group admin to let this device back in.
+							{/if}
+						</p>
+						<div class="mt-3 flex flex-wrap gap-2">
+							{#if multiDeviceSyncOn}
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									disabled={chatGroupInfoActionsStore.repairSubmitting}
+									onclick={() => repairChatGroupAction(group.id)}
+								>
+									{#if chatGroupInfoActionsStore.repairSubmitting && chatGroupInfoActionsStore.repairGroupId === group.id}
+										<Spinner class="mr-2 size-4" />
+										Checking…
+									{:else}
+										Sync from my other device
+									{/if}
+								</Button>
+							{/if}
+							{#if repairRequested}
+								<span class="self-center text-xs">Rejoin requested</span>
+								<Button
+									type="button"
+									variant="ghost"
+									size="sm"
+									disabled={chatGroupInfoActionsStore.recoverySubmitting}
+									onclick={() => requestGroupRepairAction(group.id, { force: true })}
+								>
+									Send again
+								</Button>
+							{:else}
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									disabled={chatGroupInfoActionsStore.recoverySubmitting}
+									onclick={() => requestGroupRepairAction(group.id)}
+								>
+									Ask to rejoin
+								</Button>
+							{/if}
+						</div>
 					</div>
 				{/if}
 

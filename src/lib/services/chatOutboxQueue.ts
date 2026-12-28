@@ -7,6 +7,7 @@ import {
 	ensureGroupsLoaded,
 	getChatGroup,
 	isChatGroupPoisoned,
+	isSiblingRemovalHoldActive,
 	isChatGroupRemoved,
 	listChatGroupMessages,
 	sendChatGroupMessage
@@ -438,6 +439,11 @@ async function drainGroupLane(
 		return;
 	}
 	const removed = isChatGroupRemoved(group);
+	// Multi-device sibling hold (Staircase siblingHoldStands): a Replace of our
+	// shared leaf may be healed by a sibling's group document shortly. Keep these
+	// sends queued (not permanently failed) during the hold window; the periodic
+	// drain retries them once the group is active again.
+	if (removed && isSiblingRemovalHoldActive(groupId)) return;
 	if (removed || isChatGroupPoisoned(group)) {
 		for (const entry of groupEntries) {
 			entry.state = 'failed';

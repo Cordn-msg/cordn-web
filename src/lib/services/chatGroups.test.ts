@@ -2572,3 +2572,369 @@ describe('healChatGroupUnopened()', () => {
 		).toBeUndefined();
 	});
 });
+
+describe('join-request repair invite + welcome mend', () => {
+	const REQUESTER_PK = '77'.repeat(32);
+	const ADMIN_PK = '88'.repeat(32);
+	const COORD_PK = 'ee'.repeat(32);
+	const GROUP_ID = 'demo';
+
+	function groupRecord(overrides: Partial<StoredChatGroup> = {}): StoredChatGroup {
+		return {
+			id: GROUP_ID,
+			ownerPubkey: ADMIN_PK,
+			coordinatorKey: COORD_PK,
+			createdAt: 111,
+			stateBase64: 'AQ==',
+			lastCursor: 0,
+			fetchCursor: 0,
+			messages: [],
+			syncIssues: [],
+			snapshots: [],
+			joinEpoch: 0n,
+			metadata: { name: 'Team' },
+			...overrides
+		} as StoredChatGroup;
+	}
+
+	beforeEach(() => {
+		clientStateDecoderMock.mockReset();
+		clientStateDecoderMock.mockImplementation((bytes: Uint8Array) => [
+			{
+				groupContext: {
+					groupId: new Uint8Array([100]),
+					epoch: BigInt(bytes[0] ?? 1),
+					treeHash: new Uint8Array([1]),
+					confirmedTranscriptHash: new Uint8Array([2])
+				},
+				ratchetTree: [],
+				groupActiveState: { kind: 'active' }
+			}
+		]);
+		requireActiveAccountMock.mockReset();
+		requireActiveAccountMock.mockReturnValue({ pubkey: ADMIN_PK });
+		getCoordinatorClientMock.mockReset();
+		createWorkingChatGroupSessionMock.mockReset();
+		buildPersistedChatGroupMock.mockReset();
+		reconcileTipForOutboundMock.mockReset().mockResolvedValue(true);
+	});
+
+	async function armSimpleInvite() {
+		const mls = await import('$lib/services/chatMlsUtils');
+		const sessions = await import('$lib/services/chatGroupSessions.svelte');
+		vi.mocked(mls.parseConsumedPublishedKeyPackage).mockResolvedValue({} as never);
+		vi.mocked(mls.addMembersToGroup).mockResolvedValue({
+			newState: {
+				groupContext: {
+					groupId: new Uint8Array([100]),
+					epoch: 3n,
+					treeHash: new Uint8Array([1]),
+					confirmedTranscriptHash: new Uint8Array([2])
+				}
+			},
+			commitMessageBase64: 'commit-1',
+			welcome: {}
+		} as never);
+		vi.mocked(mls.encodeWelcomeBase64).mockReturnValue('welcome-1');
+		createWorkingChatGroupSessionMock.mockReturnValue({ messages: [], metadata: { name: 'Team' } });
+		buildPersistedChatGroupMock.mockReturnValue(groupRecord());
+		vi.mocked(sessions.syncChatGroupMessages).mockResolvedValue({
+			workingGroup: { messages: [] }
+		} as never);
+	}
+
+	test('inviteChatGroupMembers consumes kpRef first, falls back to identity and passes stillWanted before consuming', async () => {
+		const { chatGroupsStore, inviteChatGroupMembers } = await import('./chatGroups.svelte');
+		await armSimpleInvite();
+		const mls = await import('$lib/services/chatMlsUtils');
+		vi.mocked(mls.findMemberLeafIndexByStablePubkey).mockReturnValue(-1);
+
+		const consumeKeyPackage = vi
+			.fn()
+			.mockResolvedValueOnce({ keyPackage: null })
+			.mockResolvedValueOnce({
+				keyPackage: { pk: REQUESTER_PK, kp_ref: 'fallback-kp', event: {} }
+			});
+		const postGroupMessage = vi.fn().mockResolvedValue({ cursor: 5, at: 1000 });
+		getCoordinatorClientMock.mockReturnValue({
+			ConsumeKeyPackage: consumeKeyPackage,
+			PostGroupMessage: postGroupMessage,
+			FetchManyGroupMessages: vi.fn().mockResolvedValue({ messages: [] })
+		});
+		chatGroupsStore.groups = [groupRecord()];
+
+		const result = await inviteChatGroupMembers({
+			groupId: GROUP_ID,
+			targets: [
+				{
+					identifier: 'stale-kp-ref',
+					fallbackIdentifier: REQUESTER_PK,
+					expectedStablePubkey: REQUESTER_PK
+				}
+			]
+		});
+
+		expect(result.failures).toEqual([]);
+		expect(consumeKeyPackage.mock.calls.map((call) => call[0])).toEqual([
+			{ id: 'stale-kp-ref' },
+			{ id: REQUESTER_PK }
+		]);
+		expect(postGroupMessage).toHaveBeenCalledTimes(1);
+
+		// stillWanted=false skips BEFORE any key package is consumed or committed.
+		consumeKeyPackage.mockClear();
+		postGroupMessage.mockClear();
+		const skipped = await inviteChatGroupMembers({
+			groupId: GROUP_ID,
+			targets: [
+				{
+					identifier: 'another-kp-ref',
+					fallbackIdentifier: REQUESTER_PK,
+					expectedStablePubkey: REQUESTER_PK
+				}
+			],
+			stillWanted: () => false
+		});
+		expect(skipped.skipped).toEqual([REQUESTER_PK]);
+		expect(skipped.failures).toEqual([]);
+		expect(consumeKeyPackage).not.toHaveBeenCalled();
+		expect(postGroupMessage).not.toHaveBeenCalled();
+	});
+
+	test('inviteChatGroupMembers reuses a held consumed key package on retry for the same request', async () => {
+		const { chatGroupsStore, inviteChatGroupMembers } = await import('./chatGroups.svelte');
+		await armSimpleInvite();
+		const mls = await import('$lib/services/chatMlsUtils');
+		vi.mocked(mls.findMemberLeafIndexByStablePubkey).mockReturnValue(-1);
+
+		const consumeKeyPackage = vi.fn().mockResolvedValue({
+			keyPackage: { pk: REQUESTER_PK, kp_ref: 'held-unique-kp-ref', event: {} }
+		});
+		const postGroupMessage = vi.fn().mockResolvedValue({ cursor: 5, at: 1000 });
+		getCoordinatorClientMock.mockReturnValue({
+			ConsumeKeyPackage: consumeKeyPackage,
+			PostGroupMessage: postGroupMessage,
+			FetchManyGroupMessages: vi.fn().mockResolvedValue({ messages: [] })
+		});
+		chatGroupsStore.groups = [groupRecord()];
+
+		const input = {
+			groupId: GROUP_ID,
+			targets: [
+				{
+					identifier: 'held-unique-kp-ref',
+					fallbackIdentifier: REQUESTER_PK,
+					expectedStablePubkey: REQUESTER_PK
+				}
+			]
+		};
+		await inviteChatGroupMembers(input);
+		chatGroupsStore.groups = [groupRecord()];
+		await inviteChatGroupMembers(input);
+
+		expect(consumeKeyPackage).toHaveBeenCalledTimes(1);
+		expect(postGroupMessage).toHaveBeenCalledTimes(2);
+	});
+
+	test('inviteChatGroupMembers passes readdedTargets for replace invites to system synthesis', async () => {
+		const { chatGroupsStore, inviteChatGroupMembers } = await import('./chatGroups.svelte');
+		const messagesMod = await import('$lib/services/chatGroupMessages.svelte');
+		await armSimpleInvite();
+		const mls = await import('$lib/services/chatMlsUtils');
+		vi.mocked(mls.findMemberLeafIndexByStablePubkey).mockReturnValue(4);
+		replaceMembersInGroupMock.mockReset().mockResolvedValue({
+			newState: {
+				groupContext: {
+					groupId: new Uint8Array([100]),
+					epoch: 3n,
+					treeHash: new Uint8Array([1]),
+					confirmedTranscriptHash: new Uint8Array([2])
+				}
+			},
+			commitMessageBase64: 'replace-commit',
+			welcome: {}
+		});
+		const consumeKeyPackage = vi.fn().mockResolvedValue({
+			keyPackage: { pk: REQUESTER_PK, kp_ref: 'kp-r', event: {} }
+		});
+		getCoordinatorClientMock.mockReturnValue({
+			ConsumeKeyPackage: consumeKeyPackage,
+			PostGroupMessage: vi.fn().mockResolvedValue({ cursor: 9, at: 1000 }),
+			FetchManyGroupMessages: vi.fn().mockResolvedValue({ messages: [] })
+		});
+		chatGroupsStore.groups = [groupRecord()];
+
+		await inviteChatGroupMembers({
+			groupId: GROUP_ID,
+			targets: [{ identifier: 'kp-r', expectedStablePubkey: REQUESTER_PK }],
+			replaceExisting: true,
+			skipGreeting: true
+		});
+
+		expect(vi.mocked(messagesMod.createSystemMessagesFromStateChange)).toHaveBeenCalledWith(
+			expect.objectContaining({ readdedTargets: [REQUESTER_PK] })
+		);
+	});
+
+	test('acceptChatWelcome mends a removed group under lock, rebases state+cursor, and publishes to siblings', async () => {
+		const { chatGroupsStore, getChatGroup, acceptChatWelcome } =
+			await import('./chatGroups.svelte');
+		const lifecycle = await import('$lib/services/chatGroupLifecycle.svelte');
+		const welcomeMod = await import('$lib/services/chatWelcomeNotifications.svelte');
+		const { getChatStorage } = await import('$lib/storage/chatStorage');
+
+		const existing = groupRecord({
+			status: 'removed',
+			removedAtCursor: 80,
+			stateBase64: 'AQ==', // byte 1 → epoch 1n
+			joinEpoch: 4n,
+			fetchCursor: 100,
+			lastCursor: 100,
+			staleMark: { cursor: 85, unopenableCount: 2 }
+		});
+		chatGroupsStore.groups = [existing];
+
+		const welcomeGroup = groupRecord({
+			stateBase64: 'Bg==', // byte 6 → epoch 6n
+			fetchCursor: 90,
+			lastCursor: 90,
+			joinEpoch: 6n,
+			joinedWithKeyPackageRef: 'shared-kp'
+		});
+		vi.mocked(welcomeMod.getWelcomeNotification).mockReturnValue({
+			id: 'welcome-1',
+			kpRef: 'shared-kp',
+			coordinatorKey: COORD_PK,
+			welcomeBase64: 'w64',
+			after: 90
+		} as never);
+		vi.mocked(lifecycle.acceptWelcomeToGroup).mockResolvedValue(welcomeGroup);
+
+		const fetchManyGroupMessages = vi.fn().mockResolvedValue({ messages: [] });
+		getCoordinatorClientMock.mockReturnValue({ FetchManyGroupMessages: fetchManyGroupMessages });
+
+		const storage = await getChatStorage();
+		const putGroupSpy = vi.spyOn(storage, 'putGroup');
+
+		const result = await acceptChatWelcome({ welcomeId: 'welcome-1' });
+
+		expect(result.status).toBe('active');
+		const live = getChatGroup(GROUP_ID)!;
+		expect(live.status).toBe('active');
+		expect(live.removedAtCursor).toBeUndefined();
+		expect(live.staleMark).toBeUndefined();
+		expect(live.stateBase64).toBe('Bg==');
+		expect(live.fetchCursor).toBe(90);
+		expect(live.joinEpoch).toBe(4n);
+		expect(live.createdAt).toBe(111);
+		// Durable write carried stateBytes and rebased fetchCursor together.
+		const writeCall = putGroupSpy.mock.calls
+			.map((call) => call[0])
+			.find((record) => record.id === GROUP_ID && record.rebaseStateCursor === true);
+		expect(writeCall).toMatchObject({
+			fetchCursor: 90,
+			status: 'active',
+			removedAtCursor: undefined
+		});
+		expect(Buffer.from(writeCall!.stateBytes).toString('base64')).toBe('Bg==');
+		expect(welcomeMod.markWelcomeAccepted).toHaveBeenCalledWith('welcome-1', GROUP_ID);
+		putGroupSpy.mockRestore();
+	});
+
+	test('acceptChatWelcome keeps healthy current state when a stale Welcome arrives (supersededBy)', async () => {
+		const { chatGroupsStore, getChatGroup, acceptChatWelcome } =
+			await import('./chatGroups.svelte');
+		const lifecycle = await import('$lib/services/chatGroupLifecycle.svelte');
+		const welcomeMod = await import('$lib/services/chatWelcomeNotifications.svelte');
+
+		chatGroupsStore.groups = [
+			groupRecord({
+				status: 'active',
+				stateBase64: 'CQ==', // byte 9 → epoch 9n
+				fetchCursor: 120,
+				lastCursor: 120
+			})
+		];
+		vi.mocked(welcomeMod.getWelcomeNotification).mockReturnValue({
+			id: 'welcome-stale',
+			kpRef: 'shared-kp',
+			coordinatorKey: COORD_PK,
+			welcomeBase64: 'w64',
+			after: 30
+		} as never);
+		vi.mocked(lifecycle.acceptWelcomeToGroup).mockResolvedValue(
+			groupRecord({ stateBase64: 'Bg==', fetchCursor: 30, lastCursor: 30, joinEpoch: 6n })
+		);
+
+		await acceptChatWelcome({ welcomeId: 'welcome-stale' });
+
+		const live = getChatGroup(GROUP_ID)!;
+		expect(live.stateBase64).toBe('CQ==');
+		expect(live.fetchCursor).toBe(120);
+		expect(welcomeMod.markWelcomeAccepted).toHaveBeenCalledWith('welcome-stale', GROUP_ID);
+	});
+
+	test('acceptChatWelcome adopts an equal-epoch fork Welcome but keeps an identical-lineage one', async () => {
+		const { chatGroupsStore, getChatGroup, acceptChatWelcome } =
+			await import('./chatGroups.svelte');
+		const lifecycle = await import('$lib/services/chatGroupLifecycle.svelte');
+		const welcomeMod = await import('$lib/services/chatWelcomeNotifications.svelte');
+
+		clientStateDecoderMock.mockImplementation((bytes: Uint8Array) => [
+			{
+				groupContext: {
+					groupId: new Uint8Array([100]),
+					epoch: BigInt(bytes[0] ?? 1),
+					treeHash: new Uint8Array([1]),
+					confirmedTranscriptHash: new Uint8Array([bytes[1] ?? 2])
+				},
+				ratchetTree: [],
+				groupActiveState: { kind: 'active' }
+			}
+		]);
+
+		const localB64 = Buffer.from([5, 9]).toString('base64');
+		const forkB64 = Buffer.from([5, 7]).toString('base64');
+		chatGroupsStore.groups = [
+			groupRecord({
+				status: 'active',
+				stateBase64: localB64,
+				fetchCursor: 100,
+				lastCursor: 100
+			})
+		];
+		getCoordinatorClientMock.mockReturnValue({
+			FetchManyGroupMessages: vi.fn().mockResolvedValue({ messages: [] })
+		});
+		vi.mocked(welcomeMod.getWelcomeNotification)
+			.mockReturnValueOnce({
+				id: 'welcome-fork',
+				kpRef: 'shared-kp',
+				coordinatorKey: COORD_PK,
+				welcomeBase64: 'w64',
+				after: 80
+			} as never)
+			.mockReturnValueOnce({
+				id: 'welcome-same',
+				kpRef: 'shared-kp',
+				coordinatorKey: COORD_PK,
+				welcomeBase64: 'w64',
+				after: 70
+			} as never);
+		vi.mocked(lifecycle.acceptWelcomeToGroup)
+			.mockResolvedValueOnce(
+				groupRecord({ stateBase64: forkB64, fetchCursor: 80, lastCursor: 80, joinEpoch: 5n })
+			)
+			.mockResolvedValueOnce(
+				groupRecord({ stateBase64: forkB64, fetchCursor: 70, lastCursor: 70, joinEpoch: 5n })
+			);
+
+		await acceptChatWelcome({ welcomeId: 'welcome-fork' });
+		expect(getChatGroup(GROUP_ID)!.stateBase64).toBe(forkB64);
+
+		await acceptChatWelcome({ welcomeId: 'welcome-same' });
+		const kept = getChatGroup(GROUP_ID)!;
+		expect(kept.stateBase64).toBe(forkB64);
+		expect(kept.fetchCursor).toBe(80);
+	});
+});

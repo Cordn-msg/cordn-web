@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => {
 		listMessagesMock: vi.fn(),
 		refreshMock: vi.fn(),
 		removedMock: vi.fn(),
+		siblingHoldMock: vi.fn(),
 		poisonedMock: vi.fn(),
 		confirmMock: vi.fn(),
 		emojiMock: vi.fn()
@@ -52,6 +53,7 @@ vi.mock('./chatGroups.svelte', () => ({
 	getChatGroup: (...args: unknown[]) => mocks.getGroupMock(...args),
 	isChatGroupPoisoned: (...args: unknown[]) => mocks.poisonedMock(...args),
 	isChatGroupRemoved: (...args: unknown[]) => mocks.removedMock(...args),
+	isSiblingRemovalHoldActive: (...args: unknown[]) => mocks.siblingHoldMock(...args),
 	listChatGroupMessages: (...args: unknown[]) => mocks.listMessagesMock(...args),
 	sendChatGroupMessage: (input: unknown) => mocks.sendMock(input)
 }));
@@ -70,6 +72,8 @@ async function freshModules() {
 	mocks.getGroupMock.mockReturnValue({ id: 'g1', status: 'active' });
 	mocks.removedMock.mockReset();
 	mocks.removedMock.mockReturnValue(false);
+	mocks.siblingHoldMock.mockReset();
+	mocks.siblingHoldMock.mockReturnValue(false);
 	mocks.poisonedMock.mockReset();
 	mocks.poisonedMock.mockReturnValue(false);
 	mocks.listMessagesMock.mockReset();
@@ -217,6 +221,29 @@ describe('offline outbox queue', () => {
 		expect(entries).toHaveLength(2);
 		expect(entries[0].attempts).toBe(1);
 		expect(entries[1].attempts).toBe(0);
+	});
+
+	test('multi-device sibling hold keeps removed-group sends queued until revived', async () => {
+		const { queue, storage } = await freshModules();
+		mocks.removedMock.mockReturnValue(true);
+		mocks.siblingHoldMock.mockReturnValue(true);
+
+		queue.enqueueTextMessage({ groupId: 'g1', content: 'hold me' });
+		await settleDrain(queue);
+
+		expect(mocks.sendMock).not.toHaveBeenCalled();
+		let entries = await listEntries(storage);
+		expect(entries[0].state).toBe('queued');
+		expect(entries[0].lastError).toBeUndefined();
+
+		// Sibling group document heals the group → hold lifts and send drains.
+		mocks.removedMock.mockReturnValue(false);
+		mocks.siblingHoldMock.mockReturnValue(false);
+		await settleDrain(queue);
+
+		expect(mocks.sendMock).toHaveBeenCalledTimes(1);
+		entries = await listEntries(storage);
+		expect(entries).toHaveLength(0); // delivered entries are dropped
 	});
 
 	test('removed group fails its entries without attempting', async () => {

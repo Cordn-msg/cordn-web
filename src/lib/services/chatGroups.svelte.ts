@@ -65,7 +65,7 @@ import {
 	type StoredChatMessage,
 	type StoredChatSyncIssue
 } from '$lib/services/chatGroupMessages.svelte';
-import { noteStateFingerprint } from '$lib/services/multiDevice';
+import { noteStateFingerprint, stateFingerprint } from '$lib/services/multiDevice';
 import {
 	chatGroupUnopenedCursor,
 	classifyChatGroupUnopened,
@@ -508,7 +508,10 @@ async function lookupChatGroupMessagesById(groupId: string, ids: readonly string
 	updateGroupMessagesWindow(groupId, await withLegacyEmojiMediaKey(group, rows));
 }
 
-function toStoredGroupData(group: StoredChatGroup): StoredChatGroupData {
+function toStoredGroupData(
+	group: StoredChatGroup,
+	opts?: { rebaseStateCursor?: boolean }
+): StoredChatGroupData {
 	// $state.snapshot at the storage boundary: the reactive store hands over
 	// proxies nested in these fields (branch, skippedSiblingCommit, ...), and a
 	// proxy reaching IDB's structured clone aborts the whole putGroup
@@ -538,6 +541,7 @@ function toStoredGroupData(group: StoredChatGroup): StoredChatGroupData {
 		commitPoint: group.commitPoint,
 		forkDecision: group.forkDecision,
 		stateBytes: base64ToBytes(group.stateBase64),
+		rebaseStateCursor: opts?.rebaseStateCursor === true ? true : undefined,
 		// Passed through un-cloned: both storage backends clone what they
 		// actually persist (IDB per written message, memory backend on write),
 		// so a per-message shallow map here was redundant O(n) work per persist.
@@ -769,16 +773,28 @@ function persistGroups(groups: StoredChatGroup[]) {
  */
 interface PendingGroupPersist {
 	group: StoredChatGroup;
+	/** Sticky across coalesced writes: once any pending write rebases state+cursor,
+	 *  the surviving newest write persists its fetchCursor verbatim alongside its
+	 *  own stateBytes so the two never diverge on disk. */
+	rebaseStateCursor?: boolean;
 	waiters: Array<() => void>;
 }
 const pendingGroupPersists = new Map<string, PendingGroupPersist>();
 /** Groups whose last write failed; kept so the "Not saved on this device" banner can retry them. */
 const failedGroupPersists = new Map<string, StoredChatGroup>();
 
-function persistSingleGroup(group: StoredChatGroup): Promise<void> {
+function persistSingleGroup(
+	group: StoredChatGroup,
+	opts?: { rebaseStateCursor?: boolean }
+): Promise<void> {
 	const existing = pendingGroupPersists.get(group.id);
-	const entry: PendingGroupPersist = existing ?? { group, waiters: [] };
+	const entry: PendingGroupPersist = existing ?? {
+		group,
+		rebaseStateCursor: opts?.rebaseStateCursor,
+		waiters: []
+	};
 	entry.group = group; // latest reference wins
+	if (opts?.rebaseStateCursor) entry.rebaseStateCursor = true;
 	if (!existing) {
 		pendingGroupPersists.set(group.id, entry);
 		persistGroupsPromise = persistGroupsPromise
@@ -803,7 +819,9 @@ async function drainPendingGroupPersists(): Promise<void> {
 	for (const [groupId, entry] of entries) {
 		if (storage) {
 			try {
-				await storage.putGroup(toStoredGroupData(entry.group));
+				await storage.putGroup(
+					toStoredGroupData(entry.group, { rebaseStateCursor: entry.rebaseStateCursor })
+				);
 				failedGroupPersists.delete(groupId);
 				noteChatGroupPersistSuccess(groupId);
 			} catch (error) {
@@ -1005,6 +1023,64 @@ function isPoisoningSyncIssue(issue: StoredChatSyncIssue): boolean {
 export function isChatGroupPoisoned(group: StoredChatGroup | undefined): boolean {
 	if (!group) return false;
 	return group.status === 'poisoned' || group.syncIssues.some(isPoisoningSyncIssue);
+}
+
+/** Multi-device sibling-removal hold (Staircase SIBLING_HOLD_MS): a Replace of
+ *  our shared leaf removes this device's stream state before the answering
+ *  Welcome is opened on another device. Keep queued sends from failing as
+ *  permanently removed while a sibling group document heals us, and pull the
+ *  tip document on a short ladder. */
+const SIBLING_REMOVAL_HOLD_MS = 2 * 60 * 1000;
+const siblingRemovalHoldUntil = new Map<string, number>();
+const removalRescueTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+export function isSiblingRemovalHoldActive(groupId: string): boolean {
+	if ((siblingRemovalHoldUntil.get(groupId) ?? 0) <= Date.now()) return false;
+	if (getChatGroup(groupId)?.status !== 'removed') {
+		siblingRemovalHoldUntil.delete(groupId);
+		return false;
+	}
+	return true;
+}
+
+function noteMultiDeviceSelfRemoval(groupId: string): void {
+	siblingRemovalHoldUntil.set(groupId, Date.now() + SIBLING_REMOVAL_HOLD_MS);
+	if (removalRescueTimers.has(groupId)) return;
+	const delays = [2_000, 10_000, 30_000];
+	let step = 0;
+	function scheduleNext(delay: number) {
+		removalRescueTimers.set(groupId, setTimeout(tick, delay));
+	}
+	function tick() {
+		const group = getChatGroup(groupId);
+		if (
+			!isSiblingRemovalHoldActive(groupId) ||
+			!isMultiDeviceActive() ||
+			group?.status !== 'removed'
+		) {
+			removalRescueTimers.delete(groupId);
+			return;
+		}
+		// Keep the map entry while the reconcile is in flight so a concurrent call
+		// cannot start a second ladder for the same group.
+		void reconcileMultiDeviceGroupDocument(groupId)
+			.catch(() => 'no-tip' as const)
+			.then(() => {
+				const current = getChatGroup(groupId);
+				if (
+					!current ||
+					current.status !== 'removed' ||
+					!isSiblingRemovalHoldActive(groupId) ||
+					delays[step + 1] === undefined
+				) {
+					removalRescueTimers.delete(groupId);
+					return;
+				}
+				step += 1;
+				scheduleNext(delays[step]);
+			});
+	}
+	scheduleNext(delays[0]);
 }
 
 /** The protocol gid (MLS group id) the coordinator routes by — immutable per
@@ -1291,12 +1367,16 @@ export function persistGroup(group: StoredChatGroup) {
 	void persistSingleGroup(stored);
 }
 
-export function replaceGroup(groupId: string, nextGroup: StoredChatGroup) {
+export function replaceGroup(
+	groupId: string,
+	nextGroup: StoredChatGroup,
+	opts?: { rebaseStateCursor?: boolean }
+) {
 	const stored = asStoredGroup(nextGroup);
 	chatGroupsStore.groups = chatGroupsStore.groups.map((group) =>
 		group.id === groupId ? stored : group
 	);
-	return persistSingleGroup(stored);
+	return persistSingleGroup(stored, opts);
 }
 
 /**
@@ -1998,23 +2078,88 @@ export async function acceptChatWelcome(input: { welcomeId: string }): Promise<S
 	};
 	group.snapshots = [initialSnapshot];
 
+	const welcomeAfter = group.fetchCursor;
 	const existingGroup = getChatGroup(group.id);
 	if (existingGroup) {
-		replaceGroup(existingGroup.id, {
-			...group,
-			createdAt: existingGroup.createdAt,
-			messages: existingGroup.messages,
-			syncIssues: existingGroup.syncIssues,
-			lastCursor: existingGroup.lastCursor,
-			fetchCursor: existingGroup.fetchCursor,
-			status: 'active',
-			removedAtCursor: undefined
+		const outcome = await runGroupOperation(existingGroup.id, async () => {
+			const current = getChatGroup(existingGroup.id);
+			if (!current) {
+				persistGroup(group);
+				markWelcomeAccepted(welcome.id, group.id);
+				removeSentJoinRequest(group.id);
+				markCoordinatorUsed(group.coordinatorKey);
+				return { group, adopted: true };
+			}
+
+			markWelcomeAccepted(welcome.id, current.id);
+			removeSentJoinRequest(current.id);
+			markCoordinatorUsed(current.coordinatorKey);
+
+			// Staircase supersededBy: a duplicate/stale Welcome must never roll back a
+			// healthy, current group. Removed, poisoned or stuck copies always take
+			// the Welcome's fresh state.
+			const currentState = decodeStoredGroupState(current);
+			const currentEpoch = currentState.groupContext.epoch;
+			const healthyCurrent =
+				!isChatGroupRemoved(current) &&
+				!isChatGroupPoisoned(current) &&
+				!current.staleMark &&
+				current.firstUnopenedCursor === undefined &&
+				!current.skippedSiblingCommit &&
+				current.branch?.kind !== 'dead';
+			// Keep local on strictly older Welcomes or an identical lineage at the same
+			// epoch. An equal-epoch Welcome on a diverged branch is a bridge, not a duplicate.
+			const superseded =
+				state.groupContext.epoch < currentEpoch ||
+				(state.groupContext.epoch === currentEpoch &&
+					stateFingerprint(state) === stateFingerprint(currentState));
+			if (healthyCurrent && superseded) {
+				return { group: current, adopted: false };
+			}
+
+			const next: StoredChatGroup = {
+				...group,
+				createdAt: current.createdAt,
+				messages: current.messages,
+				syncIssues: current.syncIssues,
+				joinEpoch: current.joinEpoch > 0n ? current.joinEpoch : group.joinEpoch,
+				lastCursor: welcomeAfter,
+				fetchCursor: welcomeAfter,
+				status: 'active',
+				removedAtCursor: undefined,
+				poisonedAtCursor: undefined,
+				staleMark: undefined,
+				lineCursor: undefined,
+				firstUnopenedCursor: undefined,
+				healedCursor: undefined,
+				skippedSiblingCommit: undefined,
+				branch: undefined,
+				commitPoint: undefined,
+				forkDecision: undefined,
+				appliedDocument: undefined,
+				// Retire old-branch snapshots: a later catch-up must not replay them
+				// over the branch the Welcome just joined (same rule as repairChatGroup).
+				snapshots: [initialSnapshot]
+			};
+			// Persist stateBytes and fetchCursor together: putGroup's normal max-clamp
+			// would otherwise keep an old higher fetchCursor with new state bytes.
+			await replaceGroup(current.id, next, { rebaseStateCursor: true });
+			return { group: next, adopted: true };
 		});
-		markWelcomeAccepted(welcome.id, existingGroup.id);
-		removeSentJoinRequest(existingGroup.id);
-		markCoordinatorUsed(existingGroup.coordinatorKey);
+
 		void pruneConsumedKeyPackagesForActiveGroups();
-		return getChatGroup(group.id) ?? group;
+		if (outcome.adopted) {
+			// Publish the healed state to multi-device siblings so they can revive
+			// without each accepting the same Welcome (fastForwardGroup rejoins).
+			onGroupStateAdvance(outcome.group.id);
+			void advanceNativeCursor(outcome.group.id, groupFetchWatermark(outcome.group));
+			void recoverWelcomeMessageGap(
+				outcome.group.id,
+				outcome.group.coordinatorKey,
+				welcomeAfter
+			).catch(() => {});
+		}
+		return getChatGroup(group.id) ?? outcome.group;
 	}
 
 	persistGroup(group);
@@ -2031,6 +2176,28 @@ export async function acceptChatWelcome(input: { welcomeId: string }): Promise<S
 	return group;
 }
 
+/** Re-offer messages from just before the Welcome's Commit after a re-invite
+ *  mend. Messages skipped while this copy was stuck are not durable, so ingest's
+ *  persisted-cursor dedupe reprocesses them on the adopted state. Runs outside
+ *  the group lock (ingestIncomingChatGroupMessages takes it itself). */
+async function recoverWelcomeMessageGap(
+	groupId: string,
+	coordinatorKey: string,
+	after: number
+): Promise<void> {
+	const account = requireActiveAccount('You must be logged in to catch up group messages');
+	const current = getChatGroup(groupId);
+	if (!current || isChatGroupRemoved(current) || isChatGroupPoisoned(current)) return;
+	const gid = getChatGroupGid(current);
+	const messages = await withCoordinatorClient(account, coordinatorKey, (client) =>
+		fetchGroupMessagesPages(client, {
+			groups: [{ gid, after: after > 0 ? after : undefined }]
+		})
+	);
+	if (messages.length === 0) return;
+	await ingestIncomingChatGroupMessages(groupId, messages);
+}
+
 export interface ChatGroupInviteFailure {
 	identifier: string;
 	error: string;
@@ -2039,6 +2206,9 @@ export interface ChatGroupInviteFailure {
 export interface ChatGroupInviteResult {
 	group: StoredChatGroup;
 	failures: ChatGroupInviteFailure[];
+	/** Normalized target pubkeys filtered out by `stillWanted` (already answered
+	 *  since the request was sent) — no commit or key consumption was made for them. */
+	skipped?: string[];
 }
 
 export interface ChatGroupInviteTarget {
@@ -2048,6 +2218,9 @@ export interface ChatGroupInviteTarget {
 	 *  Callers know it — it is the owner shown alongside the ref in the listing
 	 *  or join request they picked it from. */
 	expectedStablePubkey: string;
+	/** Tried when consuming `identifier` returns no key package (e.g. a request's
+	 *  last-resort ref was rotated away by a newer publication). */
+	fallbackIdentifier?: string;
 }
 
 /**
@@ -2056,6 +2229,43 @@ export interface ChatGroupInviteTarget {
  */
 const KEY_PACKAGE_CONSUME_CONCURRENCY = 8;
 
+/** Held public key packages from consumed join requests (Staircase holdKeyPackage):
+ *  a retry after a rolled-back/lost-race Commit reuses the package its first attempt
+ *  took instead of burning another and rotating the target's leaf keys again.
+ *  Public material only — admin devices never hold the private half. */
+const HELD_INVITE_KEY_PACKAGE_TTL_MS = 5 * 60 * 1000;
+const HELD_INVITE_KEY_PACKAGE_MAX = 64;
+const heldInviteKeyPackages = new Map<
+	string,
+	{ expiresAt: number; keyPackage: KeyPackage; keyPackageReference: string }
+>();
+
+function getHeldInviteKeyPackage(cacheKey: string) {
+	const entry = heldInviteKeyPackages.get(cacheKey);
+	if (!entry) return undefined;
+	if (entry.expiresAt <= Date.now()) {
+		heldInviteKeyPackages.delete(cacheKey);
+		return undefined;
+	}
+	return entry;
+}
+
+function putHeldInviteKeyPackage(
+	cacheKey: string,
+	value: { keyPackage: KeyPackage; keyPackageReference: string }
+): void {
+	heldInviteKeyPackages.delete(cacheKey);
+	heldInviteKeyPackages.set(cacheKey, {
+		...value,
+		expiresAt: Date.now() + HELD_INVITE_KEY_PACKAGE_TTL_MS
+	});
+	while (heldInviteKeyPackages.size > HELD_INVITE_KEY_PACKAGE_MAX) {
+		const oldest = heldInviteKeyPackages.keys().next().value;
+		if (oldest === undefined) break;
+		heldInviteKeyPackages.delete(oldest);
+	}
+}
+
 export async function inviteChatGroupMembers(input: {
 	groupId: string;
 	targets: ChatGroupInviteTarget[];
@@ -2063,6 +2273,10 @@ export async function inviteChatGroupMembers(input: {
 	replaceExisting?: boolean;
 	/** A repair re-add of an existing member: never greeted as a newcomer. */
 	skipGreeting?: boolean;
+	/** Re-checked AFTER catch-up under the group lock, before any key package is
+	 *  consumed (Staircase epochOperation stillWanted). Returning false skips the
+	 *  target (e.g. another admin or device already let them in since request.at). */
+	stillWanted?: (targetStablePubkey: string) => boolean | Promise<boolean>;
 }): Promise<ChatGroupInviteResult> {
 	return runOutboundGroupOperation(input.groupId, async () => {
 		const account = requireActiveAccount('You must be logged in to invite a member');
@@ -2075,6 +2289,26 @@ export async function inviteChatGroupMembers(input: {
 
 		const state = decodeStoredGroupState(group);
 		const failures: ChatGroupInviteFailure[] = [];
+		const skippedTargets: string[] = [];
+		const seenSkipped = new Set<string>();
+		const wantedTargets: ChatGroupInviteTarget[] = [];
+		const seenWanted = new Set<string>();
+		for (const target of input.targets) {
+			const expected = normalizePubKey(target.expectedStablePubkey);
+			if (seenWanted.has(expected)) continue;
+			if (input.stillWanted && !(await input.stillWanted(expected))) {
+				if (!seenSkipped.has(expected)) {
+					seenSkipped.add(expected);
+					skippedTargets.push(expected);
+				}
+				continue;
+			}
+			seenWanted.add(expected);
+			wantedTargets.push(target);
+		}
+		const withSkipped = (result: ChatGroupInviteResult): ChatGroupInviteResult =>
+			skippedTargets.length > 0 ? { ...result, skipped: skippedTargets } : result;
+
 		const targets: Array<{
 			targetStablePubkey: string;
 			keyPackageReference: string;
@@ -2095,28 +2329,46 @@ export async function inviteChatGroupMembers(input: {
 				});
 				return;
 			}
+			const expectedPk = normalizePubKey(target.expectedStablePubkey);
+			const cacheKey = `${group.id}:${group.coordinatorKey}:${expectedPk}:${identifier}`;
 			try {
-				const consumeResult = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
-					client.ConsumeKeyPackage({ id: identifier })
-				);
-				if (!consumeResult.keyPackage) {
-					throw new Error(
-						'This person has no reachable key package on this coordinator. Ask them to publish one and try again.'
+				let resolved: { keyPackage: KeyPackage; keyPackageReference: string } | undefined =
+					target.fallbackIdentifier ? getHeldInviteKeyPackage(cacheKey) : undefined;
+				if (!resolved) {
+					let consumeResult = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
+						client.ConsumeKeyPackage({ id: identifier })
 					);
+					if (!consumeResult.keyPackage && target.fallbackIdentifier) {
+						consumeResult = await withCoordinatorClient(account, group.coordinatorKey, (client) =>
+							client.ConsumeKeyPackage({ id: target.fallbackIdentifier! })
+						);
+					}
+					if (!consumeResult.keyPackage) {
+						throw new Error(
+							'This person has no reachable key package on this coordinator. Ask them to publish one and try again.'
+						);
+					}
+					// Fork-MR scenario K: the coordinator may hand out another DEVICE's
+					// package for this slot (fine — same identity, the welcome is per
+					// identity) but never another IDENTITY's. Cross-checked strictly.
+					const consumedPk = normalizePubKey(consumeResult.keyPackage.pk);
+					if (consumedPk !== expectedPk) {
+						throw new Error(
+							'The coordinator returned a key package for a different identity. Refresh their packages and try again.'
+						);
+					}
+					const memberKeyPackage = await parseConsumedPublishedKeyPackage({
+						stablePubkey: consumedPk,
+						publicationEvent: consumeResult.keyPackage.event
+					});
+					resolved = {
+						keyPackage: memberKeyPackage,
+						keyPackageReference: consumeResult.keyPackage.kp_ref
+					};
+					if (target.fallbackIdentifier) putHeldInviteKeyPackage(cacheKey, resolved);
 				}
-				// Fork-MR scenario K: the coordinator may hand out another DEVICE's
-				// package for this slot (fine — same identity, the welcome is per
-				// identity) but never another IDENTITY's. The caller knows the slot's
-				// owner (the listing/join request they picked the ref from), so the
-				// consumed package is cross-checked against it strictly — a package
-				// for anyone else is refused, never added under the requested name.
-				const consumedPk = normalizePubKey(consumeResult.keyPackage.pk);
-				if (consumedPk !== normalizePubKey(target.expectedStablePubkey)) {
-					throw new Error(
-						'The coordinator returned a key package for a different identity. Refresh their packages and try again.'
-					);
-				}
-				const targetStablePubkey = consumedPk;
+
+				const targetStablePubkey = expectedPk;
 				const existingLeafIndex = findMemberLeafIndexByStablePubkey(state, targetStablePubkey);
 				if (existingLeafIndex >= 0) {
 					if (!input.replaceExisting) {
@@ -2128,26 +2380,22 @@ export async function inviteChatGroupMembers(input: {
 						throw new SelfRemovalNotSupportedError(group.id);
 					}
 				}
-				const memberKeyPackage = await parseConsumedPublishedKeyPackage({
-					stablePubkey: consumedPk,
-					publicationEvent: consumeResult.keyPackage.event
-				});
 				targets.push({
 					targetStablePubkey,
-					keyPackageReference: consumeResult.keyPackage.kp_ref,
-					keyPackage: memberKeyPackage,
+					keyPackageReference: resolved.keyPackageReference,
+					keyPackage: resolved.keyPackage,
 					...(existingLeafIndex >= 0 ? { replaceLeafIndex: existingLeafIndex } : {})
 				});
 			} catch (error) {
 				failures.push({
-					identifier,
+					identifier: target.identifier,
 					error: error instanceof Error ? error.message : 'Failed to invite member'
 				});
 			}
 		};
-		for (let index = 0; index < input.targets.length; index += KEY_PACKAGE_CONSUME_CONCURRENCY) {
+		for (let index = 0; index < wantedTargets.length; index += KEY_PACKAGE_CONSUME_CONCURRENCY) {
 			await Promise.all(
-				input.targets.slice(index, index + KEY_PACKAGE_CONSUME_CONCURRENCY).map(consumeTarget)
+				wantedTargets.slice(index, index + KEY_PACKAGE_CONSUME_CONCURRENCY).map(consumeTarget)
 			);
 		}
 
@@ -2165,7 +2413,7 @@ export async function inviteChatGroupMembers(input: {
 		});
 
 		if (uniqueTargets.length === 0) {
-			return { group, failures };
+			return withSkipped({ group, failures });
 		}
 
 		const removedLeafIndices = uniqueTargets
@@ -2264,7 +2512,10 @@ export async function inviteChatGroupMembers(input: {
 			newState: commitResult.newState,
 			oldMetadata: toPersistedGroupMetadata(getCordnGroupMetadataExtension(state)),
 			newMetadata: getCordnGroupMetadataExtension(commitResult.newState),
-			committerPubkey: normalizePubKey(account.pubkey)
+			committerPubkey: normalizePubKey(account.pubkey),
+			readdedTargets: uniqueTargets
+				.filter((target) => target.replaceLeafIndex !== undefined)
+				.map((target) => target.targetStablePubkey)
 		});
 		for (const systemMessage of inviteSystemMessages) {
 			sync.workingGroup.messages.push(systemMessage);
@@ -2308,10 +2559,10 @@ export async function inviteChatGroupMembers(input: {
 			// Fire-and-forget: a greeting that cannot be queued must not fail the invite.
 			void greetNewMembers(nextGroup.id, nextGroup.metadata?.name ?? '').catch(() => {});
 		}
-		return {
+		return withSkipped({
 			group: nextGroup,
 			failures
-		};
+		});
 	});
 }
 
@@ -2720,6 +2971,7 @@ async function applyIncomingChatGroupMessages(
 		}
 	}
 
+	const statusBeforeIngest = group.status;
 	const sync = await syncChatGroupMessages({
 		group,
 		workingGroup,
@@ -2782,6 +3034,9 @@ async function applyIncomingChatGroupMessages(
 	nextGroup.snapshots = updatedSnapshots;
 
 	replaceGroup(group.id, nextGroup);
+	if (mdActive && statusBeforeIngest !== 'removed' && nextGroup.status === 'removed') {
+		noteMultiDeviceSelfRemoval(group.id);
+	}
 
 	// Multi-device ratchet-divergence detection (spec §10): a stale-generation
 	// failure on the live delivery path means a sibling's ratchet is behind
@@ -3218,7 +3473,6 @@ export interface ChatGroupRepairResult {
 export async function repairChatGroup(groupId: string): Promise<ChatGroupRepairResult> {
 	const activeAccount = requireActiveAccount('You must be logged in to repair this group');
 	const initial = requireChatGroup(groupId);
-	assertChatGroupIsActive(initial);
 	const initialEpoch = decodeStoredGroupState(initial).groupContext.epoch;
 
 	// Multi-device: a skipped shared-leaf Commit can never be replayed from the
@@ -3250,6 +3504,18 @@ export async function repairChatGroup(groupId: string): Promise<ChatGroupRepairR
 	return runGroupOperation(groupId, async () => {
 		const account = activeAccount;
 		const group = requireChatGroup(groupId);
+		if (isChatGroupRemoved(group)) {
+			// Still removed after document convergence: never replay an old state
+			// over a removal — surface that a re-invite is needed.
+			return {
+				repaired: false,
+				removed: true,
+				checked: 0,
+				recovered: 0,
+				oldEpoch: initialEpoch.toString(),
+				newEpoch: initialEpoch.toString()
+			};
+		}
 		assertChatGroupIsActive(group);
 
 		const state = decodeStoredGroupState(group);

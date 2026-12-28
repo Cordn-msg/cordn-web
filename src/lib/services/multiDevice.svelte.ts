@@ -58,6 +58,7 @@ import {
 import { createWorkingChatGroupSession } from '$lib/services/chatGroupSessions.svelte';
 import { appendHealthySnapshot } from '$lib/services/chatGroupSnapshots';
 import { errorMessage, normalizePubKey } from '$lib/utils';
+import { listGroupMembers } from '$lib/services/chatAdminPolicy';
 import { notifyDocSyncRoutesChanged } from '$lib/services/docSyncEvents';
 import { base64ToBytes, clientStateDecoder, type ClientState } from 'ts-mls';
 import {
@@ -3410,6 +3411,21 @@ async function seedGroup(doc: GroupDocument, ownerPubkey: string, address?: stri
 }
 
 /**
+ * Does this ClientState hold OUR account at the leaf index its privatePath
+ * controls? Staircase's hasThisAccount — stricter than "pubkey appears anywhere
+ * in the tree" because an adopted document must also carry usable leaf private
+ * keys for our account's own leaf.
+ */
+function stateHasThisAccount(state: ClientState, ownerPubkey: string | undefined): boolean {
+	const leafIndex = state.privatePath?.leafIndex;
+	if (leafIndex === undefined || !ownerPubkey) return false;
+	const expected = normalizePubKey(ownerPubkey);
+	return listGroupMembers(state).some(
+		(member) => member.leafIndex === leafIndex && normalizePubKey(member.stablePubkey) === expected
+	);
+}
+
+/**
  * Fast-forward a group to a strictly newer epoch (§8), or — with
  * `allowEqualEpoch` — adopt the ranked winner of a §10 equal-epoch fork (the
  * single forward-only exception). Runs under the per-group lock
@@ -3418,7 +3434,7 @@ async function seedGroup(doc: GroupDocument, ownerPubkey: string, address?: stri
  * re-checks the epoch UNDER the lock (CAS): a watch cycle may have caught up
  * while we waited, in which case this is a no-op.
  */
-async function fastForwardGroup(
+export async function fastForwardGroup(
 	doc: GroupDocument,
 	address?: string,
 	opts?: { allowEqualEpoch?: boolean; forkDecision?: StoredForkDecision }
@@ -3432,6 +3448,20 @@ async function fastForwardGroup(
 		const localEpoch = decodeStoredGroupState(existing).groupContext.epoch;
 		// Re-check under the lock (CAS): a concurrent cycle may have caught up.
 		if (incomingEpoch === undefined || !decoded) return;
+		// Staircase refusedWhileRemoved / rejoins: a Removed copy only takes a state
+		// that has THIS account back at its own leaf (a real repair re-invite). States
+		// without us are genuine removals and must not overwrite removal evidence.
+		const wasRemoved = existing.status === 'removed';
+		const rejoinsRemoved =
+			wasRemoved &&
+			stateHasThisAccount(decoded, existing.ownerPubkey ?? manager.getActive()?.pubkey) &&
+			incomingEpoch > localEpoch;
+		if (wasRemoved && !rejoinsRemoved) {
+			// Never swap stateBase64 underneath a Removed status: a removed copy
+			// only adopts a document that also flips it back to Active.
+			dbg('fastForwardGroup refused while removed', { gid: doc.gid.slice(0, 8) });
+			return;
+		}
 		// Normal fast-forward needs strictly newer; a §10 fork adoption may also
 		// adopt AT the local epoch (the equal-epoch exception) — so the fork path
 		// accepts equal-or-newer (the chain-jump case adopts a newer document).
@@ -3445,70 +3475,79 @@ async function fastForwardGroup(
 		if (existing.fetchCursor > doc.cursor) {
 			adoptedOverLocalCursor = { fromCursor: doc.cursor };
 		}
-		replaceGroup(existing.id, {
-			...existing,
-			stateBase64: doc.clientState,
-			metadata: groupMetadata(doc),
-			coordinatorKey: doc.coordinator,
-			fetchCursor: doc.cursor,
-			lastCursor: doc.cursor,
-			// Adopted document identity (spec §10) — fork detection needs it;
-			// absent when the fetched address was unknown (pre-fork docs).
-			...(address ? { appliedDocument: { address, cursor: doc.cursor, fingerprint } } : {}),
-			// Held-state history grows with the adopted state (spec §8 descent check).
-			epochFingerprints: noteStateFingerprint(existing.epochFingerprints, decoded),
-			// The recorded fork winner (spec §10): the rank alone never overturns it.
-			...(opts?.forkDecision ? { forkDecision: opts.forkDecision } : {}),
-			// Adoption clears the race evidence (spec §10): what this device knew
-			// about its own Commit's race no longer describes the adopted state.
-			branch: undefined,
-			skippedSiblingCommit: undefined,
-			commitPoint: undefined,
-			// The adopted state moved on: the device is no longer behind. Old drop
-			// issues remain as MISSING HISTORY evidence; the UI routes those to
-			// snapshot catch-up instead of another state repair.
-			staleMark: undefined,
-			lineCursor: undefined,
-			firstUnopenedCursor: undefined,
-			// Keep older states for message catch-up, but make the adopted state
-			// the newest healthy recovery baseline.
-			snapshots: appendHealthySnapshot(existing.snapshots, {
-				groupId: existing.id,
-				status: 'healthy',
-				epoch: incomingEpoch.toString(),
-				cursor: doc.cursor,
-				createdAt: Date.now(),
-				stateBase64: doc.clientState
-			}),
-			// The epoch this adoption leaves is one a lagging sender may still seal
-			// under (report-05): keep its payload key. The spread carries the rest
-			// of the retained keys across (staircase retainedExporterSecrets).
-			formerPayloadKeys: await noteFormerPayloadKey(
-				existing.formerPayloadKeys,
-				clientStateDecoder(base64ToBytes(existing.stateBase64), 0)![0]
-			),
-			// §10 conflict signal: a resolved fork MUST be surfaced, not silent.
-			...(opts?.forkDecision
-				? {
-						syncIssues: [
-							...existing.syncIssues.filter((issue) => issue.cursor !== doc.cursor),
-							{
-								cursor: doc.cursor,
-								createdAt: Date.now(),
-								detail: `Fork at epoch ${opts.forkDecision.epoch} resolved: adopted the other branch (${opts.forkDecision.by})`
-							}
-						]
-					}
-				: {}),
-			// The adopted state is authoritative (owner-signed, content-addressed), so
-			// clear any transient poisoning from the stale-state ingestion window — an
-			// ahead-of-local-epoch message the device couldn't decrypt before this
-			// fast-forward arrived. Removal is a genuine MLS event, not transient, so
-			// it is left intact (spec §8).
-			...(existing.status === 'poisoned'
-				? { status: 'active' as const, poisonedAtCursor: undefined }
-				: {})
-		});
+		replaceGroup(
+			existing.id,
+			{
+				...existing,
+				stateBase64: doc.clientState,
+				metadata: groupMetadata(doc),
+				coordinatorKey: doc.coordinator,
+				fetchCursor: doc.cursor,
+				lastCursor: doc.cursor,
+				// Adopted document identity (spec §10) — fork detection needs it;
+				// absent when the fetched address was unknown (pre-fork docs).
+				...(address ? { appliedDocument: { address, cursor: doc.cursor, fingerprint } } : {}),
+				// Held-state history grows with the adopted state (spec §8 descent check).
+				epochFingerprints: noteStateFingerprint(existing.epochFingerprints, decoded),
+				// The recorded fork winner (spec §10): the rank alone never overturns it.
+				...(opts?.forkDecision ? { forkDecision: opts.forkDecision } : {}),
+				// Adoption clears the race evidence (spec §10): what this device knew
+				// about its own Commit's race no longer describes the adopted state.
+				branch: undefined,
+				skippedSiblingCommit: undefined,
+				commitPoint: undefined,
+				// The adopted state moved on: the device is no longer behind. Old drop
+				// issues remain as MISSING HISTORY evidence; the UI routes those to
+				// snapshot catch-up instead of another state repair.
+				staleMark: undefined,
+				lineCursor: undefined,
+				firstUnopenedCursor: undefined,
+				// Keep older states for message catch-up, but make the adopted state
+				// the newest healthy recovery baseline.
+				snapshots: appendHealthySnapshot(existing.snapshots, {
+					groupId: existing.id,
+					status: 'healthy',
+					epoch: incomingEpoch.toString(),
+					cursor: doc.cursor,
+					createdAt: Date.now(),
+					stateBase64: doc.clientState
+				}),
+				// The epoch this adoption leaves is one a lagging sender may still seal
+				// under (report-05): keep its payload key. The spread carries the rest
+				// of the retained keys across (staircase retainedExporterSecrets).
+				formerPayloadKeys: await noteFormerPayloadKey(
+					existing.formerPayloadKeys,
+					clientStateDecoder(base64ToBytes(existing.stateBase64), 0)![0]
+				),
+				// §10 conflict signal: a resolved fork MUST be surfaced, not silent.
+				...(opts?.forkDecision
+					? {
+							syncIssues: [
+								...existing.syncIssues.filter((issue) => issue.cursor !== doc.cursor),
+								{
+									cursor: doc.cursor,
+									createdAt: Date.now(),
+									detail: `Fork at epoch ${opts.forkDecision.epoch} resolved: adopted the other branch (${opts.forkDecision.by})`
+								}
+							]
+						}
+					: {}),
+				// The adopted state is authoritative (owner-signed, content-addressed), so
+				// clear any transient poisoning from the stale-state ingestion window — an
+				// ahead-of-local-epoch message the device couldn't decrypt before this
+				// fast-forward arrived. Removal stays intact unless rejoinsRemoved
+				// verified a newer state holding this account at its own leaf.
+				...(existing.status === 'poisoned'
+					? { status: 'active' as const, poisonedAtCursor: undefined }
+					: {}),
+				// Staircase rejoins: a sibling's healed group document brings this copy
+				// back to Active (clears removedAtCursor, restarts watching via signature).
+				...(rejoinsRemoved
+					? { status: 'active' as const, removedAtCursor: undefined, poisonedAtCursor: undefined }
+					: {})
+			},
+			{ rebaseStateCursor: true }
+		);
 		// Spec §9 relay-hint adoption applies to fast-forwarding too (the doc's
 		// coordinator may differ from the locally stored one). Inside the lock,
 		// after the CAS check, so hints adopt exactly when state adopts.
