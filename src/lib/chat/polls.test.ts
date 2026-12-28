@@ -75,7 +75,7 @@ function voteMessage(
 }
 
 describe('poll drafts', () => {
-	it('accepts a sane draft and rejects the marmot gotcha cases', () => {
+	it('accepts a sane draft and rejects invalid poll drafts', () => {
 		const now = 1000;
 		expect(validatePollDraft(draft(), now)).toBeNull();
 		expect(validatePollDraft(draft({ question: ' padded ' }), now)).toMatch(/Question/);

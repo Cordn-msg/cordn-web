@@ -22,7 +22,7 @@
  * ponytail limits, revisit when a real need lands:
  * - kind-5 deletions do NOT retract votes (NIP-88 advises poll relays to
  *   ignore deletes for integrity). If retraction ships, fall back to the
- *   author's newest retained response (the marmot rule).
+ *   author's newest retained response.
  * - `created_at` is sender-minted, so a malicious client can only distort its
  *   own vote (window + selection checks reject the rest); ties break on the
  *   coordinator cursor, not on wall-clock alone.

@@ -30,8 +30,8 @@
 	});
 
 	// Wall clock only matters near `endsAt`; tick sparsely so an on-screen row
-	// closes its own controls at the deadline (marmot gotcha: never wait for a
-	// message to learn the poll closed).
+	// closes its own controls at the deadline (never wait for a message to
+	// learn the poll closed).
 	let now = $derived(pollNow());
 	const storedMessages = $derived(groupId ? listChatGroupMessages(groupId) : []);
 	const tally = $derived(

@@ -20,7 +20,6 @@ import {
 const ACCOUNT_IDENTITY_PROOF_COMPONENT_ID = 0x8009;
 const APP_COMPONENTS_COMPONENT_ID = 0x0001;
 const ACCOUNT_PROOF_KIND = 450;
-const ACCOUNT_PROOF_D_TAG = 'marmot.account-identity-proof.v2';
 const ACCOUNT_PROOF_CONTENT = 'Authorize this MLS leaf key for my account';
 export const ACCOUNT_PROOF_BYTE_LENGTH = 104;
 const MAX_CREATED_AT = 9_007_199_254_740_991n;
@@ -47,7 +46,6 @@ export interface AccountProofSigner {
 
 export function accountProofTags(mlsSignatureKey: Uint8Array): string[][] {
 	return [
-		['d', ACCOUNT_PROOF_D_TAG],
 		['component', '0x8009'],
 		['ciphersuite', '0x0001'],
 		['signature_scheme', '0x0807'],
