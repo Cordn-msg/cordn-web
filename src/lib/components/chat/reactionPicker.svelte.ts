@@ -3,6 +3,24 @@ import { loadCustomChatReactions, saveCustomChatReactions } from './chatMessageR
 
 export const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '🎉', '🔥'] as const;
 
+// Tallest the expanded floating picker gets (grid max 8.5rem + custom emoji row
+// + form + padding). Keeping room for it means opening and expanding never flip
+// the popover to the other side of the message.
+const FLOATING_PICKER_MAX_HEIGHT = 252;
+// sideOffset 8 + collisionPadding 8.
+const FLOATING_PICKER_MARGIN = 16;
+
+export function chooseReactionMenuSide(
+	anchor: { top: number; bottom: number },
+	column: { top: number; bottom: number }
+): 'top' | 'bottom' {
+	const above = anchor.top - column.top - FLOATING_PICKER_MARGIN;
+	const below = column.bottom - anchor.bottom - FLOATING_PICKER_MARGIN;
+	if (above >= FLOATING_PICKER_MAX_HEIGHT) return 'top';
+	if (below >= FLOATING_PICKER_MAX_HEIGHT) return 'bottom';
+	return above >= below ? 'top' : 'bottom';
+}
+
 let savedReactions = $state<string[]>(loadCustomChatReactions());
 
 export function getSavedChatReactions(): string[] {
