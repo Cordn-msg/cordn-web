@@ -68,8 +68,10 @@ import {
 import { noteStateFingerprint, stateFingerprint } from '$lib/services/multiDevice';
 import {
 	chatGroupUnopenedCursor,
+	classifyChatGroupAttention,
 	classifyChatGroupUnopened,
 	deriveLineCursor,
+	type ChatGroupAttentionKind,
 	type ChatGroupUnopenedVerdict
 } from '$lib/services/chatGroupRecovery';
 import { encryptGroupPayloadBase64 } from '$lib/services/chatGroupPayloadCrypto';
@@ -2887,6 +2889,16 @@ export function getChatGroupUnopened(groupId: string): {
 			lineCursor: group.lineCursor
 		})
 	};
+}
+
+/** Actionable list-level attention from the same verdict ChatHeader warns on, never raw syncIssues. */
+export function getChatGroupAttention(group: StoredChatGroup): ChatGroupAttentionKind | undefined {
+	const unopened = getChatGroupUnopened(group.id);
+	return classifyChatGroupAttention({
+		removed: isChatGroupRemoved(group),
+		verdict: unopened.verdict,
+		skippedSiblingCommit: group.skippedSiblingCommit
+	});
 }
 
 /**

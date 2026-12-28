@@ -136,7 +136,7 @@
 
 	// Pinned groups hold the very top (activity order within the tier), then
 	// the existing rule: unread chats bubble up (newest first within the tier),
-	// read chats settle by last activity. Pin state is $state in chatGroupPins,
+	// read chats settle by last activity. Pin state is $state in the folder doc,
 	// so the derived re-sorts on toggle. Folder filtering happens BEFORE the
 	// sort; search stays global (folder-independent) by design.
 	const chats = $derived.by(() =>

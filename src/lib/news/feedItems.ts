@@ -832,6 +832,20 @@ const newsReleases: NewsRelease[] = [
 		version: 1,
 		title: 'Stronger sender checks, and an account key badge',
 		body: '- 🐛 Group messages now check that the sender matches their encrypted group membership, and malformed messages are skipped without interrupting the rest of the chat.\n- ✨ A small key icon can appear beside a name in chat and in a group’s member list when that account has confirmed its group leaf key. It is informational only — people without the icon can still write, join and be invited as usual.\n- 🔄 Cordn signs a confirmation once per group leaf key (usually while making a key package or group update anyway). In groups opened for the first time after updating, it only posts the confirmation once at a time while you are not typing, and declining a signer prompt simply leaves the icon off.'
+	},
+	{
+		id: 'cordn-news-2026-12-28-pinned-chats-sync',
+		createdAt: Date.UTC(2026, 11, 28),
+		version: 1,
+		title: 'Pinned chats now follow your linked devices',
+		body: '- ✨ With multi-device on, pinning or unpinning a chat on one device now updates your other linked devices, like folders and mutes.\n- 🔄 Existing pins on this device are moved into the shared folder document once, without overwriting a pin or unpin made on another device.'
+	},
+	{
+		id: 'cordn-news-2026-12-28-coordinator-distribution',
+		createdAt: Date.UTC(2026, 11, 28),
+		version: 2,
+		title: 'See how your chats are spread across coordinators',
+		body: '- ✨ Settings → Coordinators now shows a distribution card: a donut chart of how many groups each coordinator hosts, with each coordinator’s share, count, connection health and how many chats behind or needing recovery.\n- ✨ Summary tiles show how many coordinators host groups, your largest share, and how many coordinators your published key packages cover — flagging any coordinator where you have no key package.\n- ✨ Opening a coordinator’s detail page now puts groups that may be behind, missing earlier messages or in an unhealthy state at the top with a warning icon, instead of flagging old sync-issue history that already moved on.'
 	}
 ];
 

@@ -15,7 +15,9 @@ import {
 	encodeFolderDoc,
 	mergeFolderDocs,
 	moveChat,
+	pinnedOf,
 	pruneFolderDoc,
+	setPinned,
 	type FolderDoc
 } from '$lib/services/folderDoc';
 
@@ -277,6 +279,26 @@ describe('FolderDocSync', () => {
 		const desk = device(relay);
 		await desk.sync.sync();
 		expect(desk.doc.folders.map((folder) => folder.name.value).sort()).toEqual(['Home', 'Work']);
+	});
+
+	test('pins and unpins travel between devices', async () => {
+		const relay = new FakeRelay();
+		const phone = device(relay);
+		const desk = device(relay);
+
+		phone.doc = setPinned(phone.doc, 'g1', true, nowSeconds, 'phon');
+		expect((await phone.sync.sync()).published).toBe(true);
+
+		const pulled = await desk.sync.sync();
+		expect(pulled.pulled).toBe(true);
+		expect(pulled.published).toBe(false);
+		expect(pinnedOf(desk.doc, 'g1')).toBe(true);
+
+		nowSeconds += 10;
+		desk.doc = setPinned(desk.doc, 'g1', false, nowSeconds, 'desk');
+		expect((await desk.sync.sync()).published).toBe(true);
+		expect((await phone.sync.sync()).pulled).toBe(true);
+		expect(pinnedOf(phone.doc, 'g1')).toBe(false);
 	});
 });
 

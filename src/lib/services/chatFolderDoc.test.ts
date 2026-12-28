@@ -212,4 +212,55 @@ describe('chatFolderDoc migration and projections', () => {
 		expect(mutes.getChatGroupMuteCutoff('g2')).toBe(mutes.CHAT_GROUP_MUTE_ALWAYS);
 		expect(folderDoc.folderOf(docStore.getFolderDoc(), 'g1')).toBe(folder!.id);
 	});
+
+	test('migrates legacy pins when only the legacy pin key exists', () => {
+		const pinKey = `cordn-chat-group-pins:${owner}`;
+		store.set(pinKey, JSON.stringify(['g1', 'g2']));
+		folders.loadChatGroupFoldersForOwner(owner);
+
+		expect(folderDoc.pinnedOf(docStore.getFolderDoc(), 'g1')).toBe(true);
+		expect(folderDoc.pinnedOf(docStore.getFolderDoc(), 'g2')).toBe(true);
+		expect(store.has(pinKey)).toBe(false);
+		expect(store.get(docKey)).toContain('"x_pinned"');
+	});
+
+	test('migrates legacy pins into an existing folder document once without overwriting stamped pins', () => {
+		folders.loadChatGroupFoldersForOwner(owner);
+		const nowSec = Math.floor(Date.now() / 1000);
+		docStore.editFolderDoc((d) => folderDoc.setPinned(d, 'g2', false, nowSec, 'bbbb'));
+		const pinKey = `cordn-chat-group-pins:${owner}`;
+		store.set(pinKey, JSON.stringify(['g1', 'g2', 42, '']));
+
+		folders.loadChatGroupFoldersForOwner(owner);
+		expect(folderDoc.pinnedOf(docStore.getFolderDoc(), 'g1')).toBe(true);
+		expect(folderDoc.pinnedOf(docStore.getFolderDoc(), 'g2')).toBe(false);
+		expect(store.has(pinKey)).toBe(false);
+		expect(folderDoc.pinnedOf(folderDoc.decodeFolderDoc(store.get(docKey)!), 'g1')).toBe(true);
+	});
+
+	test('keeps the legacy pin key when migrating into an existing folder document fails to persist', () => {
+		folders.createChatGroupFolder('Work', []);
+		const pinKey = `cordn-chat-group-pins:${owner}`;
+		store.set(pinKey, JSON.stringify(['g1']));
+		failingKey = docKey;
+		folders.loadChatGroupFoldersForOwner(owner);
+		expect(folderDoc.pinnedOf(docStore.getFolderDoc(), 'g1')).toBe(true);
+		expect(store.has(pinKey)).toBe(true);
+
+		failingKey = '';
+		folders.loadChatGroupFoldersForOwner(owner);
+		expect(folderDoc.pinnedOf(docStore.getFolderDoc(), 'g1')).toBe(true);
+		expect(store.has(pinKey)).toBe(false);
+	});
+
+	test('deleteFolderDocForOwner removes the legacy pins key even when persistence failed', () => {
+		const pinKey = `cordn-chat-group-pins:${owner}`;
+		store.set(pinKey, JSON.stringify(['g1']));
+		failingKey = docKey;
+		folders.loadChatGroupFoldersForOwner(owner);
+		expect(store.has(pinKey)).toBe(true);
+
+		docStore.deleteFolderDocForOwner(owner);
+		expect(store.has(pinKey)).toBe(false);
+	});
 });

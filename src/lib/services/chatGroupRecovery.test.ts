@@ -1,8 +1,13 @@
 import { describe, expect, test } from 'vitest';
 import {
+	chatGroupAttentionRank,
+	chatGroupAttentionWarning,
 	chatGroupUnopenedCursor,
+	classifyChatGroupAttention,
 	classifyChatGroupUnopened,
-	deriveLineCursor
+	deriveLineCursor,
+	formatAttentionSummary,
+	summarizeChatGroupAttention
 } from './chatGroupRecovery';
 
 describe('classifyChatGroupUnopened()', () => {
@@ -124,5 +129,61 @@ describe('deriveLineCursor()', () => {
 				messages: [{ cursor: 1, direction: 'inbound', sender: 'bb'.repeat(32) }]
 			})
 		).toBeUndefined();
+	});
+});
+
+describe('classifyChatGroupAttention()', () => {
+	test('ignores old foreign-keys verdicts and clean groups', () => {
+		expect(classifyChatGroupAttention({ removed: false, verdict: 'foreign-keys' })).toBeUndefined();
+		expect(classifyChatGroupAttention({ removed: false })).toBeUndefined();
+	});
+
+	test('removed groups are not flagged, even with a behind verdict', () => {
+		expect(classifyChatGroupAttention({ removed: true, verdict: 'behind' })).toBeUndefined();
+	});
+
+	test('poisoned, behind and catch-up verdicts map straight through', () => {
+		expect(classifyChatGroupAttention({ removed: false, verdict: 'poisoned' })).toBe('poisoned');
+		expect(classifyChatGroupAttention({ removed: false, verdict: 'behind' })).toBe('behind');
+		expect(classifyChatGroupAttention({ removed: false, verdict: 'catch-up' })).toBe('catch-up');
+	});
+
+	test('sibling commit hold flags attention even without an unopened verdict', () => {
+		expect(
+			classifyChatGroupAttention({ removed: false, skippedSiblingCommit: { cursor: 5 } })
+		).toBe('sibling-hold');
+	});
+
+	test('ranks poisoned above behind above catch-up above clean/removed', () => {
+		const kinds = [undefined, 'catch-up', 'behind', 'poisoned', 'sibling-hold'] as const;
+		const ranked = [...kinds].sort((a, b) => chatGroupAttentionRank(b) - chatGroupAttentionRank(a));
+		expect(ranked.slice(0, 2)).toEqual(['poisoned', 'behind']);
+		expect(ranked[2]).toBe('sibling-hold');
+		expect(ranked[3]).toBe('catch-up');
+	});
+
+	test('warning labels and summaries only count actionable states', () => {
+		expect(chatGroupAttentionWarning(undefined)).toBeUndefined();
+		expect(chatGroupAttentionWarning('poisoned')).toMatchObject({
+			destructive: true,
+			label: expect.stringContaining('unhealthy')
+		});
+		expect(chatGroupAttentionWarning('behind')?.label).toContain('behind');
+
+		const summary = summarizeChatGroupAttention([
+			'behind',
+			'sibling-hold',
+			'catch-up',
+			'poisoned',
+			undefined
+		]);
+		expect(summary).toEqual({
+			behindCount: 2,
+			catchUpCount: 1,
+			poisonedCount: 1,
+			total: 4
+		});
+		expect(formatAttentionSummary(summary)).toBe('2 behind · 1 missing · 1 unhealthy');
+		expect(formatAttentionSummary(summarizeChatGroupAttention([undefined]))).toBe('');
 	});
 });

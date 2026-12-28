@@ -27,6 +27,7 @@ const LEGACY_MUTES = 'cordn-chat-group-mutes';
 const LEGACY_AUTO_APPROVE = 'cordn-chat-auto-approve';
 const LEGACY_LIMITS = 'cordn-chat-auto-approve-limits';
 const LEGACY_GREET = 'cordn-chat-greet';
+const LEGACY_PINS = 'cordn-chat-group-pins';
 const ZERO_STAMP: Stamp = { at: 0, by: '' };
 
 let doc = $state<FolderDoc>(emptyFolderDoc());
@@ -42,7 +43,8 @@ function legacyKeys(ownerPubkey?: string): string[] {
 		storageKey(ownerPubkey, LEGACY_MUTES),
 		storageKey(ownerPubkey, LEGACY_AUTO_APPROVE),
 		storageKey(ownerPubkey, LEGACY_LIMITS),
-		storageKey(ownerPubkey, LEGACY_GREET)
+		storageKey(ownerPubkey, LEGACY_GREET),
+		storageKey(ownerPubkey, LEGACY_PINS)
 	];
 }
 
@@ -75,11 +77,29 @@ function ensureEntry(entries: Map<string, ChatEntry>, gid: string): ChatEntry {
 			greet: lww(false, ZERO_STAMP),
 			greetText: lww('', ZERO_STAMP),
 			admitCap: lww(0, ZERO_STAMP),
+			pinned: lww(false, ZERO_STAMP),
 			extra: {}
 		};
 		entries.set(gid, entry);
 	}
 	return entry;
+}
+
+function applyLegacyPins(
+	ownerPubkey: string | undefined,
+	entries: Map<string, ChatEntry>,
+	stamp: Stamp
+): void {
+	const parsedPins = parseJson(localStorage.getItem(storageKey(ownerPubkey, LEGACY_PINS)));
+	if (!Array.isArray(parsedPins)) return;
+	const gids = new Set(
+		parsedPins.filter((gid): gid is string => typeof gid === 'string' && gid.length > 0)
+	);
+	for (const gid of gids) {
+		const existing = entries.get(gid);
+		if (existing && existing.pinned.stamp.at > 0) continue;
+		ensureEntry(entries, gid).pinned = lww(true, stamp);
+	}
 }
 
 function migrateLegacyFolders(
@@ -182,6 +202,8 @@ function migrateLegacyFolders(
 		}
 	}
 
+	applyLegacyPins(ownerPubkey, entries, stamp);
+
 	return {
 		doc: { folders, chats: [...entries.values()], extra: {} },
 		hadLegacy: true
@@ -203,8 +225,17 @@ export function loadFolderDocForOwner(ownerPubkey?: string): void {
 	if (!browser) return;
 	activeStorageKey = storageKey(ownerPubkey);
 	const stored = localStorage.getItem(activeStorageKey);
+	const legacyPinKey = storageKey(ownerPubkey, LEGACY_PINS);
 	if (stored !== null) {
 		doc = decodeFolderDoc(stored);
+		if (localStorage.getItem(legacyPinKey) === null) return;
+		const entries = new Map(doc.chats.map((entry) => [entry.gid, { ...entry }]));
+		applyLegacyPins(ownerPubkey, entries, {
+			at: Math.max(1, nowSeconds()),
+			by: syncDeviceTag()
+		});
+		doc = { ...doc, chats: [...entries.values()] };
+		if (persist()) localStorage.removeItem(legacyPinKey);
 		return;
 	}
 	const keys = legacyKeys(ownerPubkey);
@@ -214,8 +245,8 @@ export function loadFolderDocForOwner(ownerPubkey?: string): void {
 	});
 	doc = migrated.doc;
 	if (migrated.hadLegacy && persist()) {
-		for (const key of legacyKeys(ownerPubkey)) {
-			if (key === keys[3]) {
+		for (const key of keys) {
+			if (key === storageKey(ownerPubkey, LEGACY_LIMITS)) {
 				// The limits key also holds this device's admission counters; keep
 				// them and drop only the old caps map now carried by the document.
 				const parsed = parseJson(localStorage.getItem(key));

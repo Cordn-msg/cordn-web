@@ -1,64 +1,40 @@
 import { browser } from '$app/environment';
-import { SvelteSet } from 'svelte/reactivity';
+import {
+	deleteFolderDocForOwner,
+	editFolderDoc,
+	getFolderDoc,
+	loadFolderDocForOwner
+} from '$lib/services/chatFolderDoc.svelte';
+import { pinnedOf, setPinned } from '$lib/services/folderDoc';
 
 /**
- * Per-account pinned groups ("keep at the top of the list"). Same persistence
- * model as chatGroupPresence: one localStorage key per owner pubkey, loaded on
- * account change, deleted on logout. Pins are device-local read-state,
- * intentionally not synced.
+ * Per-account pinned groups ("keep at the top of the list"). Carried in the
+ * synced folder document (`x_pinned`) and shared across linked devices like
+ * folders and mutes; migration from the legacy localStorage pins key happens
+ * inside loadFolderDocForOwner.
  */
-const STORAGE_KEY = 'cordn-chat-group-pins';
-
-const chatGroupPinsStore = $state({ groupIds: new SvelteSet<string>() });
-
-let activePinsStorageKey = getPinsStorageKey();
-
-function getPinsStorageKey(ownerPubkey?: string) {
-	return ownerPubkey ? `${STORAGE_KEY}:${ownerPubkey}` : STORAGE_KEY;
-}
-
-function savePins() {
-	if (!browser) return;
-	localStorage.setItem(activePinsStorageKey, JSON.stringify([...chatGroupPinsStore.groupIds]));
-}
-
 export function loadChatGroupPinsForOwner(ownerPubkey?: string) {
 	if (!browser) return;
-	activePinsStorageKey = getPinsStorageKey(ownerPubkey);
-	try {
-		const raw = localStorage.getItem(activePinsStorageKey);
-		chatGroupPinsStore.groupIds = new SvelteSet(raw ? (JSON.parse(raw) as string[]) : []);
-	} catch {
-		chatGroupPinsStore.groupIds = new SvelteSet();
-	}
+	loadFolderDocForOwner(ownerPubkey);
 }
 
 export function deleteChatGroupPinsForOwner(ownerPubkey: string) {
 	if (!browser) return;
-	const storageKey = getPinsStorageKey(ownerPubkey);
-	localStorage.removeItem(storageKey);
-	if (activePinsStorageKey === storageKey) {
-		activePinsStorageKey = getPinsStorageKey();
-	}
-	chatGroupPinsStore.groupIds = new SvelteSet();
+	deleteFolderDocForOwner(ownerPubkey);
 }
 
 export function isChatGroupPinned(groupId: string): boolean {
-	return chatGroupPinsStore.groupIds.has(groupId);
+	return pinnedOf(getFolderDoc(), groupId);
 }
 
 export function toggleChatGroupPin(groupId: string): void {
-	if (chatGroupPinsStore.groupIds.has(groupId)) {
-		chatGroupPinsStore.groupIds.delete(groupId);
-	} else {
-		chatGroupPinsStore.groupIds.add(groupId);
-	}
-	savePins();
+	editFolderDoc((doc, nowSeconds, by) =>
+		setPinned(doc, groupId, !pinnedOf(doc, groupId), nowSeconds, by)
+	);
 }
 
 /** Drop a pin when its group is deleted locally, mirroring removeChatGroupPresence. */
 export function removeChatGroupPin(groupId: string) {
-	if (!chatGroupPinsStore.groupIds.has(groupId)) return;
-	chatGroupPinsStore.groupIds.delete(groupId);
-	savePins();
+	if (!pinnedOf(getFolderDoc(), groupId)) return;
+	editFolderDoc((doc, nowSeconds, by) => setPinned(doc, groupId, false, nowSeconds, by));
 }

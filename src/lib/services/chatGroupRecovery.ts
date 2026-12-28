@@ -73,3 +73,89 @@ export function deriveLineCursor(input: {
 	}
 	return line;
 }
+
+/**
+ * Actionable attention for a group list — built on the same verdict
+ * `ChatHeader` uses to warn, never the raw `syncIssues` log (which keeps old,
+ * healed or off-line-sender rows until flushed). Removed groups, `foreign-keys`
+ * and clean groups all return `undefined`.
+ */
+export type ChatGroupAttentionKind = 'poisoned' | 'behind' | 'catch-up' | 'sibling-hold';
+
+export function classifyChatGroupAttention(input: {
+	removed: boolean;
+	verdict?: ChatGroupUnopenedVerdict;
+	skippedSiblingCommit?: unknown;
+}): ChatGroupAttentionKind | undefined {
+	if (input.removed) return undefined;
+	if (input.verdict === 'poisoned') return 'poisoned';
+	// Skipped sibling commits block commits even without an unopened cursor.
+	if (input.skippedSiblingCommit) return 'sibling-hold';
+	if (input.verdict === 'behind') return 'behind';
+	if (input.verdict === 'catch-up') return 'catch-up';
+	return undefined;
+}
+
+/** Higher sorts earlier in attention lists; clean and removed groups keep their relative order. */
+export function chatGroupAttentionRank(kind: ChatGroupAttentionKind | undefined): number {
+	if (kind === 'poisoned') return 4;
+	if (kind === 'behind' || kind === 'sibling-hold') return 3;
+	if (kind === 'catch-up') return 2;
+	return 0;
+}
+
+export function chatGroupAttentionWarning(
+	kind: ChatGroupAttentionKind | undefined
+): { label: string; destructive?: boolean } | undefined {
+	switch (kind) {
+		case 'poisoned':
+			return {
+				label: 'This group is in an unhealthy state — open group details to recover',
+				destructive: true
+			};
+		case 'behind':
+			return { label: 'This device may be behind this group' };
+		case 'sibling-hold':
+			return { label: "Waiting for your other device's group update (read-only)" };
+		case 'catch-up':
+			return { label: 'Some earlier messages are still missing' };
+		default:
+			return undefined;
+	}
+}
+
+export interface ChatGroupAttentionSummary {
+	behindCount: number;
+	catchUpCount: number;
+	poisonedCount: number;
+	/** Groups needing attention (removed groups and foreign-keys excluded). */
+	total: number;
+}
+
+export function summarizeChatGroupAttention(
+	kinds: Iterable<ChatGroupAttentionKind | undefined>
+): ChatGroupAttentionSummary {
+	let behindCount = 0;
+	let catchUpCount = 0;
+	let poisonedCount = 0;
+	for (const kind of kinds) {
+		if (kind === 'behind' || kind === 'sibling-hold') behindCount += 1;
+		else if (kind === 'catch-up') catchUpCount += 1;
+		else if (kind === 'poisoned') poisonedCount += 1;
+	}
+	return {
+		behindCount,
+		catchUpCount,
+		poisonedCount,
+		total: behindCount + catchUpCount + poisonedCount
+	};
+}
+
+/** Short non-zero breakdown, e.g. `"2 behind · 3 missing"`; empty string when all clear. */
+export function formatAttentionSummary(summary: ChatGroupAttentionSummary): string {
+	const parts: string[] = [];
+	if (summary.behindCount > 0) parts.push(`${summary.behindCount} behind`);
+	if (summary.catchUpCount > 0) parts.push(`${summary.catchUpCount} missing`);
+	if (summary.poisonedCount > 0) parts.push(`${summary.poisonedCount} unhealthy`);
+	return parts.join(' · ');
+}

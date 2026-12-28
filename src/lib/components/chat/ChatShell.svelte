@@ -6,7 +6,7 @@
 	import ChatSelectionBar from './ChatSelectionBar.svelte';
 	import ChatReactionPicker from './ChatReactionPicker.svelte';
 	import EmojiPicker from './EmojiPicker.svelte';
-	import { persistCustomReaction } from './reactionPicker.svelte';
+	import { chooseReactionMenuSide, persistCustomReaction } from './reactionPicker.svelte';
 	import { DropdownMenuRoot, DropdownMenuContent } from '$lib/components/ui/dropdown-menu';
 	import ChatMessageList from './ChatMessageList.svelte';
 	import ChatPinnedRibbon from './ChatPinnedRibbon.svelte';
@@ -1410,6 +1410,8 @@
 	let reactionAnchorEl = $state<HTMLElement | null>(null);
 	let reactionMenuEl = $state<HTMLElement | null>(null);
 	let floatingReactionOpen = $state(false);
+	let floatingReactionExpanded = $state(false);
+	let floatingReactionSide = $state<'top' | 'bottom'>('top');
 	let lastFloatingReactionId: string | null = null;
 	let reactionEmojiPickerOpen = $state(false);
 	const floatingReactionTarget = $derived(
@@ -1419,8 +1421,16 @@
 	function updateReactionAnchor() {
 		const id = floatingReactionTarget?.id;
 		reactionAnchorEl = id
-			? (chatColumnEl?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`) ?? null)
+			? (chatColumnEl?.querySelector<HTMLElement>(
+					`[data-message-bubble][data-message-id="${CSS.escape(id)}"]`
+				) ?? null)
 			: null;
+		if (reactionAnchorEl && chatColumnEl) {
+			floatingReactionSide = chooseReactionMenuSide(
+				reactionAnchorEl.getBoundingClientRect(),
+				chatColumnEl.getBoundingClientRect()
+			);
+		}
 	}
 
 	$effect(() => {
@@ -1436,9 +1446,23 @@
 		if (!id) {
 			lastFloatingReactionId = null;
 			floatingReactionOpen = false;
+			floatingReactionExpanded = false;
 		} else if (id !== lastFloatingReactionId) {
 			lastFloatingReactionId = id;
+			floatingReactionExpanded = false;
 			floatingReactionOpen = true;
+		}
+	});
+
+	$effect(() => {
+		if (!floatingReactionOpen) floatingReactionExpanded = false;
+	});
+
+	// Expanding swaps the button that had focus out for the full picker; keep
+	// keyboard navigation on the menu container instead of dropping to <body>.
+	$effect(() => {
+		if (floatingReactionExpanded && floatingReactionOpen) {
+			reactionMenuEl?.focus({ preventScroll: true });
 		}
 	});
 
@@ -1748,7 +1772,7 @@
 					<DropdownMenuContent
 						bind:ref={reactionMenuEl}
 						customAnchor={reactionAnchorEl}
-						side="top"
+						side={floatingReactionSide}
 						align="center"
 						sideOffset={8}
 						collisionPadding={8}
@@ -1763,6 +1787,8 @@
 						class="w-72 max-w-[calc(100vw-1rem)] p-2"
 					>
 						<ChatReactionPicker
+							collapsible
+							bind:expanded={floatingReactionExpanded}
 							onReact={(reaction) =>
 								withSingleSelected((message) => handleToggleReaction(message, reaction))}
 							onOpenCustomEmoji={openReactionCustomEmoji}
