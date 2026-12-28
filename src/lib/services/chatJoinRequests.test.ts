@@ -24,7 +24,7 @@ vi.mock('$lib/services/chatGroups.svelte', () => ({
 	listChatGroupMembers,
 	listChatGroupMessages
 }));
-vi.mock('$lib/services/chatAdminPolicy', () => ({ isGroupAdmin: () => false }));
+vi.mock('$lib/services/chatAdminPolicy', () => ({ isGroupAdmin: vi.fn(() => false) }));
 vi.mock('$lib/services/chatRuntime', () => ({
 	assertCoordinatorOperationActive: vi.fn(),
 	requireActiveAccount: vi.fn(),
@@ -254,5 +254,85 @@ describe('acceptJoinRequest', () => {
 			'accepted'
 		);
 		chatJoinRequestsStore.entries = [];
+	});
+});
+
+describe('resolveLetIn sweep during coordinator fetch', () => {
+	const COORD = 'cc'.repeat(32);
+	const REQ_PK = 'aa'.repeat(32);
+
+	test('retires timeline-answered requests before fetching and sends their consumed ack on the same read', async () => {
+		const { requireActiveAccount, withCoordinatorClientRetry } =
+			await import('$lib/services/chatRuntime');
+		const { isGroupAdmin } = await import('$lib/services/chatAdminPolicy');
+		const { chatJoinRequestsStore, fetchJoinRequestsForAdminGroups } =
+			await import('./chatJoinRequests.svelte');
+		const OTHER_PK = 'bb'.repeat(32);
+		const fetchMany = vi.fn(
+			async (_input: {
+				groups: Array<{ gid: string }>;
+				consumed?: Array<{ gid: string; pk: string; at: number }>;
+			}) => ({
+				requests: [
+					{ gid: 'g1', pk: REQ_PK, kp_ref: 'kp1', at: 1_000 },
+					{ gid: 'g1', pk: OTHER_PK, kp_ref: 'kp2', at: 1_100 }
+				]
+			})
+		);
+		vi.mocked(requireActiveAccount).mockReturnValue({ pubkey: 'ee'.repeat(32) } as never);
+		vi.mocked(isGroupAdmin).mockReturnValue(true);
+		listChatGroups.mockReturnValue([{ id: 'g1', coordinatorKey: COORD, metadata: {} }] as never);
+		chatJoinRequestsStore.entries = [
+			{
+				id: `${COORD}:g1:${REQ_PK}:1000`,
+				coordinatorKey: COORD,
+				groupId: 'g1',
+				requesterStablePubkey: REQ_PK,
+				kpRef: 'kp1',
+				at: 1_000,
+				fetchedAt: 1_000,
+				status: 'pending'
+			},
+			{
+				id: `${COORD}:g1:${OTHER_PK}:1100`,
+				coordinatorKey: COORD,
+				groupId: 'g1',
+				requesterStablePubkey: OTHER_PK,
+				kpRef: 'kp2',
+				at: 1_100,
+				fetchedAt: 1_100,
+				status: 'pending'
+			}
+		];
+		listChatGroupMessages.mockReturnValue([
+			{
+				cursor: 5,
+				createdAt: 2_000,
+				kind: SYSTEM_MESSAGE_KIND,
+				id: 's5',
+				sender: '',
+				direction: 'inbound' as const,
+				tags: [],
+				content: JSON.stringify({ systemKind: 'member-readded', target: REQ_PK })
+			}
+		] as never);
+		vi.mocked(withCoordinatorClientRetry).mockImplementation(async (_a, _c, fn) =>
+			(fn as (client: unknown) => Promise<unknown>)({ FetchManyPendingJoinRequests: fetchMany })
+		);
+
+		try {
+			await fetchJoinRequestsForAdminGroups(COORD, { force: true });
+
+			expect(chatJoinRequestsStore.entries.find((e) => e.at === 1_000)?.status).toBe('accepted');
+			expect(chatJoinRequestsStore.entries.find((e) => e.at === 1_100)?.status).toBe('pending');
+			const consumedSeen = fetchMany.mock.calls.flatMap((call) => call[0].consumed ?? []);
+			expect(consumedSeen).toContainEqual({ gid: 'g1', pk: REQ_PK, at: 1_000 });
+		} finally {
+			chatJoinRequestsStore.entries = [];
+			vi.mocked(requireActiveAccount).mockReset();
+			vi.mocked(withCoordinatorClientRetry).mockReset();
+			vi.mocked(isGroupAdmin).mockReset().mockReturnValue(false);
+			listChatGroups.mockReturnValue([]);
+		}
 	});
 });

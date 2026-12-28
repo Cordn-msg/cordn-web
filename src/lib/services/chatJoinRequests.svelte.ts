@@ -189,6 +189,25 @@ async function fetchAndMergeCoordinatorJoinRequests(
 	options: { signal?: AbortSignal; force?: boolean }
 ): Promise<void> {
 	if (!options.force) throwIfCoordinatorInReadBackoff(coordinatorKey);
+	// Staircase's resolveLetIn: retire pending requests the group's own timeline
+	// already answers BEFORE reading the coordinator, so their consumed acks ride
+	// out on THIS fetch — even on an admin device with auto-approve turned off.
+	const targetGroupIds = new Set(groups.map((group) => group.gid));
+	const normalizedCoord = normalizePubKey(coordinatorKey);
+	const unresolved = chatJoinRequestsStore.entries.filter(
+		(entry) =>
+			entry.status === 'pending' &&
+			normalizePubKey(entry.coordinatorKey) === normalizedCoord &&
+			targetGroupIds.has(entry.groupId) &&
+			!isJoinRequestSubmitting(entry.id)
+	);
+	for (const entry of unresolved) {
+		if (
+			await hasJoinRequestBeenAnsweredSince(entry.groupId, entry.requesterStablePubkey, entry.at)
+		) {
+			markJoinRequestAccepted(entry.id, entry.groupId);
+		}
+	}
 	// Consumed acknowledgements are idempotent; failed reads retain local rows.
 	const consumed = chatJoinRequestsStore.entries
 		.filter(
