@@ -34,9 +34,16 @@
 	} from '$lib/services/coordinatorHealth.svelte';
 	import {
 		getChatGroup,
+		getChatGroupAttention,
 		listChatGroupMembers,
 		listChatGroups
 	} from '$lib/services/chatGroups.svelte';
+	import {
+		chatGroupAttentionRank,
+		chatGroupAttentionWarning,
+		formatAttentionSummary,
+		summarizeChatGroupAttention
+	} from '$lib/services/chatGroupRecovery';
 	import {
 		chatWelcomeNotificationsStore,
 		isWelcomeSubmitting,
@@ -74,8 +81,17 @@
 	const coordinator = $derived.by(() => getChatCoordinator(coordinatorKey));
 	const serverInfo = $derived.by(() => getCoordinatorServerInfo(coordinatorKey));
 	const coordinatorDisplayLabel = $derived.by(() => getCoordinatorLabel(coordinatorKey));
-	const relatedGroups = $derived.by(() =>
-		listChatGroups().filter((group) => group.coordinatorKey === coordinatorKey)
+	const relatedGroupsWithAttention = $derived.by(() =>
+		listChatGroups()
+			.filter((group) => group.coordinatorKey === coordinatorKey)
+			.map((group) => ({ group, attention: getChatGroupAttention(group) }))
+			.sort((a, b) => chatGroupAttentionRank(b.attention) - chatGroupAttentionRank(a.attention))
+	);
+	const relatedGroups = $derived(relatedGroupsWithAttention.map(({ group }) => group));
+	const relatedAttentionText = $derived(
+		formatAttentionSummary(
+			summarizeChatGroupAttention(relatedGroupsWithAttention.map(({ attention }) => attention))
+		)
 	);
 	const localKeyPackages = $derived.by(() => listChatKeyPackages());
 	const pendingWelcomes = $derived.by(() => listWelcomeNotificationsForCoordinator(coordinatorKey));
@@ -479,8 +495,12 @@
 				<Card.Root>
 					<Card.Header>
 						<Card.Title>Groups using this coordinator</Card.Title>
-						<Card.Description>Local group inventory for this coordinator boundary.</Card.Description
-						>
+						<Card.Description>
+							Local group inventory for this coordinator boundary.
+							{#if relatedAttentionText}
+								<span class="text-amber-600 dark:text-amber-400">{relatedAttentionText}</span>
+							{/if}
+						</Card.Description>
 					</Card.Header>
 					<Card.Content>
 						<div class="space-y-3">
@@ -491,11 +511,12 @@
 									No local groups use this coordinator yet.
 								</div>
 							{:else}
-								{#each relatedGroups as group (group.id)}
+								{#each relatedGroupsWithAttention as item (item.group.id)}
 									<ChatGroupListItem
-										{group}
-										href={resolve('/chat/[id]', { id: groupRouteId(group.id) })}
-										preview={group.metadata?.description || 'Coordinator-assisted messaging'}
+										group={item.group}
+										href={resolve('/chat/[id]', { id: groupRouteId(item.group.id) })}
+										preview={item.group.metadata?.description || 'Coordinator-assisted messaging'}
+										warning={chatGroupAttentionWarning(item.attention)}
 										profileHints={welcomeProfileHints}
 									/>
 								{/each}

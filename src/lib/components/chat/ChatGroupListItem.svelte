@@ -32,6 +32,7 @@
 	import Pin from '@lucide/svelte/icons/pin';
 	import BellOff from '@lucide/svelte/icons/bell-off';
 	import Phone from '@lucide/svelte/icons/phone';
+	import AlertTriangle from '@lucide/svelte/icons/alert-triangle';
 
 	let {
 		group,
@@ -39,6 +40,7 @@
 		preview,
 		unreadCount = 0,
 		unreadReferenceCount = 0,
+		warning,
 		collapsed = false,
 		variant = 'card',
 		active = false,
@@ -50,6 +52,7 @@
 		preview: string;
 		unreadCount?: number;
 		unreadReferenceCount?: number;
+		warning?: { label: string; destructive?: boolean };
 		collapsed?: boolean;
 		variant?: 'card' | 'sidebar';
 		active?: boolean;
@@ -192,6 +195,15 @@
 							profile={titlePersonPubkey ? hints[titlePersonPubkey] : undefined}
 							class="size-3.5"
 						/>
+						{#if warning}
+							<AlertTriangle
+								class={warning.destructive
+									? 'size-3.5 shrink-0 text-destructive'
+									: 'size-3.5 shrink-0 text-amber-500'}
+								aria-label={warning.label}
+								title={warning.label}
+							/>
+						{/if}
 					</p>
 					{#if !isSidebar && group.metadata?.description}
 						<span class="hidden text-xs text-muted-foreground sm:inline">•</span>

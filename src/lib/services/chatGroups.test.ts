@@ -2573,6 +2573,60 @@ describe('healChatGroupUnopened()', () => {
 	});
 });
 
+describe('getChatGroupAttention()', () => {
+	beforeEach(() => {
+		unrecoveredDropHorizonMock.mockReset();
+		unrecoveredDropHorizonMock.mockReturnValue(undefined);
+	});
+
+	function seedGroup(extra: Partial<StoredChatGroup>): StoredChatGroup {
+		return {
+			id: 'attn',
+			status: 'active',
+			coordinatorKey: 'cc'.repeat(32),
+			createdAt: 1,
+			stateBase64: 'AA==',
+			lastCursor: 25,
+			fetchCursor: 20,
+			messages: [],
+			syncIssues: [
+				{ cursor: 10, createdAt: 1, detail: 'Sealed payload decrypt failed: invalid tag' }
+			],
+			snapshots: [],
+			joinEpoch: 0n,
+			firstUnopenedCursor: 10,
+			staleMark: { cursor: 10, unopenableCount: 3 },
+			...extra
+		} as StoredChatGroup;
+	}
+
+	test('ignores old foreign-keys syncIssues rows but flags real behind/sibling/poisoned holds', async () => {
+		const { chatGroupsStore, getChatGroupAttention } = await import('./chatGroups.svelte');
+		const setGroup = (group: StoredChatGroup) => {
+			chatGroupsStore.groups = [group];
+			return getChatGroupAttention(group);
+		};
+
+		expect(setGroup(seedGroup({ lineCursor: 18 }))).toBeUndefined();
+		expect(setGroup(seedGroup({}))).toBe('behind');
+		expect(setGroup(seedGroup({ status: 'removed' }))).toBeUndefined();
+		expect(setGroup(seedGroup({ status: 'poisoned' }))).toBe('poisoned');
+		expect(
+			setGroup(
+				seedGroup({
+					firstUnopenedCursor: undefined,
+					staleMark: undefined,
+					syncIssues: [],
+					skippedSiblingCommit: { epoch: '4', cursor: 12 }
+				})
+			)
+		).toBe('sibling-hold');
+		expect(
+			setGroup(seedGroup({ firstUnopenedCursor: undefined, staleMark: undefined, syncIssues: [] }))
+		).toBeUndefined();
+	});
+});
+
 describe('join-request repair invite + welcome mend', () => {
 	const REQUESTER_PK = '77'.repeat(32);
 	const ADMIN_PK = '88'.repeat(32);

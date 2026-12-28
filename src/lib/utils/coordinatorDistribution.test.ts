@@ -15,11 +15,11 @@ describe('computeCoordinatorDistribution', () => {
 	test('counts groups and shares per coordinator, sorted desc with pubkey tie-break', () => {
 		const stats = computeCoordinatorDistribution({
 			groups: [
-				{ coordinatorKey: keyB, syncIssues: [] },
-				{ coordinatorKey: keyA, syncIssues: [{}] },
-				{ coordinatorKey: keyB, syncIssues: [] },
-				{ coordinatorKey: keyA, syncIssues: [{}, {}] },
-				{ coordinatorKey: keyC, syncIssues: [] }
+				{ coordinatorKey: keyB },
+				{ coordinatorKey: keyA, attention: 'behind' },
+				{ coordinatorKey: keyB, attention: undefined },
+				{ coordinatorKey: keyA, attention: 'catch-up' },
+				{ coordinatorKey: keyC }
 			],
 			keyPackages: [
 				{ ownerPubkey: ownerA, publishedCoordinatorKeys: [keyA, keyB, keyC] },
@@ -41,9 +41,13 @@ describe('computeCoordinatorDistribution', () => {
 			[keyB, 2, 0.4],
 			[keyC, 1, 0.2]
 		]);
-		// Counts groups with issues, not raw issue entries, and only one per group.
-		expect(stats.rows[0].syncIssueGroupCount).toBe(2);
-		expect(stats.rows[1].syncIssueGroupCount).toBe(0);
+		expect(stats.rows[0].attention).toMatchObject({
+			behindCount: 1,
+			catchUpCount: 1,
+			poisonedCount: 0,
+			total: 2
+		});
+		expect(stats.rows[1].attention.total).toBe(0);
 		expect(stats.rows[0].keyPackageCount).toBe(1);
 		expect(stats.rows[1].keyPackageCount).toBe(2);
 	});
@@ -66,7 +70,7 @@ describe('computeCoordinatorDistribution', () => {
 		});
 
 		const unlisted = computeCoordinatorDistribution({
-			groups: [{ coordinatorKey: keyA, syncIssues: [] }],
+			groups: [{ coordinatorKey: keyA }],
 			keyPackages: [],
 			knownCoordinatorKeys: []
 		});
@@ -78,7 +82,7 @@ describe('computeCoordinatorDistribution', () => {
 
 	test('counts coverage across known coordinators including group-only ones', () => {
 		const stats = computeCoordinatorDistribution({
-			groups: [{ coordinatorKey: keyC, syncIssues: [] }],
+			groups: [{ coordinatorKey: keyC }],
 			keyPackages: [{ ownerPubkey: ownerA, publishedCoordinatorKeys: [keyA] }],
 			knownCoordinatorKeys: [keyA, keyB],
 			activeOwnerPubkey: ownerA

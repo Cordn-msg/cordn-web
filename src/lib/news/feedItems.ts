@@ -843,9 +843,9 @@ const newsReleases: NewsRelease[] = [
 	{
 		id: 'cordn-news-2026-12-28-coordinator-distribution',
 		createdAt: Date.UTC(2026, 11, 28),
-		version: 1,
+		version: 2,
 		title: 'See how your chats are spread across coordinators',
-		body: '- ✨ Settings → Coordinators now shows a distribution card: a donut chart of how many groups each coordinator hosts, with each coordinator’s share, count, connection health and any sync issues.\n- ✨ Summary tiles show how many coordinators host groups, your largest share, and how many coordinators your published key packages cover — flagging any coordinator where you have no key package.'
+		body: '- ✨ Settings → Coordinators now shows a distribution card: a donut chart of how many groups each coordinator hosts, with each coordinator’s share, count, connection health and how many chats behind or needing recovery.\n- ✨ Summary tiles show how many coordinators host groups, your largest share, and how many coordinators your published key packages cover — flagging any coordinator where you have no key package.\n- ✨ Opening a coordinator’s detail page now puts groups that may be behind, missing earlier messages or in an unhealthy state at the top with a warning icon, instead of flagging old sync-issue history that already moved on.'
 	}
 ];
 

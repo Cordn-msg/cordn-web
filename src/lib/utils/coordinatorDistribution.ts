@@ -1,10 +1,16 @@
+import {
+	summarizeChatGroupAttention,
+	type ChatGroupAttentionKind,
+	type ChatGroupAttentionSummary
+} from '$lib/services/chatGroupRecovery';
+
 export interface CoordinatorDistributionRow {
 	pubkey: string;
 	groupCount: number;
 	/** Exact fraction of all groups (0..1), never pre-rounded. */
 	share: number;
-	/** Groups on this coordinator that currently have sync issues. */
-	syncIssueGroupCount: number;
+	/** Live health attention summary (behind, missing messages, unhealthy), not raw syncIssues. */
+	attention: ChatGroupAttentionSummary;
 	/** Active account's locally recorded published key packages targeting this coordinator. */
 	keyPackageCount: number;
 }
@@ -25,20 +31,20 @@ export interface CoordinatorDistributionStats {
 }
 
 export function computeCoordinatorDistribution(input: {
-	groups: Array<{ coordinatorKey: string; syncIssues: unknown[] }>;
+	groups: Array<{ coordinatorKey: string; attention?: ChatGroupAttentionKind }>;
 	keyPackages: Array<{ ownerPubkey?: string; publishedCoordinatorKeys: string[] }>;
 	knownCoordinatorKeys: string[];
 	activeOwnerPubkey?: string;
 }): CoordinatorDistributionStats {
 	const { groups, knownCoordinatorKeys, activeOwnerPubkey } = input;
-	const counts = new Map<string, { groupCount: number; syncIssueGroupCount: number }>();
+	const counts = new Map<
+		string,
+		{ groupCount: number; attention: Array<ChatGroupAttentionKind | undefined> }
+	>();
 	for (const group of groups) {
-		const current = counts.get(group.coordinatorKey) ?? {
-			groupCount: 0,
-			syncIssueGroupCount: 0
-		};
+		const current = counts.get(group.coordinatorKey) ?? { groupCount: 0, attention: [] };
 		current.groupCount += 1;
-		if (group.syncIssues.length > 0) current.syncIssueGroupCount += 1;
+		current.attention.push(group.attention);
 		counts.set(group.coordinatorKey, current);
 	}
 
@@ -59,13 +65,13 @@ export function computeCoordinatorDistribution(input: {
 
 	const totalGroups = groups.length;
 	const rows: CoordinatorDistributionRow[] = [];
-	for (const [pubkey, { groupCount, syncIssueGroupCount }] of counts) {
+	for (const [pubkey, { groupCount, attention }] of counts) {
 		if (groupCount <= 0) continue;
 		rows.push({
 			pubkey,
 			groupCount,
 			share: totalGroups > 0 ? groupCount / totalGroups : 0,
-			syncIssueGroupCount,
+			attention: summarizeChatGroupAttention(attention),
 			keyPackageCount: kpCountByCoordinator.get(pubkey) ?? 0
 		});
 	}

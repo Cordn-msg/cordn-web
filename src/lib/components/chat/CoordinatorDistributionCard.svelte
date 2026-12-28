@@ -2,7 +2,8 @@
 	import { resolve } from '$app/paths';
 	import * as Card from '$lib/components/ui/card';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
-	import { listChatGroups } from '$lib/services/chatGroups.svelte';
+	import { getChatGroupAttention, listChatGroups } from '$lib/services/chatGroups.svelte';
+	import { formatAttentionSummary } from '$lib/services/chatGroupRecovery';
 	import { listChatKeyPackages } from '$lib/services/chatKeyPackages.svelte';
 	import {
 		getChatCoordinator,
@@ -29,7 +30,10 @@
 
 	const stats = $derived(
 		computeCoordinatorDistribution({
-			groups: listChatGroups(),
+			groups: listChatGroups().map((group) => ({
+				coordinatorKey: group.coordinatorKey,
+				attention: getChatGroupAttention(group)
+			})),
 			keyPackages: listChatKeyPackages(),
 			knownCoordinatorKeys: listKnownCoordinatorKeys(),
 			activeOwnerPubkey: $activeAccount?.pubkey
@@ -78,7 +82,7 @@
 		</Card.Description>
 	</Card.Header>
 	<Card.Content>
-		<div class="grid items-center gap-6 sm:grid-cols-[auto_1fr]">
+		<div class="grid grid-cols-1 items-center gap-6 sm:grid-cols-[auto_1fr]">
 			<div class="relative mx-auto size-40 shrink-0">
 				<svg
 					viewBox="0 0 120 120"
@@ -130,7 +134,7 @@
 					No groups yet. Join or create groups to see how they are distributed across coordinators.
 				</p>
 			{:else}
-				<div class="space-y-2">
+				<div class="min-w-0 space-y-2">
 					{#each rows as row (row.pubkey)}
 						<a
 							href={row.href}
@@ -138,7 +142,7 @@
 							onmouseleave={() => (activePubkey = null)}
 							onfocus={() => (activePubkey = row.pubkey)}
 							onblur={() => (activePubkey = null)}
-							class="flex items-center gap-3 rounded-xl border border-border/70 px-3 py-2 transition-colors hover:bg-muted/50 focus-visible:bg-muted/50 focus-visible:outline-none"
+							class="flex min-w-0 items-center gap-3 rounded-xl border border-border/70 px-3 py-2 transition-colors hover:bg-muted/50 focus-visible:bg-muted/50 focus-visible:outline-none"
 						>
 							<span
 								class="h-2.5 w-2.5 shrink-0 rounded-full"
@@ -147,7 +151,7 @@
 							></span>
 							<div class="min-w-0 flex-1">
 								<div class="flex flex-wrap items-center gap-2">
-									<span class="truncate text-sm font-medium">{row.label}</span>
+									<span class="min-w-0 text-sm font-medium break-words">{row.label}</span>
 									{#if row.isDefault}
 										<span
 											class="rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary"
@@ -155,9 +159,12 @@
 										>
 									{/if}
 								</div>
-								{#if row.syncIssueGroupCount > 0}
-									<p class="text-xs text-amber-600 dark:text-amber-400">
-										{row.syncIssueGroupCount} with sync issues
+								{#if row.attention.total > 0}
+									<p
+										class="text-xs text-amber-600 dark:text-amber-400"
+										title={`Groups needing attention (${row.attention.behindCount} behind, ${row.attention.catchUpCount} missing earlier messages, ${row.attention.poisonedCount} unhealthy)`}
+									>
+										{formatAttentionSummary(row.attention)}
 									</p>
 								{/if}
 								{#if row.keyPackageCount === 0}
