@@ -20,6 +20,7 @@ interface Entry {
 	groupId: string;
 	requesterStablePubkey: string;
 	at: number;
+	kpRef?: string;
 	status?: 'pending' | 'accepted' | 'dismissed';
 }
 
@@ -37,8 +38,14 @@ const h = vi.hoisted(() => ({
 		targets: Array<{ identifier: string }>;
 		replaceExisting?: boolean;
 	}>,
-	invite: (_input: unknown) =>
-		Promise.resolve({ group: { id: GROUP }, failures: [] as Array<{ identifier: string }> }),
+	letInSinceAnswered: false,
+	invite: (
+		_input: unknown
+	): Promise<{
+		group: { id: string };
+		failures: Array<{ identifier: string }>;
+		skipped?: string[];
+	}> => Promise.resolve({ group: { id: GROUP }, failures: [] }),
 	/** Durable system rows the removal guard reads. */
 	removedRows: [] as Array<{ kind: number; content: string }>,
 	removedRowsError: false
@@ -86,7 +93,9 @@ vi.mock('$lib/services/chatJoinRequests.svelte', () => ({
 		h.accepted.push({ id, groupId });
 		const entry = h.entries.find((candidate) => candidate.id === id);
 		if (entry) entry.status = 'accepted';
-	}
+	},
+	fetchJoinRequestsForAdminGroups: () => Promise.resolve(),
+	hasJoinRequestBeenAnsweredSince: () => Promise.resolve(h.letInSinceAnswered)
 }));
 
 type AutoApproveModule = typeof import('./chatAutoApprove.svelte');
@@ -115,6 +124,7 @@ beforeEach(async () => {
 	h.invite = () => Promise.resolve({ group: { id: GROUP }, failures: [] });
 	h.removedRows = [];
 	h.removedRowsError = false;
+	h.letInSinceAnswered = false;
 	// Fresh module per test: attempt counts are session state, so a previous
 	// test's failures must not affect this one's requests.
 	vi.resetModules();
@@ -591,5 +601,125 @@ describe('stored switch settings', () => {
 		autoApprove.setAutoApproveEnabled(GROUP, true);
 		const approved = await autoApprove.autoApproveJoinRequests(COORD);
 		expect(approved).toEqual([]);
+	});
+
+	test('repair consumes the request kpRef with identity fallback and never accepts a failed kpRef', async () => {
+		h.members = [ALICE];
+		h.entries = [{ ...request('a', ALICE), kpRef: 'kp-ref-repair' }];
+		autoApprove.setAutoApproveEnabled(GROUP, true);
+		h.invite = async (input) => {
+			const i = input as { targets: Array<{ identifier: string }> };
+			return {
+				group: { id: GROUP },
+				failures: [{ identifier: i.targets[0].identifier }],
+				skipped: undefined
+			};
+		};
+
+		const approved = await autoApprove.autoApproveJoinRequests(COORD);
+
+		const call = h.inviteCalls[0] as {
+			targets: Array<{ identifier: string; fallbackIdentifier?: string }>;
+		};
+		expect(call.targets[0]).toMatchObject({
+			identifier: 'kp-ref-repair',
+			fallbackIdentifier: ALICE
+		});
+		expect(approved).toEqual([]);
+		expect(h.accepted).toEqual([]);
+	});
+
+	test('retires a repair skipped by stillWanted without committing or spending the daily repair window', async () => {
+		h.members = [ALICE];
+		h.entries = [request('a', ALICE)];
+		autoApprove.setAutoApproveEnabled(GROUP, true);
+		h.letInSinceAnswered = true;
+		h.invite = async (input) => {
+			const i = input as {
+				targets: Array<{ expectedStablePubkey: string }>;
+				stillWanted?: (pk: string) => Promise<boolean>;
+			};
+			const wanted = i.stillWanted ? await i.stillWanted(i.targets[0].expectedStablePubkey) : true;
+			return wanted
+				? { group: { id: GROUP }, failures: [], skipped: undefined }
+				: { group: { id: GROUP }, failures: [], skipped: [ALICE] };
+		};
+
+		const first = await autoApprove.autoApproveJoinRequests(COORD);
+		expect(first).toEqual([]); // another device let them in — nothing to announce
+		expect(h.accepted).toEqual([{ id: 'a', groupId: GROUP }]); // request retired
+
+		// A genuine new request later is NOT throttled by a daily repair mark
+		// because this device never made the first repair commit.
+		h.letInSinceAnswered = false;
+		h.entries = [request('b', ALICE)];
+		const second = await autoApprove.autoApproveJoinRequests(COORD);
+		expect(second).toEqual([{ groupId: GROUP, requester: ALICE, repair: true }]);
+	});
+
+	test('waits 2–10s before an auto-approve commit on multi-device accounts', async () => {
+		vi.useFakeTimers();
+		try {
+			h.multiDevice = true;
+			h.entries = [request('a', ALICE, 1_000)];
+			autoApprove.setAutoApproveEnabled(GROUP, true);
+
+			const pass = autoApprove.autoApproveJoinRequests(COORD);
+			await vi.advanceTimersByTimeAsync(1_999);
+			expect(h.inviteCalls).toHaveLength(0);
+
+			await vi.advanceTimersByTimeAsync(8_001);
+			const approved = await pass;
+			expect(h.inviteCalls).toHaveLength(1);
+			expect(approved).toEqual([{ groupId: GROUP, requester: ALICE }]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test('newcomer batch consumes request kpRef and maps kpRef failures back to the requester', async () => {
+		const entry = { ...request('nc-1', ALICE, 1_000), kpRef: 'nc-kp-ref' };
+		h.entries = [entry];
+		let seenTarget: unknown;
+		autoApprove.setAutoApproveEnabled(GROUP, true);
+		h.invite = (input) => {
+			const targets = (input as { targets: Array<{ identifier: string }> }).targets;
+			seenTarget = targets[0];
+			return Promise.resolve({
+				group: { id: GROUP },
+				failures: [{ identifier: targets[0].identifier }]
+			});
+		};
+
+		const approved = await autoApprove.autoApproveJoinRequests(COORD);
+
+		expect(seenTarget).toEqual({
+			identifier: 'nc-kp-ref',
+			fallbackIdentifier: ALICE,
+			expectedStablePubkey: ALICE
+		});
+		expect(approved).toEqual([]);
+		expect(h.accepted).toEqual([]);
+		expect(h.entries[0].status).toBeUndefined();
+	});
+
+	test('skipped newcomers (let in by another admin) are retired without notice or cap spend', async () => {
+		h.entries = [{ ...request('nc-2', ALICE, 1_000), kpRef: 'nc-kp-2' }];
+		autoApprove.setAutoApproveEnabled(GROUP, true);
+		h.invite = async (input) => {
+			const i = input as { stillWanted?: (pk: string) => Promise<boolean> };
+			// Simulate another admin's commit landing during catch-up.
+			h.members = [ALICE];
+			const wanted = await i.stillWanted?.(ALICE);
+			h.members = [];
+			return wanted === false
+				? { group: { id: GROUP }, failures: [], skipped: [ALICE] }
+				: { group: { id: GROUP }, failures: [], skipped: undefined };
+		};
+
+		const approved = await autoApprove.autoApproveJoinRequests(COORD);
+
+		expect(approved).toEqual([]);
+		expect(h.accepted).toEqual([{ id: 'nc-2', groupId: GROUP }]);
 	});
 });

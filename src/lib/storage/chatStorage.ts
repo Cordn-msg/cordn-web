@@ -105,6 +105,11 @@ export interface StoredChatGroupSnapshotRecord {
 
 export interface StoredChatGroupData extends StoredChatGroupRecord {
 	stateBytes: Uint8Array;
+	/** One-shot write option (never persisted): the caller adopted a fresh
+	 *  ClientState whose folded cursor is BELOW the stored fetchCursor, and passes
+	 *  fetchCursor paired with this stateBytes. Persist both verbatim instead of
+	 *  max-clamping fetchCursor ahead of the written state. */
+	rebaseStateCursor?: boolean;
 	messages: StoredChatMessage[];
 	syncIssues: StoredChatSyncIssue[];
 	snapshots?: StoredChatGroupStateSnapshot[];
@@ -351,6 +356,7 @@ function cloneKeyPackage(record: StoredChatKeyPackageRecord): StoredChatKeyPacka
 function cloneGroupRecord(group: StoredChatGroupData): StoredChatGroupRecord {
 	const record = { ...group };
 	delete (record as Partial<StoredChatGroupData>).stateBytes;
+	delete (record as Partial<StoredChatGroupData>).rebaseStateCursor;
 	delete (record as Partial<StoredChatGroupData>).messages;
 	delete (record as Partial<StoredChatGroupData>).syncIssues;
 	delete (record as Partial<StoredChatGroupData>).snapshots;
@@ -506,6 +512,7 @@ class MemoryChatStorage implements ChatStorage {
 
 	async putGroup(group: StoredChatGroupData): Promise<void> {
 		const stored = cloneGroup(group);
+		delete stored.rebaseStateCursor;
 		if (stored.snapshots && stored.snapshots.length === 0) {
 			delete stored.snapshots;
 		}
@@ -988,11 +995,16 @@ class IndexedDbChatStorage implements ChatStorage {
 			getExistingGroup.onsuccess = () => {
 				const existing = getExistingGroup.result;
 				const existingFetchCursor = existing?.fetchCursor ?? 0;
+				const rebaseStateCursor = group.rebaseStateCursor === true;
 				const isReactivatedGroup = group.status === 'active' && group.removedAtCursor === undefined;
 				groupStore.put({
 					...cloneGroupRecord(group),
-					lastCursor: Math.max(existing?.lastCursor ?? 0, group.lastCursor),
-					fetchCursor: Math.max(existing?.fetchCursor ?? 0, group.fetchCursor),
+					lastCursor: rebaseStateCursor
+						? group.lastCursor
+						: Math.max(existing?.lastCursor ?? 0, group.lastCursor),
+					fetchCursor: rebaseStateCursor
+						? group.fetchCursor
+						: Math.max(existing?.fetchCursor ?? 0, group.fetchCursor),
 					status: existing?.status === 'removed' && !isReactivatedGroup ? 'removed' : group.status,
 					removedAtCursor: isReactivatedGroup
 						? undefined
@@ -1000,7 +1012,7 @@ class IndexedDbChatStorage implements ChatStorage {
 							? Math.max(existing.removedAtCursor, group.removedAtCursor)
 							: (existing?.removedAtCursor ?? group.removedAtCursor)
 				});
-				if (group.fetchCursor >= existingFetchCursor) {
+				if (rebaseStateCursor || group.fetchCursor >= existingFetchCursor) {
 					stateStore.put({ groupId: group.id, stateBytes: cloneBytes(group.stateBytes) });
 				}
 				if (group.snapshots && group.snapshots.length > 0) {

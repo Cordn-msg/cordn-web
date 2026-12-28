@@ -78,7 +78,8 @@ export interface StoredChatSyncIssue {
 }
 
 export interface StoredChatSystemMessageData {
-	systemKind: 'member-added' | 'member-removed' | 'metadata-changed' | 'commit-lost';
+	systemKind:
+		'member-added' | 'member-removed' | 'member-readded' | 'metadata-changed' | 'commit-lost';
 	target?: string;
 	committer?: string;
 	detail?: string;
@@ -574,6 +575,32 @@ function describeMetadataChanges(
 	return changes;
 }
 
+/**
+ * Proposal-derived membership sets (inline/by-ref proposals resolved by ts-mls).
+ * Removals name the pre-commit leaf index; adds carry the key package identity.
+ * Bystander state-diff and sibling-skip both read these so a one-commit
+ * Remove+Add replace produces `member-readded` (matching Staircase's
+ * SystemMessages.row format), never separate remove/add churn.
+ */
+function proposalMemberTargets(
+	oldState: ClientState,
+	proposals: ProposalWithSender[] | undefined
+): { added: Set<string>; removed: Set<string> } {
+	const added = new Set<string>();
+	const removed = new Set<string>();
+	const oldMembers = listGroupMembers(oldState);
+	for (const { proposal } of proposals ?? []) {
+		if (!isDefaultProposal(proposal)) continue;
+		if (proposal.proposalType === defaultProposalTypes.add) {
+			added.add(normalizePubKey(decodeKeyPackageIdentity(proposal.add.keyPackage)));
+		} else if (proposal.proposalType === defaultProposalTypes.remove) {
+			const member = oldMembers.find((m) => m.leafIndex === proposal.remove.removed);
+			if (member) removed.add(normalizePubKey(member.stablePubkey));
+		}
+	}
+	return { added, removed };
+}
+
 export function createSystemMessagesFromStateChange(input: {
 	cursor: number;
 	createdAt: number;
@@ -582,6 +609,12 @@ export function createSystemMessagesFromStateChange(input: {
 	oldMetadata?: CordnGroupMetadata;
 	newMetadata?: CordnGroupMetadata;
 	committerPubkey?: string;
+	/** Resolved Commit proposals (stream ingest) — identifies self-replaces where
+	 *  the pubkey set is unchanged. */
+	proposals?: ProposalWithSender[];
+	/** Replaced targets the committer knows directly (own outbound Commit, before
+	 *  the self-echo runs ingest). */
+	readdedTargets?: readonly string[];
 }): StoredChatMessage[] {
 	const messages: StoredChatMessage[] = [];
 	const committer = input.committerPubkey ? normalizePubKey(input.committerPubkey) : undefined;
@@ -593,8 +626,21 @@ export function createSystemMessagesFromStateChange(input: {
 	const oldPubkeys = new Set(oldMembers.map((m) => normalizePubKey(m.stablePubkey)));
 	const newPubkeys = new Set(newMembers.map((m) => normalizePubKey(m.stablePubkey)));
 
-	const addedMembers = newMembers.filter((m) => !oldPubkeys.has(normalizePubKey(m.stablePubkey)));
-	const removedMembers = oldMembers.filter((m) => !newPubkeys.has(normalizePubKey(m.stablePubkey)));
+	const proposalTargets = proposalMemberTargets(input.oldState, input.proposals);
+	const readded = new Set<string>();
+	for (const pk of proposalTargets.added) {
+		if (proposalTargets.removed.has(pk)) readded.add(pk);
+	}
+	for (const pk of input.readdedTargets ?? []) readded.add(normalizePubKey(pk));
+
+	const addedMembers = newMembers.filter((m) => {
+		const target = normalizePubKey(m.stablePubkey);
+		return !oldPubkeys.has(target) && !readded.has(target);
+	});
+	const removedMembers = oldMembers.filter((m) => {
+		const target = normalizePubKey(m.stablePubkey);
+		return !newPubkeys.has(target) && !readded.has(target);
+	});
 
 	for (const member of addedMembers) {
 		const target = normalizePubKey(member.stablePubkey);
@@ -609,6 +655,14 @@ export function createSystemMessagesFromStateChange(input: {
 		const target = normalizePubKey(member.stablePubkey);
 		messages.push(
 			buildInboundSystemMessage(input.cursor, input.createdAt, committer, 'member-removed', {
+				target
+			})
+		);
+	}
+
+	for (const target of [...readded].sort()) {
+		messages.push(
+			buildInboundSystemMessage(input.cursor, input.createdAt, committer, 'member-readded', {
 				target
 			})
 		);
@@ -651,7 +705,7 @@ export function createSystemMessagesFromStateChange(input: {
  * `createSystemMessagesFromStateChange`, so presentation stays consistent
  * across the fleet without re-ingesting the Commit.
  */
-function createSystemMessagesFromCommitProposals(input: {
+export function createSystemMessagesFromCommitProposals(input: {
 	cursor: number;
 	createdAt: number;
 	proposals: ProposalWithSender[];
@@ -661,12 +715,20 @@ function createSystemMessagesFromCommitProposals(input: {
 }): StoredChatMessage[] {
 	const messages: StoredChatMessage[] = [];
 	const committer = input.committerPubkey ? normalizePubKey(input.committerPubkey) : undefined;
+	const proposalTargets = proposalMemberTargets(input.oldState, input.proposals);
+	const readded = new Set<string>();
+	for (const pk of proposalTargets.added) {
+		if (proposalTargets.removed.has(pk)) readded.add(pk);
+	}
+	const emittedTargets = new Set<string>();
 
 	for (const { proposal } of input.proposals) {
 		if (!isDefaultProposal(proposal)) continue;
 		switch (proposal.proposalType) {
 			case defaultProposalTypes.add: {
 				const target = normalizePubKey(decodeKeyPackageIdentity(proposal.add.keyPackage));
+				if (readded.has(target) || emittedTargets.has(target)) break;
+				emittedTargets.add(target);
 				messages.push(
 					buildInboundSystemMessage(input.cursor, input.createdAt, committer, 'member-added', {
 						target
@@ -680,6 +742,8 @@ function createSystemMessagesFromCommitProposals(input: {
 				);
 				if (!member) break;
 				const target = normalizePubKey(member.stablePubkey);
+				if (readded.has(target) || emittedTargets.has(target)) break;
+				emittedTargets.add(target);
 				messages.push(
 					buildInboundSystemMessage(input.cursor, input.createdAt, committer, 'member-removed', {
 						target
@@ -701,6 +765,14 @@ function createSystemMessagesFromCommitProposals(input: {
 				break;
 			}
 		}
+	}
+
+	for (const target of [...readded].sort()) {
+		messages.push(
+			buildInboundSystemMessage(input.cursor, input.createdAt, committer, 'member-readded', {
+				target
+			})
+		);
 	}
 
 	return messages;
@@ -1400,12 +1472,20 @@ export async function ingestChatGroupMessages(params: {
 			// The epoch we leave is one a lagging sender may still seal under.
 			group.formerPayloadKeys = await noteFormerPayloadKey(group.formerPayloadKeys, oldState);
 			const oldMetadata = getCordnGroupMetadataExtension(oldState);
-			group.state = processed.newState;
-			group.metadata = getCordnGroupMetadataExtension(processed.newState);
-			if (isRemovedFromGroupState(processed.newState)) {
+			const selfRemoved = isRemovedFromGroupState(processed.newState);
+			if (selfRemoved) {
+				// ts-mls's selfRemoved state pairs the OLD groupContext/keySchedule with a
+				// tree missing our leaf and groupActiveState 'removedFromGroup'. Keep the
+				// last consistent member state (Staircase's removed-epoch rule) and record
+				// removal on the record's status/cursor instead.
+				group.state = oldState;
+				group.metadata = oldMetadata;
 				group.status = 'removed';
 				group.removedAtCursor = message.cursor;
 				removedLocalMember = true;
+			} else {
+				group.state = processed.newState;
+				group.metadata = getCordnGroupMetadataExtension(processed.newState);
 			}
 			if (isPendingOperationMessage) {
 				appliedPendingCommitMessages.add(message.opaqueMessageBase64);
@@ -1415,10 +1495,11 @@ export async function ingestChatGroupMessages(params: {
 				cursor: message.cursor,
 				createdAt: message.createdAt,
 				oldState,
-				newState: processed.newState,
+				newState: selfRemoved ? oldState : processed.newState,
 				oldMetadata,
-				newMetadata: group.metadata,
-				committerPubkey: commitSenderPubkey
+				newMetadata: selfRemoved ? oldMetadata : group.metadata,
+				committerPubkey: commitSenderPubkey,
+				proposals: commitProposals
 			});
 
 			if (systemMessages.length > 0) {

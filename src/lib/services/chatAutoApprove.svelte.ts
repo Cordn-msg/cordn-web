@@ -10,6 +10,8 @@ import {
 import { getChatStorage } from '$lib/storage/chatStorage';
 import {
 	clearJoinRequestSubmitting,
+	fetchJoinRequestsForAdminGroups,
+	hasJoinRequestBeenAnsweredSince,
 	isJoinRequestSubmitting,
 	listJoinRequests,
 	markJoinRequestAccepted,
@@ -280,6 +282,18 @@ function runCoordinatorPass(coordinatorKey: string): Promise<AutoApprovedJoinReq
 	return pass;
 }
 
+/**
+ * Staircase's collisionWait: linked admin devices share one MLS leaf with no
+ * leader election, so two devices auto-approving at the same moment would
+ * author same-epoch Commits. A random 2–10 s pause before committing lets one
+ * device go first and the other's post-pause catch-up/settled pass see it.
+ */
+async function collisionPause(multiDevice: boolean): Promise<void> {
+	if (!multiDevice) return;
+	const delayMs = 2_000 + Math.floor(Math.random() * 8_000);
+	await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+}
+
 async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinRequest[]> {
 	const approved: AutoApprovedJoinRequest[] = [];
 	if (!browser) return approved;
@@ -316,10 +330,19 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 
 		let remainingEntries = entries;
 		while (remainingEntries.length > 0 && autoAdmitOf(getFolderDoc(), groupId)) {
-			// Re-read the live list every batch: a request the admin dismissed or accepted
-			// during the previous Commit must not be approved by the next one.
-			const pending = new Set(listJoinRequests().map((entry) => entry.id));
-			remainingEntries = remainingEntries.filter((entry) => pending.has(entry.id));
+			// Staircase settled(): pause on linked accounts to avoid same-leaf races,
+			// re-check the synced switch, refresh coordinator requests and re-read
+			// the live list so dismissed/acked requests are never approved here.
+			await collisionPause(isMultiDeviceActive(activePubkey));
+			if (!autoAdmitOf(getFolderDoc(), groupId)) break;
+			await Promise.resolve()
+				.then(() => fetchJoinRequestsForAdminGroups(coordinatorKey, { force: true }))
+				.catch(() => {});
+			if (!autoAdmitOf(getFolderDoc(), groupId)) break;
+			const pending = new Map(listJoinRequests().map((entry) => [entry.id, entry]));
+			remainingEntries = remainingEntries
+				.map((entry) => pending.get(entry.id))
+				.filter((entry): entry is JoinRequestEntry => Boolean(entry));
 			if (remainingEntries.length === 0) break;
 
 			let removed: string[];
@@ -362,18 +385,39 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 			if (repairTargets.length > 0) {
 				for (const target of repairTargets) setJoinRequestSubmitting(target.id);
 				try {
+					const repairInviteTargets = repairTargets.map((target) => ({
+						// Consume the request's named key package (repair uses the shared
+						// last-resort key so linked devices can open the Welcome), falling
+						// back to identity consume if that ref was rotated away.
+						identifier: target.kpRef || normalizePubKey(target.requesterStablePubkey),
+						fallbackIdentifier: normalizePubKey(target.requesterStablePubkey),
+						expectedStablePubkey: normalizePubKey(target.requesterStablePubkey)
+					}));
+					const requesterByIdentifier = new Map(
+						repairInviteTargets.map((t) => [t.identifier, t.expectedStablePubkey])
+					);
+					const requestAtByRequester = new Map(
+						repairTargets.map((t) => [normalizePubKey(t.requesterStablePubkey), t.at])
+					);
 					const result = await inviteChatGroupMembers({
 						groupId,
-						targets: repairTargets.map((target) => ({
-							identifier: normalizePubKey(target.requesterStablePubkey),
-							expectedStablePubkey: normalizePubKey(target.requesterStablePubkey)
-						})),
+						targets: repairInviteTargets,
 						replaceExisting: true,
-						skipGreeting: true
+						skipGreeting: true,
+						// Staircase letInSince re-checked after pre-commit catch-up: skip a
+						// target another admin/device already let in since the request.
+						stillWanted: async (targetStablePubkey) => {
+							const at = requestAtByRequester.get(targetStablePubkey);
+							if (at === undefined) return true;
+							return !(await hasJoinRequestBeenAnsweredSince(groupId, targetStablePubkey, at));
+						}
 					});
 					const failed = new Set(
-						result.failures.map((failure) => normalizePubKey(failure.identifier))
+						result.failures.map((failure) =>
+							normalizePubKey(requesterByIdentifier.get(failure.identifier) ?? failure.identifier)
+						)
 					);
+					const skipped = new Set((result.skipped ?? []).map(normalizePubKey));
 					for (const target of repairTargets) {
 						const requester = normalizePubKey(target.requesterStablePubkey);
 						if (failed.has(requester)) {
@@ -381,11 +425,15 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 							continue;
 						}
 						markJoinRequestAccepted(target.id, groupId);
-						approved.push({ groupId, requester, repair: true });
-						repairedByGroup[groupId] = {
-							...(repairedByGroup[groupId] ?? {}),
-							[requester]: Date.now()
-						};
+						// Already let in by someone else: retire without re-publishing or
+						// counting against this device's own repair window.
+						if (!skipped.has(requester)) {
+							approved.push({ groupId, requester, repair: true });
+							repairedByGroup[groupId] = {
+								...(repairedByGroup[groupId] ?? {}),
+								[requester]: Date.now()
+							};
+						}
 						// Duplicate pending requests from the same person are settled too.
 						for (const duplicate of memberEntries) {
 							if (
@@ -452,18 +500,41 @@ async function runAutoApprove(coordinatorKey: string): Promise<AutoApprovedJoinR
 			// a manual accept cannot race this Commit into a remove-then-re-add.
 			for (const target of targets) setJoinRequestSubmitting(target.id);
 			try {
+				const entryById = new Map(remainingEntries.map((entry) => [entry.id, entry]));
+				const newcomerInviteTargets = targets.map((target) => ({
+					// Consume the key package the request names (falling back to identity
+					// consume if rotated away), same as manual acceptJoinRequest.
+					identifier: entryById.get(target.id)?.kpRef || target.requester,
+					fallbackIdentifier: target.requester,
+					expectedStablePubkey: target.requester
+				}));
+				const requesterByIdentifier = new Map(
+					newcomerInviteTargets.map((t) => [t.identifier, t.expectedStablePubkey])
+				);
 				const result = await inviteChatGroupMembers({
 					groupId,
-					targets: targets.map((target) => ({
-						identifier: target.requester,
-						expectedStablePubkey: target.requester
-					}))
+					targets: newcomerInviteTargets,
+					stillWanted: async (target) => {
+						if (memberPubkeys(groupId).some((pk) => normalizePubKey(pk) === target)) return false;
+						const candidate = targets.find((t) => t.requester === target);
+						if (!candidate) return true;
+						return !(await hasJoinRequestBeenAnsweredSince(groupId, target, candidate.at));
+					}
 				});
 				const failed = new Set(
-					result.failures.map((failure) => normalizePubKey(failure.identifier))
+					result.failures.map((failure) =>
+						normalizePubKey(requesterByIdentifier.get(failure.identifier) ?? failure.identifier)
+					)
 				);
+				const skipped = new Set((result.skipped ?? []).map(normalizePubKey));
 				const nowMembers = new Set(memberPubkeys(groupId).map(normalizePubKey));
 				for (const target of targets) {
+					if (skipped.has(target.requester) && !failed.has(target.requester)) {
+						// Already let in by someone else: close the request without spending
+						// hourly cap or sending a second approval notice.
+						markJoinRequestAccepted(target.id, groupId);
+						continue;
+					}
 					// A failure means "not added by this Commit": either they are already a
 					// member (nothing to do, mark the request handled) or the attempt is
 					// counted and retried on the next pass.

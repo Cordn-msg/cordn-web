@@ -167,6 +167,9 @@ function getSystemMessagePreviewText(content: string): string {
 	if (data.systemKind === 'member-removed') {
 		return `${committer} removed ${nameToken(data.target)} from the group`;
 	}
+	if (data.systemKind === 'member-readded') {
+		return `${committer} re-added ${nameToken(data.target)} to the group`;
+	}
 	if (data.systemKind === 'metadata-changed') {
 		return `${committer} changed ${data.detail ?? 'group settings'}`;
 	}

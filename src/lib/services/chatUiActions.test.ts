@@ -4,6 +4,7 @@ const {
 	acceptChatWelcome,
 	ensureLastResortPublished,
 	fetchCoordinatorAvailableKeyPackages,
+	getChatKeyPackage,
 	goto,
 	promptForeignLastResort,
 	repairChatGroup,
@@ -15,6 +16,7 @@ const {
 	acceptChatWelcome: vi.fn(),
 	ensureLastResortPublished: vi.fn(),
 	fetchCoordinatorAvailableKeyPackages: vi.fn(),
+	getChatKeyPackage: vi.fn(),
 	goto: vi.fn(),
 	promptForeignLastResort: vi.fn(),
 	repairChatGroup: vi.fn(),
@@ -84,7 +86,8 @@ vi.mock('$lib/services/multiDevice.svelte', () => ({
 	isMultiDeviceActive: () => false
 }));
 vi.mock('$lib/services/chatKeyPackages.svelte', () => ({
-	ensureLastResortPublished
+	ensureLastResortPublished,
+	getChatKeyPackage
 }));
 vi.mock('$lib/services/lastResortConflict.svelte', () => ({ promptForeignLastResort }));
 vi.mock('$lib/services/chatCoordinators.svelte', () => ({
@@ -220,6 +223,9 @@ describe('repairChatGroupAction', () => {
 describe('autoAcceptJoinRequestWelcomesAction', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		getChatKeyPackage.mockImplementation((ref: string) =>
+			ref === 'shared-kp' ? { keyPackageRef: ref, privateKeyPackageBase64: 'AA==' } : undefined
+		);
 		joinedGroupsForTest = [];
 		acceptChatWelcome.mockResolvedValue({ id: 'requested-gid' });
 		sentJoinRequestsStore.entries = [{ gid: 'requested-gid', coordinatorKey: COORDINATOR, at: 1 }];
@@ -253,6 +259,24 @@ describe('autoAcceptJoinRequestWelcomesAction', () => {
 	test('accepts nothing while no request is pending', async () => {
 		sentJoinRequestsStore.entries = [];
 		welcomesForTest = [welcome('answers-request', 'requested-gid')];
+
+		await autoAcceptJoinRequestWelcomesAction();
+
+		expect(acceptChatWelcome).not.toHaveBeenCalled();
+	});
+
+	test('leaves a Welcome unaccepted when this device does not hold its key package', async () => {
+		getChatKeyPackage.mockReturnValue(undefined);
+		welcomesForTest = [welcome('repair-welcome', 'requested-gid')];
+
+		await autoAcceptJoinRequestWelcomesAction();
+
+		expect(acceptChatWelcome).not.toHaveBeenCalled();
+	});
+
+	test('leaves a Welcome unaccepted when the local record lacks private key material', async () => {
+		getChatKeyPackage.mockReturnValue({ keyPackageRef: 'shared-kp' });
+		welcomesForTest = [welcome('repair-welcome', 'requested-gid')];
 
 		await autoAcceptJoinRequestWelcomesAction();
 

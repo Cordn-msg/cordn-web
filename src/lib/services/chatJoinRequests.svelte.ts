@@ -8,10 +8,14 @@ import type {
 } from '$lib/contracts';
 import {
 	ensureGroupsLoaded,
-	inviteChatGroupMember,
+	inviteChatGroupMembers,
 	listChatGroupMembers,
+	listChatGroupMessages,
 	listChatGroups
 } from '$lib/services/chatGroups.svelte';
+import { getChatStorage } from '$lib/storage/chatStorage';
+import { SYSTEM_MESSAGE_KIND } from '$lib/chat/kinds';
+import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
 import { isGroupAdmin } from '$lib/services/chatAdminPolicy';
 import {
 	assertCoordinatorOperationActive,
@@ -185,6 +189,25 @@ async function fetchAndMergeCoordinatorJoinRequests(
 	options: { signal?: AbortSignal; force?: boolean }
 ): Promise<void> {
 	if (!options.force) throwIfCoordinatorInReadBackoff(coordinatorKey);
+	// Staircase's resolveLetIn: retire pending requests the group's own timeline
+	// already answers BEFORE reading the coordinator, so their consumed acks ride
+	// out on THIS fetch — even on an admin device with auto-approve turned off.
+	const targetGroupIds = new Set(groups.map((group) => group.gid));
+	const normalizedCoord = normalizePubKey(coordinatorKey);
+	const unresolved = chatJoinRequestsStore.entries.filter(
+		(entry) =>
+			entry.status === 'pending' &&
+			normalizePubKey(entry.coordinatorKey) === normalizedCoord &&
+			targetGroupIds.has(entry.groupId) &&
+			!isJoinRequestSubmitting(entry.id)
+	);
+	for (const entry of unresolved) {
+		if (
+			await hasJoinRequestBeenAnsweredSince(entry.groupId, entry.requesterStablePubkey, entry.at)
+		) {
+			markJoinRequestAccepted(entry.id, entry.groupId);
+		}
+	}
 	// Consumed acknowledgements are idempotent; failed reads retain local rows.
 	const consumed = chatJoinRequestsStore.entries
 		.filter(
@@ -323,6 +346,45 @@ export async function storeJoinRequest(
 	);
 }
 
+/**
+ * Staircase's letInSince: does the timeline already hold a member-added or
+ * member-readded row for this target at/after the request's coordinator `at`?
+ * Timeline evidence, NOT "is in the tree now" — a replaced leaf keeps the same
+ * pubkey in the tree, so membership alone cannot tell an answered repair from
+ * an old leaf.
+ */
+export async function hasJoinRequestBeenAnsweredSince(
+	groupId: string,
+	requesterStablePubkey: string,
+	at: number
+): Promise<boolean> {
+	const target = normalizePubKey(requesterStablePubkey);
+	if (!target) return false;
+	const matches = (message: StoredChatMessage): boolean => {
+		if (message.kind !== SYSTEM_MESSAGE_KIND || message.createdAt < at) return false;
+		try {
+			const data = JSON.parse(message.content) as { systemKind?: string; target?: string };
+			return (
+				(data.systemKind === 'member-added' || data.systemKind === 'member-readded') &&
+				Boolean(data.target) &&
+				normalizePubKey(data.target as string) === target
+			);
+		} catch {
+			return false;
+		}
+	};
+	// Window first: covers commits whose storage write is still in flight.
+	if (listChatGroupMessages(groupId).some(matches)) return true;
+	try {
+		const storage = await getChatStorage();
+		const rows = await storage.getGroupMessagesByKinds(groupId, [SYSTEM_MESSAGE_KIND]);
+		return rows.some(matches);
+	} catch {
+		// Storage unreadable: fall back to what the window showed (false).
+		return false;
+	}
+}
+
 export async function acceptJoinRequest(entry: JoinRequestEntry): Promise<string | undefined> {
 	requireActiveAccount('You must be logged in to accept join requests');
 
@@ -331,30 +393,57 @@ export async function acceptJoinRequest(entry: JoinRequestEntry): Promise<string
 	try {
 		// A requester who is already a member is asking for a repair (their copy
 		// of the group stopped working). Replace their place in ONE Commit
-		// (Remove + Add), so the group is never left without them and a failed
-		// add cannot strand them as removed.
+		// (Remove + Add) using the exact key package their request named — repair
+		// requests name the shared last-resort key, so every linked device
+		// holding it can open the Welcome. Only fall back to identity consume
+		// if that ref is no longer served (rotated away). stillWanted is checked
+		// again after pre-commit catch-up under the group lock so an admin that
+		// already answered since `entry.at` never replaces them a second time.
 		const requesterPubkey = normalizePubKey(entry.requesterStablePubkey);
 		const isExistingMember = listChatGroupMembers(entry.groupId).some(
 			(member) => normalizePubKey(member.stablePubkey) === requesterPubkey
 		);
 
-		// Consume by the requester's identity, not the stored kp_ref: a last-resort
-		// ref can be evicted if the requester rotates/publishes from another device
-		// (coordinator quota = 1 last-resort per identity), which would make a
-		// by-ref consume return null. By-identity resolves to their currently-
-		// published key package, so acceptance survives a rotation. kpRef stays on
-		// the entry for display only.
-		const group = await inviteChatGroupMember({
+		const result = await inviteChatGroupMembers({
 			groupId: entry.groupId,
-			identifier: requesterPubkey,
-			expectedStablePubkey: requesterPubkey,
+			targets: [
+				{
+					identifier: entry.kpRef || requesterPubkey,
+					fallbackIdentifier: requesterPubkey,
+					expectedStablePubkey: requesterPubkey
+				}
+			],
 			replaceExisting: isExistingMember,
-			// A re-added member is not a newcomer: never greeted.
-			skipGreeting: isExistingMember
+			skipGreeting: isExistingMember,
+			stillWanted: async (target) => {
+				if (await hasJoinRequestBeenAnsweredSince(entry.groupId, target, entry.at)) {
+					return false;
+				}
+				// Staircase's !repair && memberNow: a newcomer added by another admin
+				// during catch-up is already in — retire instead of failing on them.
+				if (
+					!isExistingMember &&
+					listChatGroupMembers(entry.groupId).some(
+						(member) => normalizePubKey(member.stablePubkey) === target
+					)
+				) {
+					return false;
+				}
+				return true;
+			}
 		});
 
-		markJoinRequestAccepted(entry.id, group.id);
-		return group.id;
+		if ((result.skipped ?? []).some((pk) => normalizePubKey(pk) === requesterPubkey)) {
+			// Already let in by someone else since this request arrived: retire and
+			// ack the request with zero extra commits (no duplicate notification).
+			markJoinRequestAccepted(entry.id, entry.groupId);
+			return entry.groupId;
+		}
+		if (result.failures.length > 0) {
+			throw new Error(result.failures[0].error);
+		}
+		markJoinRequestAccepted(entry.id, result.group.id);
+		return result.group.id;
 	} finally {
 		clearJoinRequestSubmitting(entry.id);
 	}

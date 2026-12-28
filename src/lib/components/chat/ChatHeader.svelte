@@ -242,7 +242,10 @@
 
 	{#if isRemoved}
 		<p class="px-4 pb-3 text-sm text-muted-foreground md:px-6">
-			This group is inactive for your account. Live watching and sending are disabled.
+			This group is inactive on this device. Live watching and sending are disabled.
+			{#if groupId}
+				· <a class="underline underline-offset-2" href={infoHref}>Recover in group details</a>
+			{/if}
 		</p>
 	{:else if isPoisoned}
 		<p class="px-4 pb-3 text-sm text-destructive md:px-6">
