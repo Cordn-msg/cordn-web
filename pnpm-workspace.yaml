@@ -16,5 +16,5 @@ overrides:
   'nanoid@>=4.0.0 <5.1.16': '>=5.1.16'
   'devalue@<5.9.1': '>=5.9.2 <6'
 patchedDependencies:
-  ts-mls@2.0.0-rc.13: patches/ts-mls@2.0.0-rc.13.patch
   capacitor-plugin-nostr-signer@0.2.0: patches/capacitor-plugin-nostr-signer@0.2.0.patch
+  ts-mls@2.0.0-rc.15: patches/ts-mls@2.0.0-rc.15.patch

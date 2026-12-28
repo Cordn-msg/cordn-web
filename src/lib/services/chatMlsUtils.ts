@@ -29,13 +29,15 @@ import {
 	type PrivateKeyPackage,
 	type Welcome,
 	type NodeLeaf,
-	type CredentialBasic
+	type CredentialBasic,
+	type Capabilities,
+	type LeafNodeExtension
 } from 'ts-mls';
 import { verifyEvent, type NostrEvent } from 'nostr-tools';
 import { ed25519 } from '@noble/curves/ed25519.js';
 
 const CORDN_GROUP_METADATA_EXTENSION_TYPE = 0xc04d;
-const APP_DATA_DICTIONARY_EXTENSION_TYPE = 0x0006;
+export const APP_DATA_DICTIONARY_EXTENSION_TYPE = 0x0006;
 const LAST_RESORT_KEY_PACKAGE_COMPONENT_ID = 0x0004;
 export const CLI_CIPHERSUITE = 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519';
 
@@ -89,7 +91,7 @@ function encodeUint16(value: number): Uint8Array {
 	return Uint8Array.from([(value >> 8) & 0xff, value & 0xff]);
 }
 
-function encodeVarBytes(bytes: Uint8Array): Uint8Array {
+export function encodeVarBytes(bytes: Uint8Array): Uint8Array {
 	if (bytes.length < 64) {
 		return Uint8Array.from([bytes.length, ...bytes]);
 	}
@@ -118,7 +120,7 @@ function decodeUint16(bytes: Uint8Array, offset: number): number {
 	return (bytes[offset] << 8) | bytes[offset + 1];
 }
 
-function decodeVarBytes(bytes: Uint8Array, offset: number): [Uint8Array, number] {
+export function decodeVarBytes(bytes: Uint8Array, offset: number): [Uint8Array, number] {
 	if (offset >= bytes.length) {
 		throw new Error('Unexpected end of app data dictionary');
 	}
@@ -204,6 +206,58 @@ export function createCordnMetadataCapabilities() {
 		capabilities.extensions = [...capabilities.extensions, APP_DATA_DICTIONARY_EXTENSION_TYPE];
 	}
 	return capabilities;
+}
+
+/** Decode a leaf `0x0006` dictionary strictly (sorted, unique, no trailing bytes). */
+export function decodeAppDataDictionary(extensionData: Uint8Array): Map<number, Uint8Array> | null {
+	try {
+		const [dictionaryData, dictionaryEnd] = decodeVarBytes(extensionData, 0);
+		if (dictionaryEnd !== extensionData.length) return null;
+		const entries = new Map<number, Uint8Array>();
+		let offset = 0;
+		let previousId = -1;
+		while (offset < dictionaryData.length) {
+			const componentId = decodeUint16(dictionaryData, offset);
+			if (componentId <= previousId) return null;
+			const [componentData, nextOffset] = decodeVarBytes(dictionaryData, offset + 2);
+			entries.set(componentId, componentData);
+			previousId = componentId;
+			offset = nextOffset;
+		}
+		return entries;
+	} catch {
+		return null;
+	}
+}
+
+export function encodeAppDataDictionaryExtension(
+	entries: Map<number, Uint8Array>
+): LeafNodeExtension {
+	const sortedIds = [...entries.keys()].sort((a, b) => a - b);
+	const parts: Uint8Array[] = [];
+	for (const id of sortedIds) {
+		const value = entries.get(id)!;
+		parts.push(encodeUint16(id), encodeVarBytes(value));
+	}
+	const size = parts.reduce((total, part) => total + part.length, 0);
+	const body = new Uint8Array(size);
+	let offset = 0;
+	for (const part of parts) {
+		body.set(part, offset);
+		offset += part.length;
+	}
+	return makeCustomExtension({
+		extensionType: APP_DATA_DICTIONARY_EXTENSION_TYPE,
+		extensionData: encodeVarBytes(body)
+	}) as LeafNodeExtension;
+}
+
+export function ensureAppDataDictionaryCapability(capabilities: Capabilities): Capabilities {
+	if (capabilities.extensions.includes(APP_DATA_DICTIONARY_EXTENSION_TYPE)) return capabilities;
+	return {
+		...capabilities,
+		extensions: [...capabilities.extensions, APP_DATA_DICTIONARY_EXTENSION_TYPE]
+	};
 }
 
 export function ensureLastResortKeyPackageExtension(extensions: CustomExtension[] = []) {
@@ -456,6 +510,7 @@ export async function previewGroupMetadataFromWelcome(params: {
 export async function addMembersToGroup(params: {
 	state: ClientState;
 	memberKeyPackages: KeyPackage[];
+	leafNodePatch?: LeafNodeProofPatch;
 }): Promise<{
 	newState: ClientState;
 	welcome: Welcome;
@@ -475,7 +530,8 @@ export async function addMembersToGroup(params: {
 			add: {
 				keyPackage
 			}
-		}))
+		})),
+		leafNodePatch: params.leafNodePatch
 	});
 
 	if (!result.welcome) {
@@ -501,6 +557,7 @@ export async function replaceMembersInGroup(params: {
 	state: ClientState;
 	removedLeafIndices: number[];
 	memberKeyPackages: KeyPackage[];
+	leafNodePatch?: LeafNodeProofPatch;
 }): Promise<{
 	newState: ClientState;
 	welcome: Welcome;
@@ -521,7 +578,8 @@ export async function replaceMembersInGroup(params: {
 				proposalType: defaultProposalTypes.add,
 				add: { keyPackage }
 			}))
-		]
+		],
+		leafNodePatch: params.leafNodePatch
 	});
 
 	if (!result.welcome) {
@@ -576,6 +634,7 @@ export class SelfRemovalNotSupportedError extends Error {
 export async function removeMemberFromGroup(params: {
 	state: ClientState;
 	removedLeafIndex: number;
+	leafNodePatch?: LeafNodeProofPatch;
 }): Promise<{
 	newState: ClientState;
 	commitMessageBase64: string;
@@ -592,7 +651,8 @@ export async function removeMemberFromGroup(params: {
 					removed: params.removedLeafIndex
 				}
 			}
-		]
+		],
+		leafNodePatch: params.leafNodePatch
 	});
 
 	return {
@@ -610,7 +670,15 @@ export async function removeMemberFromGroup(params: {
  * fast-forward from the republished group document, which a same-epoch
  * document cannot offer (§8 forward-only).
  */
-export async function createSelfUpdateCommit(params: { state: ClientState }): Promise<{
+export type LeafNodeProofPatch = {
+	extensions: LeafNodeExtension[];
+	capabilities: Capabilities;
+};
+
+export async function createSelfUpdateCommit(params: {
+	state: ClientState;
+	leafNodePatch?: LeafNodeProofPatch;
+}): Promise<{
 	newState: ClientState;
 	commitMessageBase64: string;
 }> {
@@ -618,7 +686,8 @@ export async function createSelfUpdateCommit(params: { state: ClientState }): Pr
 	const result = await createCommit({
 		context: { cipherSuite, authService: unsafeTestingAuthenticationService },
 		state: params.state,
-		ratchetTreeExtension: true
+		ratchetTreeExtension: true,
+		leafNodePatch: params.leafNodePatch
 	});
 
 	return {
@@ -630,6 +699,7 @@ export async function createSelfUpdateCommit(params: { state: ClientState }): Pr
 export async function updateGroupMetadataExtension(params: {
 	state: ClientState;
 	metadata: CordnGroupMetadata;
+	leafNodePatch?: LeafNodeProofPatch;
 }): Promise<{
 	newState: ClientState;
 	commitMessageBase64: string;
@@ -652,7 +722,8 @@ export async function updateGroupMetadataExtension(params: {
 					extensions
 				}
 			}
-		]
+		],
+		leafNodePatch: params.leafNodePatch
 	});
 
 	return {

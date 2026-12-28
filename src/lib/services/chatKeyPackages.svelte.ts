@@ -3,13 +3,15 @@ import {
 	bytesToBase64,
 	encode,
 	generateKeyPackage,
+	generateKeyPackageWithKey,
 	keyPackageEncoder,
 	keyPackageDecoder,
 	makeKeyPackageRef,
 	privateKeyPackageDecoder,
 	privateKeyPackageEncoder,
 	type KeyPackage,
-	type PrivateKeyPackage
+	type PrivateKeyPackage,
+	type LeafNodeExtension
 } from 'ts-mls';
 import {
 	CLI_CIPHERSUITE,
@@ -39,7 +41,13 @@ import {
 	getChatStorage,
 	type StoredChatKeyPackageRecord as StoredBinaryChatKeyPackageRecord
 } from '$lib/storage/chatStorage';
-import { normalizePubKey } from '$lib/utils';
+import { errorMessage, normalizePubKey } from '$lib/utils';
+import {
+	buildProofLeafExtensions,
+	cacheOwnProof,
+	getCachedOwnProof,
+	requestAccountIdentityProof
+} from '$lib/services/chatAccountIdentityProof';
 import { bytesToHex } from 'applesauce-core/helpers';
 import { queryClient } from '$lib/query-client';
 import { chatQueryKeys } from '$lib/queries/chatQueryKeys';
@@ -349,20 +357,52 @@ export async function createChatKeyPackage(input?: {
 	keyPackage: KeyPackage;
 	privateKeyPackage: PrivateKeyPackage;
 }> {
-	const ownerPubkey = getActivePubkey();
+	const account = requireActiveAccount('You must be logged in to create a key package');
+	const ownerPubkey = normalizePubKey(account.pubkey);
 	const cipherSuite = await getCipherSuite();
 	const nowSeconds = Math.floor(Date.now() / 1000);
-	const generated = await generateKeyPackage({
-		credential: createCredential(ownerPubkey),
-		cipherSuite,
-		capabilities: createCordnMetadataCapabilities(),
-		extensions: input?.isLastResort ? ensureLastResortKeyPackageExtension([]) : undefined,
-		lifetime: {
-			notBefore: BigInt(nowSeconds) - KEY_PACKAGE_NOT_BEFORE_SLACK_SECONDS,
-			// ~100-year notAfter: effectively disables MLS-level key package expiry
-			notAfter: BigInt(nowSeconds + 3153600000)
-		}
-	});
+	const lifetime = {
+		notBefore: BigInt(nowSeconds) - KEY_PACKAGE_NOT_BEFORE_SLACK_SECONDS,
+		// ~100-year notAfter: effectively disables MLS-level key package expiry
+		notAfter: BigInt(nowSeconds + 3153600000)
+	};
+	const outerExtensions = input?.isLastResort ? ensureLastResortKeyPackageExtension([]) : undefined;
+	const capabilities = createCordnMetadataCapabilities();
+
+	// Sign a kind-450 proof over a fresh leaf key before minting. A declined or
+	// failing external signer never blocks key-package creation.
+	let leafNodeExtensions: LeafNodeExtension[] | undefined;
+	let signatureKeyPair: Awaited<ReturnType<typeof cipherSuite.signature.keygen>> | undefined;
+	try {
+		const keyPair = await cipherSuite.signature.keygen();
+		const cached = getCachedOwnProof(ownerPubkey, keyPair.publicKey);
+		const proof =
+			cached ?? (await requestAccountIdentityProof(account.signer, ownerPubkey, keyPair.publicKey));
+		if (!cached) cacheOwnProof(ownerPubkey, keyPair.publicKey, proof);
+		leafNodeExtensions = buildProofLeafExtensions(proof, []);
+		signatureKeyPair = keyPair;
+	} catch (error) {
+		console.warn('Account identity proof skipped for key package:', errorMessage(error));
+	}
+
+	const generated =
+		leafNodeExtensions && signatureKeyPair
+			? await generateKeyPackageWithKey({
+					credential: createCredential(ownerPubkey),
+					cipherSuite,
+					capabilities,
+					lifetime,
+					extensions: outerExtensions,
+					leafNodeExtensions,
+					signatureKeyPair
+				})
+			: await generateKeyPackage({
+					credential: createCredential(ownerPubkey),
+					cipherSuite,
+					capabilities,
+					extensions: outerExtensions,
+					lifetime
+				});
 	const isLastResort = isLastResortKeyPackage(generated.publicPackage);
 
 	const keyPackageRef = bytesToHex(

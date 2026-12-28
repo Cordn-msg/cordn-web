@@ -69,16 +69,26 @@
 	import EyeOff from '@lucide/svelte/icons/eye-off';
 	import Crown from '@lucide/svelte/icons/crown';
 	import Shield from '@lucide/svelte/icons/shield';
+	import KeyRound from '@lucide/svelte/icons/key-round';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
 	import UserRoundX from '@lucide/svelte/icons/user-round-x';
 	import { resolveGroupLocator } from '$lib/utils/groupShareLink';
 	import { groupRouteId } from '$lib/services/chatGroupLinks.svelte';
+	import { getConfirmedAccountPubkeys } from '$lib/services/chatAccountIdentityProof';
 
 	let { params } = $props();
 
 	const gid = $derived(resolveGroupLocator(params.id, page.url.searchParams).gid);
 	const group = $derived.by(() => (gid ? getChatGroup(gid) : undefined) ?? listChatGroups()[0]);
 	const members = $derived.by(() => (group ? listChatGroupMembers(group.id) : []));
+	const confirmedPubkeys = $derived.by(() => {
+		if (!group) return new Set<string>();
+		try {
+			return getConfirmedAccountPubkeys(decodeStoredGroupState(group));
+		} catch {
+			return new Set<string>();
+		}
+	});
 	const canManageMembers = $derived.by(() => {
 		if (!$activeAccount || !group) return false;
 		return isGroupAdmin({ metadata: group.metadata, stablePubkey: $activeAccount.pubkey });
@@ -932,8 +942,16 @@
 								>
 									<div class="min-w-0 flex-1">
 										<div class="flex flex-wrap items-center gap-2">
-											<div class="min-w-0 flex-1">
+											<div class="flex min-w-0 flex-1 items-center gap-1.5">
 												<ProfileCard pubkey={member.stablePubkey} />
+												{#if confirmedPubkeys.has(member.stablePubkey)}
+													<span title="Account key confirmed on this MLS leaf">
+														<KeyRound
+															class="size-3.5 shrink-0 text-muted-foreground"
+															aria-label="Account key confirmed on this MLS leaf"
+														/>
+													</span>
+												{/if}
 											</div>
 											{#if member.isAdmin}
 												<span

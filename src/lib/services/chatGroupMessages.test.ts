@@ -1,4 +1,5 @@
 import { describe, expect, test, vi, beforeEach } from 'vitest';
+import { getEventHash } from 'nostr-tools';
 import type { CordnGroupMetadata } from '$lib/services/chatMlsUtils';
 import { decryptGroupPayloadBase64 } from '$lib/services/chatGroupPayloadCrypto';
 
@@ -68,6 +69,7 @@ vi.mock('$lib/services/multiDevice.svelte', async (importOriginal) => {
 
 import {
 	ingestChatGroupMessages,
+	probeSealedMessage,
 	nextUnopenedCursor,
 	unrecoveredDropHorizon,
 	type GroupMessageIngestionTarget
@@ -103,7 +105,10 @@ describe('ingestChatGroupMessages()', () => {
 	beforeEach(() => {
 		processMessageMock.mockReset();
 		mlsMessageDecoderMock.mockReset();
-		mlsMessageDecoderMock.mockReturnValue([{ wireformat: 2 }, 1]);
+		mlsMessageDecoderMock.mockReturnValue([
+			{ wireformat: 2, privateMessage: { epoch: 0n, contentType: 1 } },
+			1
+		]);
 		decodeKeyPackageIdentityMock.mockReset();
 		getCordnGroupMetadataFromExtensionsMock.mockReset();
 		vi.mocked(decryptGroupPayloadBase64).mockReset();
@@ -752,5 +757,196 @@ describe('healed floor (resolved unopenable evidence)', () => {
 
 		expect(group.staleMark).toEqual({ cursor: 106, unopenableCount: 1 });
 		expect(group.fetchCursor).toBeLessThan(106);
+	});
+});
+
+describe('leaf-bound sender verification', () => {
+	const ALICE = '11'.repeat(32);
+	const BOB = '22'.repeat(32);
+	const CAROL = '33'.repeat(32);
+	const enc = new TextEncoder();
+
+	const ratchetTree = [
+		{ nodeType: 1, leaf: { credential: { credentialType: 1, identity: enc.encode(ALICE) } } },
+		undefined,
+		{ nodeType: 1, leaf: { credential: { credentialType: 1, identity: enc.encode(BOB) } } },
+		undefined,
+		{ nodeType: 1, leaf: { credential: { credentialType: 1, identity: enc.encode(CAROL) } } }
+	];
+
+	function envelopeBytes(pubkey: string, content = 'hi', overrides: Record<string, unknown> = {}) {
+		const base = { pubkey, created_at: 1700000000, kind: 9, tags: [], content };
+		const id = 'id' in overrides ? (overrides.id as string) : getEventHash(base);
+		const { id: _omitId, sig, ...rest } = overrides;
+		return enc.encode(
+			JSON.stringify({ ...base, id, ...rest, ...(sig !== undefined ? { sig } : {}) })
+		);
+	}
+
+	function nextState(epoch = 0n, extra: Record<string, unknown> = {}) {
+		return {
+			groupContext: { epoch },
+			ratchetTree,
+			historicalReceiverData: new Map(),
+			...extra
+		};
+	}
+
+	function makeGroup(epoch = 0n, stateExtra: Record<string, unknown> = {}) {
+		return {
+			state: nextState(epoch, stateExtra) as never,
+			metadata: { name: 'demo' },
+			lastCursor: 0,
+			fetchCursor: 0,
+			messages: [] as GroupMessageIngestionTarget['messages'],
+			syncIssues: [] as GroupMessageIngestionTarget['syncIssues'],
+			status: 'active' as const
+		} as unknown as GroupMessageIngestionTarget & { staleMark?: unknown; status: string };
+	}
+
+	function queueAppMessage(messageBytes: Uint8Array, aad: Uint8Array, senderLeafIndex: number) {
+		processMessageMock.mockResolvedValueOnce({
+			kind: 'applicationMessage',
+			message: messageBytes,
+			newState: nextState(),
+			aad,
+			senderLeafIndex
+		} as never);
+	}
+
+	beforeEach(() => {
+		processMessageMock.mockReset();
+		mlsMessageDecoderMock.mockReset();
+		mlsMessageDecoderMock.mockReturnValue([
+			{ wireformat: 2, privateMessage: { epoch: 0n, contentType: 1 } },
+			1
+		]);
+		vi.mocked(decryptGroupPayloadBase64).mockReset();
+		vi.mocked(decryptGroupPayloadBase64).mockImplementation(async ({ encryptedBase64 }) => ({
+			opaqueMessageBase64: encryptedBase64
+		}));
+	});
+
+	test('stores a message only when leaf credential, AAD and envelope pubkey all match', async () => {
+		const group = makeGroup();
+		queueAppMessage(envelopeBytes(BOB, 'genuine'), enc.encode(BOB), 1);
+
+		const result = await ingestChatGroupMessages({
+			group,
+			localStablePubkey: ALICE,
+			messages: [{ cursor: 1, createdAt: 10, opaqueMessageBase64: 'msg-1' }]
+		});
+
+		expect(result.received).toHaveLength(1);
+		expect(group.messages[0]?.sender).toBe(BOB);
+		expect(group.messages[0]?.content).toBe('genuine');
+		expect(group.syncIssues).toHaveLength(0);
+	});
+
+	test('drops a validly signed MLS message carrying another account in AAD and event.pubkey, without wedging sync', async () => {
+		const group = makeGroup();
+		// Carol's leaf (2) signs the MLS frame, but claims Bob in both AAD and event.
+		queueAppMessage(envelopeBytes(BOB, 'forged'), enc.encode(BOB), 2);
+		queueAppMessage(envelopeBytes(CAROL, 'genuine after forge'), enc.encode(CAROL), 2);
+
+		const result = await ingestChatGroupMessages({
+			group,
+			localStablePubkey: ALICE,
+			messages: [
+				{ cursor: 1, createdAt: 10, opaqueMessageBase64: 'forged' },
+				{ cursor: 2, createdAt: 11, opaqueMessageBase64: 'genuine' }
+			]
+		});
+
+		expect(result.poisoned).toBe(false);
+		expect(group.status).toBe('active');
+		expect(group.staleMark).toBeUndefined();
+		expect(group.fetchCursor).toBe(2);
+		expect(group.messages.map((m) => m.content)).toEqual(['genuine after forge']);
+		expect(group.messages[0]?.sender).toBe(CAROL);
+		expect(group.syncIssues).toHaveLength(1);
+		expect(group.syncIssues[0]?.detail).not.toMatch(/^Sealed payload decrypt failed/);
+		expect(unrecoveredDropHorizon(group)).toBeUndefined();
+	});
+
+	test('drops every malformed variant without throwing and keeps processing later rows', async () => {
+		const group = makeGroup();
+		queueAppMessage(enc.encode('not json'), enc.encode(CAROL), 2);
+		queueAppMessage(envelopeBytes(CAROL), new Uint8Array(), 2); // empty AAD
+		queueAppMessage(envelopeBytes(CAROL), enc.encode('ab'), 2); // short hex AAD
+		queueAppMessage(envelopeBytes(CAROL, 'x', { id: '00'.repeat(32) }), enc.encode(CAROL), 2);
+		queueAppMessage(envelopeBytes(CAROL, 'x', { sig: 'aa'.repeat(64) }), enc.encode(CAROL), 2);
+		queueAppMessage(envelopeBytes(CAROL, 'x', { tags: 'not-array' }), enc.encode(CAROL), 2);
+		// AAD matches Carol's leaf (leafIndex 2), but envelope names Bob.
+		queueAppMessage(envelopeBytes(BOB), enc.encode(CAROL), 2);
+		queueAppMessage(envelopeBytes(CAROL, 'final valid'), enc.encode(CAROL), 2);
+
+		const result = await ingestChatGroupMessages({
+			group,
+			localStablePubkey: ALICE,
+			messages: [1, 2, 3, 4, 5, 6, 7, 8].map((cursor) => ({
+				cursor,
+				createdAt: 10 + cursor,
+				opaqueMessageBase64: `m-${cursor}`
+			}))
+		});
+
+		expect(result.received.map((m) => m.content)).toEqual(['final valid']);
+		expect(group.fetchCursor).toBe(8);
+		expect(group.syncIssues).toHaveLength(7);
+		expect(group.status).toBe('active');
+	});
+
+	test('verifies a former-epoch sender against the former epoch ratchet tree', async () => {
+		const group = makeGroup(1n, {
+			historicalReceiverData: new Map([[0n, { ratchetTree }]])
+		});
+		mlsMessageDecoderMock.mockReturnValue([
+			{ wireformat: 2, privateMessage: { epoch: 0n, contentType: 1 } },
+			1
+		]);
+		processMessageMock.mockResolvedValueOnce({
+			kind: 'applicationMessage',
+			message: envelopeBytes(CAROL, 'former epoch genuine'),
+			newState: nextState(1n, { historicalReceiverData: new Map([[0n, { ratchetTree }]]) }),
+			aad: enc.encode(CAROL),
+			senderLeafIndex: 2
+		} as never);
+		processMessageMock.mockResolvedValueOnce({
+			kind: 'applicationMessage',
+			message: envelopeBytes(BOB, 'former epoch forged'),
+			newState: nextState(1n, { historicalReceiverData: new Map([[0n, { ratchetTree }]]) }),
+			aad: enc.encode(BOB),
+			senderLeafIndex: 2
+		} as never);
+
+		const result = await ingestChatGroupMessages({
+			group,
+			localStablePubkey: ALICE,
+			messages: [
+				{ cursor: 1, createdAt: 10, opaqueMessageBase64: 'f1' },
+				{ cursor: 2, createdAt: 11, opaqueMessageBase64: 'f2' }
+			]
+		});
+
+		expect(result.received.map((m) => m.content)).toEqual(['former epoch genuine']);
+		expect(group.fetchCursor).toBe(2);
+	});
+
+	test('probeSealedMessage never treats an unresolved leaf identity as a third party', async () => {
+		processMessageMock.mockResolvedValueOnce({
+			kind: 'applicationMessage',
+			message: envelopeBytes(BOB),
+			newState: nextState(),
+			aad: enc.encode(ALICE), // even with self AAD, blank leaf must not flip thirdParty
+			senderLeafIndex: 99 // outside the tree -> no leaf credential
+		} as never);
+		const probe = await probeSealedMessage({
+			state: nextState() as never,
+			sealedMsg64: 'sealed',
+			localStablePubkey: ALICE
+		});
+		expect(probe.opened).toBe(true);
+		expect(probe.thirdParty).toBe(false);
 	});
 });

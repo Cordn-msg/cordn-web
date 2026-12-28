@@ -1,0 +1,114 @@
+diff --git a/dist/src/createCommit.d.ts b/dist/src/createCommit.d.ts
+index 58b30e0b917ed337adc85a267a835076db7c865c..3851609f8e29d8c2135ea5f5f479bfa4ce7acc94 100644
+--- a/dist/src/createCommit.d.ts
++++ b/dist/src/createCommit.d.ts
+@@ -10,7 +10,8 @@ import { RatchetTree } from "./ratchetTree.js";
+ import { TreeHashCache } from "./treeHash.js";
+ import { LeafIndex, NodeIndex } from "./treemath.js";
+ import { UpdatePath } from "./updatePath.js";
+-import { GroupInfoExtension } from "./extension.js";
++import { GroupInfoExtension, LeafNodeExtension } from "./extension.js";
++import { Capabilities } from "./capabilities.js";
+ import { MlsContext } from "./mlsContext.js";
+ /** @public */
+ export interface CreateCommitResult {
+@@ -26,6 +27,10 @@ export interface CreateCommitOptions {
+     ratchetTreeExtension?: boolean;
+     groupInfoExtensions?: GroupInfoExtension[];
+     authenticatedData?: Uint8Array;
++    leafNodePatch?: {
++        extensions?: LeafNodeExtension[];
++        capabilities?: Capabilities;
++    };
+ }
+ /** @public */
+ export interface CreateCommitParams extends CreateCommitOptions {
+diff --git a/dist/src/createCommit.js b/dist/src/createCommit.js
+index a48245e9fca8533468f85296469c6d46738f3457..6f38aa14440690355012288b59549a1786833957 100644
+--- a/dist/src/createCommit.js
++++ b/dist/src/createCommit.js
+@@ -39,11 +39,12 @@ export async function createCommitInternal(params) {
+     const wireformat = wireAsPublicMessage ? "mls_public_message" : "mls_private_message";
+     const allProposals = bundleAllProposals(state, extraProposals);
+     const mutableTree = state.ratchetTree.slice();
+-    const res = await applyProposals(state, mutableTree, allProposals, toLeafIndex(state.privatePath.leafIndex), pskIndex, true, clientConfig, context.authService, cipherSuite);
++    const res = await applyProposals(state, mutableTree, allProposals, toLeafIndex(state.privatePath.leafIndex), pskIndex, false, clientConfig, context.authService, cipherSuite);
+     if (res.additionalResult.kind === "externalCommit")
+         throw new UsageError("Cannot create externalCommit as a member");
+     const suspendedPendingReinit = res.additionalResult.kind === "reinit" ? res.additionalResult.reinit : undefined;
+-    const touchedLeaves = res.needsUpdatePath
++    const needsUpdatePath = res.needsUpdatePath || options.leafNodePatch !== undefined;
++    const touchedLeaves = needsUpdatePath
+         ? [...res.updatedLeaves, ...res.removedLeaves, toLeafIndex(state.privatePath.leafIndex)]
+         : [...res.updatedLeaves, ...res.removedLeaves];
+     const treeHashCache = deriveTreeHashCache(mutableTree.length, state.treeHashCache, touchedLeaves);
+@@ -54,8 +55,8 @@ export async function createCommitInternal(params) {
+     const excludeNodes = res.additionalResult.kind === "memberCommit"
+         ? res.additionalResult.addedLeafNodes.map(([leafIndex]) => leafToNodeIndex(leafIndex))
+         : [];
+-    const [tree, updatePath, pathSecrets, newPrivateKey, precomputedTreeHash] = res.needsUpdatePath
+-        ? await createUpdatePath(mutableTree, toLeafIndex(state.privatePath.leafIndex), groupContextWithExtensions, state.signaturePrivateKey, cipherSuite, treeHashCache, excludeNodes)
++    const [tree, updatePath, pathSecrets, newPrivateKey, precomputedTreeHash] = needsUpdatePath
++        ? await createUpdatePath(mutableTree, toLeafIndex(state.privatePath.leafIndex), groupContextWithExtensions, state.signaturePrivateKey, cipherSuite, treeHashCache, excludeNodes, options.leafNodePatch)
+         : [mutableTree, undefined, [], undefined, undefined];
+     const privateKeys = mergePrivateKeyPaths(newPrivateKey !== undefined
+         ? updateLeafKey(state.privatePath, await cipherSuite.hpke.exportPrivateKey(newPrivateKey))
+diff --git a/dist/src/secretTree.js b/dist/src/secretTree.js
+index 3a306c937c8a375aba6792a1b8ddae3306a3a96c..7333855435a6e0e440f995c4d5bea032386b1f86 100644
+--- a/dist/src/secretTree.js
++++ b/dist/src/secretTree.js
+@@ -166,7 +166,7 @@ export async function ratchetToGeneration(tree, senderData, contentType, config,
+             const consumed = consumedValue ? [...consumedSecrets, consumedValue] : consumedSecrets;
+             return await createRatchetResultWithSecret(node, nodeIndex, desired, senderData.generation, senderData.reuseGuard, updatedTree, contentType, consumed, cs, ratchetState);
+         }
+-        throw new ValidationError("Desired gen in the past");
++        throw new ValidationError(`Desired gen in the past (leaf ${senderData.leafIndex}, gen ${senderData.generation})`);
+     }
+     const [currentSecret, consumed] = await ratchetUntil(ratchetForContentType(node, contentType), senderData.generation, config, cs.kdf);
+     return createRatchetResult(node, index, currentSecret, senderData.reuseGuard, updatedTree, contentType, [...consumed, ...consumedSecrets], cs);
+diff --git a/dist/src/updatePath.d.ts b/dist/src/updatePath.d.ts
+index 931033cf6e6ef8047f59ae8a9931329ffb120c66..9939fac040bfb803050823b4210b361187a8b704 100644
+--- a/dist/src/updatePath.d.ts
++++ b/dist/src/updatePath.d.ts
+@@ -5,6 +5,8 @@ import { Hash } from "./crypto/hash.js";
+ import { PrivateKey } from "./crypto/hpke.js";
+ import { GroupContext } from "./groupContext.js";
+ import { LeafNodeCommit } from "./leafNode.js";
++import { LeafNodeExtension } from "./extension.js";
++import { Capabilities } from "./capabilities.js";
+ import { RatchetTree } from "./ratchetTree.js";
+ import { TreeHashCache } from "./treeHash.js";
+ import { LeafIndex, NodeIndex } from "./treemath.js";
+@@ -28,7 +30,7 @@ export interface PathSecret {
+     secret: Uint8Array;
+     sendTo: number[];
+ }
+-export declare function createUpdatePath(mutableTree: RatchetTree, senderLeafIndex: LeafIndex, groupContext: GroupContext, signaturePrivateKey: Uint8Array, cs: CiphersuiteImpl, mutableTreeHashCache: TreeHashCache, excludeNodes?: NodeIndex[]): Promise<[RatchetTree, UpdatePath, PathSecret[], PrivateKey, Uint8Array]>;
++export declare function createUpdatePath(mutableTree: RatchetTree, senderLeafIndex: LeafIndex, groupContext: GroupContext, signaturePrivateKey: Uint8Array, cs: CiphersuiteImpl, mutableTreeHashCache: TreeHashCache, excludeNodes?: NodeIndex[], leafNodePatch?: { extensions?: LeafNodeExtension[]; capabilities?: Capabilities }): Promise<[RatchetTree, UpdatePath, PathSecret[], PrivateKey, Uint8Array]>;
+ export declare function applyUpdatePath(mutableTree: RatchetTree, senderLeafIndex: LeafIndex, path: UpdatePath, h: Hash, mutableTreeHashCache: TreeHashCache, isExternal?: boolean): Promise<void>;
+ export declare function firstCommonAncestor(tree: RatchetTree, leafIndex: LeafIndex, senderLeafIndex: LeafIndex): NodeIndex;
+ export declare function firstMatchAncestor(tree: RatchetTree, leafIndex: LeafIndex, senderLeafIndex: LeafIndex, path: UpdatePath): {
+diff --git a/dist/src/updatePath.js b/dist/src/updatePath.js
+index 0f05168afe17b5e71024a675f045fa5e0f172082..5ad74ebcc12d804252767c3167ac72601ad533a8 100644
+--- a/dist/src/updatePath.js
++++ b/dist/src/updatePath.js
+@@ -19,7 +19,7 @@ export const updatePathNodeEncoder = contramapBufferEncoders([varLenDataEncoder,
+ export const updatePathNodeDecoder = mapDecoders([varLenDataDecoder, varLenTypeDecoder(hpkeCiphertextDecoder)], (hpkePublicKey, encryptedPathSecret) => ({ hpkePublicKey, encryptedPathSecret }));
+ export const updatePathEncoder = contramapBufferEncoders([leafNodeEncoder, varLenTypeEncoder(updatePathNodeEncoder)], (path) => [path.leafNode, path.nodes]);
+ export const updatePathDecoder = mapDecoders([leafNodeCommitDecoder, varLenTypeDecoder(updatePathNodeDecoder)], (leafNode, nodes) => ({ leafNode, nodes }));
+-export async function createUpdatePath(mutableTree, senderLeafIndex, groupContext, signaturePrivateKey, cs, mutableTreeHashCache, excludeNodes = []) {
++export async function createUpdatePath(mutableTree, senderLeafIndex, groupContext, signaturePrivateKey, cs, mutableTreeHashCache, excludeNodes = [], leafNodePatch) {
+     const originalLeafNode = mutableTree[leafToNodeIndex(senderLeafIndex)];
+     if (originalLeafNode === undefined || originalLeafNode.nodeType === nodeTypes.parent)
+         throw new InternalError("Expected non-blank leaf node");
+@@ -35,8 +35,8 @@ export async function createUpdatePath(mutableTree, senderLeafIndex, groupContex
+     const updatedLeafNodeTbs = {
+         leafNodeSource: leafNodeSources.commit,
+         hpkePublicKey: await cs.hpke.exportPublicKey(leafKeypair.publicKey),
+-        extensions: originalLeafNode.leaf.extensions,
+-        capabilities: originalLeafNode.leaf.capabilities,
++        extensions: leafNodePatch?.extensions ?? originalLeafNode.leaf.extensions,
++        capabilities: leafNodePatch?.capabilities ?? originalLeafNode.leaf.capabilities,
+         credential: originalLeafNode.leaf.credential,
+         signaturePublicKey: originalLeafNode.leaf.signaturePublicKey,
+         parentHash: leafParentHash[0],
