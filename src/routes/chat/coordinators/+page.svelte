@@ -3,6 +3,7 @@
 	import * as Card from '$lib/components/ui/card';
 	import { Button } from '$lib/components/ui/button';
 	import CoordinatorAddForm from '$lib/components/chat/CoordinatorAddForm.svelte';
+	import CoordinatorDistributionCard from '$lib/components/chat/CoordinatorDistributionCard.svelte';
 	import CoordinatorCard, {
 		type CoordinatorCardEntry
 	} from '$lib/components/chat/CoordinatorCard.svelte';
@@ -72,6 +73,8 @@
 					<CoordinatorAddForm />
 				{/key}
 			</div>
+
+			<CoordinatorDistributionCard />
 
 			<Card.Root>
 				<Card.Header>
