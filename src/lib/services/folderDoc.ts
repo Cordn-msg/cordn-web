@@ -45,6 +45,8 @@ export interface ChatEntry {
 	greet: Lww<boolean>;
 	greetText: Lww<string>;
 	admitCap: Lww<number>;
+	/** cordn chat pin, carried as Staircase's unknown `x_pinned` field. */
+	pinned: Lww<boolean>;
 	extra: Record<string, unknown>;
 }
 
@@ -257,6 +259,7 @@ export function encodeFolderDoc(doc: FolderDoc): string {
 			if (entry.greet.stamp.at > 0) out.greet = lwwJson(entry.greet);
 			if (entry.greetText.stamp.at > 0) out.greet_text = lwwJson(entry.greetText);
 			if (entry.admitCap.stamp.at > 0) out.admit_cap = lwwJson(entry.admitCap);
+			if (entry.pinned.stamp.at > 0) out.x_pinned = lwwJson(entry.pinned);
 			return out;
 		});
 	return stringifyDoc(root);
@@ -272,7 +275,8 @@ const CHAT_KEYS = new Set([
 	'greet',
 	'greet_text',
 	'admit_cap',
-	'x_folders'
+	'x_folders',
+	'x_pinned'
 ]);
 
 export function decodeFolderDoc(text: string): FolderDoc {
@@ -326,6 +330,7 @@ export function decodeFolderDoc(text: string): FolderDoc {
 		const admitCap = rawCap
 			? lww(Math.max(0, Math.trunc(rawCap.value)), rawCap.stamp)
 			: lww(0, ZERO_STAMP);
+		const pinned = readLwwBool(raw.x_pinned) ?? lww(false, ZERO_STAMP);
 		const extra: Record<string, unknown> = {};
 		for (const [key, value] of Object.entries(raw)) {
 			if (!CHAT_KEYS.has(key)) extra[key] = value;
@@ -347,6 +352,7 @@ export function decodeFolderDoc(text: string): FolderDoc {
 			greet,
 			greetText,
 			admitCap,
+			pinned,
 			extra
 		});
 	}
@@ -400,6 +406,7 @@ export function mergeFolderDocs(a: FolderDoc, b: FolderDoc): FolderDoc {
 			greet: pickNewer(own.greet, entry.greet),
 			greetText: pickNewer(own.greetText, entry.greetText),
 			admitCap: pickNewer(own.admitCap, entry.admitCap),
+			pinned: pickNewer(own.pinned, entry.pinned),
 			extra: mergeExtra(own.extra, entry.extra)
 		});
 	}
@@ -429,6 +436,8 @@ export function pruneFolderDoc(doc: FolderDoc, nowSeconds: number): FolderDoc {
 		entry.greetText.stamp.at < cutoff &&
 		entry.admitCap.value === 0 &&
 		entry.admitCap.stamp.at < cutoff &&
+		!entry.pinned.value &&
+		entry.pinned.stamp.at < cutoff &&
 		Object.keys(entry.extra).length === 0;
 	return {
 		folders: doc.folders.filter((folder) => !gone.has(folder.id)),
@@ -493,7 +502,8 @@ export function highestStampAt(doc: FolderDoc): number {
 			entry.autoAdmit.stamp.at,
 			entry.greet.stamp.at,
 			entry.greetText.stamp.at,
-			entry.admitCap.stamp.at
+			entry.admitCap.stamp.at,
+			entry.pinned.stamp.at
 		);
 	}
 	return highest;
@@ -568,6 +578,7 @@ function editChat(
 		greet: lww(false, ZERO_STAMP),
 		greetText: lww('', ZERO_STAMP),
 		admitCap: lww(0, ZERO_STAMP),
+		pinned: lww(false, ZERO_STAMP),
 		extra: {}
 	};
 	const next = edit(base, stamp);
@@ -731,6 +742,23 @@ export function setAdmitCap(
 		...entry,
 		admitCap: lww(Math.max(0, Math.trunc(cap)), stamp)
 	}));
+}
+
+export function setPinned(
+	doc: FolderDoc,
+	gid: string,
+	on: boolean,
+	nowSeconds: number,
+	by: string
+): FolderDoc {
+	return editChat(doc, gid, nowSeconds, by, (entry, stamp) => ({
+		...entry,
+		pinned: lww(on, stamp)
+	}));
+}
+
+export function pinnedOf(doc: FolderDoc, gid: string): boolean {
+	return doc.chats.find((entry) => entry.gid === gid)?.pinned.value === true;
 }
 
 export function admitCapOf(doc: FolderDoc, gid: string): number {

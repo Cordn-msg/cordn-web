@@ -57,7 +57,7 @@
 		[...groups].sort(
 			(a, b) =>
 				// Pinned groups hold the very top (activity order within the tier) —
-				// same rule as the sidebar chat list. Pin state is $state in chatGroupPins,
+				// same rule as the sidebar chat list. Pin state is $state in the folder doc,
 				// so long-pressing a pin in the picker re-sorts live.
 				Number(isChatGroupPinned(b.id)) - Number(isChatGroupPinned(a.id)) ||
 				getGroupActivityAt(b) - getGroupActivityAt(a)

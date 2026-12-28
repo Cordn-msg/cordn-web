@@ -24,7 +24,10 @@ import {
 	muteChat,
 	muteFolder,
 	muteOf,
+	nextFolderStamp,
+	pinnedOf,
 	pruneFolderDoc,
+	setPinned,
 	renameFolder,
 	reorderFolders,
 	setAdmitCap,
@@ -333,5 +336,40 @@ describe('folderDoc', () => {
 		// cordn edits multi-membership with an even newer stamp -> the list wins
 		const cordn = setChatFolderIds(back, 'g1', [one.id, two.id], t0 + 10, 'phone');
 		expect(folderIdsOf(mergeFolderDocs(staircase, cordn), 'g1')).toEqual([one.id, two.id]);
+	});
+
+	test('pins round-trip, merge by stamp and survive pruning', () => {
+		const base = emptyFolderDoc();
+		expect(pinnedOf(base, 'g1')).toBe(false);
+		const pinned = setPinned(base, 'g1', true, t0, 'aaaa');
+		expect(pinnedOf(pinned, 'g1')).toBe(true);
+		expect(encodeFolderDoc(pinned)).toContain(`"x_pinned":[true,${t0},"aaaa"]`);
+		expect(encodeFolderDoc(base)).not.toContain('x_pinned');
+
+		const back = decodeFolderDoc(encodeFolderDoc(pinned));
+		expect(pinnedOf(back, 'g1')).toBe(true);
+		expect(encodeFolderDoc(back)).toBe(encodeFolderDoc(pinned));
+
+		const unpinned = setPinned(pinned, 'g1', false, t0 + 10, 'phone');
+		expect(pinnedOf(mergeFolderDocs(unpinned, pinned), 'g1')).toBe(false);
+		expect(pinnedOf(mergeFolderDocs(pinned, unpinned), 'g1')).toBe(false);
+
+		const repinned = setPinned(unpinned, 'g1', true, t0 + 20, 'desk');
+		expect(pinnedOf(mergeFolderDocs(unpinned, repinned), 'g1')).toBe(true);
+
+		const far = t0 + FOLDER_TOMBSTONE_TTL_SECONDS * 2;
+		expect(pruneFolderDoc(pinned, far).chats).toHaveLength(1);
+		expect(pruneFolderDoc(unpinned, far).chats).toEqual([]);
+		expect(pruneFolderDoc(unpinned, t0 + 120).chats).toHaveLength(1);
+
+		const ahead = setPinned(base, 'g1', true, t0 + 500, 'fast');
+		expect(nextFolderStamp(ahead, t0, 'slow').at).toBe(t0 + 501);
+	});
+
+	test('malformed x_pinned is ignored instead of carried in extra', () => {
+		const raw = `{"v":1,"folders":[],"chats":[{"gid":"g1","folder":[null,1,"a"],"mute":[0,1,"a"],"x_pinned":"yes"}]}`;
+		const d = decodeFolderDoc(raw);
+		expect(pinnedOf(d, 'g1')).toBe(false);
+		expect(encodeFolderDoc(d)).not.toContain('x_pinned');
 	});
 });
