@@ -52,6 +52,7 @@
 	} from '$lib/services/chatUiActions.svelte';
 	import { sentJoinRequestsStore } from '$lib/services/chatJoinRequests.svelte';
 	import { listWelcomeNotifications } from '$lib/services/chatWelcomeNotifications.svelte';
+	import { startAccountProofUpkeep } from '$lib/services/chatAccountProofUpkeep';
 
 	let { children } = $props();
 	const chatLayout = setChatLayoutContext(createChatLayoutContext());
@@ -226,6 +227,12 @@
 			// until multi-device adoption when the fleet owns the last-resort.
 			await maintainReachability();
 		});
+	});
+
+	$effect(() => {
+		const pubkey = $activeAccount?.pubkey;
+		if (!pubkey) return;
+		return untrack(() => startAccountProofUpkeep(pubkey));
 	});
 
 	$effect(() => {

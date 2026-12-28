@@ -4,6 +4,7 @@ import {
 	createApplicationMessage,
 	defaultProposalTypes,
 	encode,
+	getCredentialFromLeafIndex,
 	isDefaultProposal,
 	mlsMessageDecoder,
 	mlsMessageEncoder,
@@ -11,7 +12,9 @@ import {
 	unsafeTestingAuthenticationService,
 	type ClientState,
 	type IncomingMessageCallback,
-	type ProposalWithSender
+	type LeafIndex,
+	type ProposalWithSender,
+	type RatchetTree
 } from 'ts-mls';
 import { getEventHash, type UnsignedEvent } from 'nostr-tools';
 
@@ -187,8 +190,47 @@ export function encodeAuthenticatedSender(stablePubkey: string): Uint8Array {
 	return encoder.encode(stablePubkey);
 }
 
-function decodeAuthenticatedSender(bytes: Uint8Array): string {
-	return decoder.decode(bytes);
+const HEX_64 = /^[0-9a-f]{64}$/;
+
+function normalizeHex64(value: string): string | null {
+	const normalized = value.trim().toLowerCase();
+	return HEX_64.test(normalized) ? normalized : null;
+}
+
+function ratchetTreeForEpoch(state: ClientState, epoch: bigint): RatchetTree | undefined {
+	return epoch === state.groupContext.epoch
+		? state.ratchetTree
+		: state.historicalReceiverData.get(epoch)?.ratchetTree;
+}
+
+/** Leaf identity from the MLS senderData leaf credential — AAD and envelope
+ *  pubkey are sender-controlled claims that must match that leaf. */
+function resolveLeafIdentity(
+	tree: RatchetTree | undefined,
+	senderLeafIndex: number | undefined
+): string | null {
+	if (
+		!tree ||
+		senderLeafIndex === undefined ||
+		!Number.isInteger(senderLeafIndex) ||
+		senderLeafIndex < 0
+	) {
+		return null;
+	}
+	try {
+		const credential = getCredentialFromLeafIndex(tree, senderLeafIndex as LeafIndex);
+		if (!('identity' in credential) || !(credential.identity instanceof Uint8Array)) {
+			return null;
+		}
+		return normalizeHex64(decoder.decode(credential.identity));
+	} catch {
+		return null;
+	}
+}
+
+function aadMatchesLeaf(aad: Uint8Array, leafPubkey: string | null): string | null {
+	if (!leafPubkey || aad.length === 0) return null;
+	return normalizeHex64(decoder.decode(aad)) === leafPubkey ? leafPubkey : null;
 }
 
 export async function createApplicationMessageBase64(params: {
@@ -220,7 +262,7 @@ async function processMessageBase64(params: {
 	state: ClientState;
 	opaqueMessageBase64: string;
 	callback?: IncomingMessageCallback;
-}): Promise<Awaited<ReturnType<typeof processMessage>>> {
+}): Promise<{ processed: Awaited<ReturnType<typeof processMessage>>; epoch: bigint }> {
 	const cipherSuite = await getCordnCipherSuite();
 	const decoded = mlsMessageDecoder(base64ToBytes(params.opaqueMessageBase64), 0);
 
@@ -228,16 +270,24 @@ async function processMessageBase64(params: {
 		throw new Error('Invalid MLS message');
 	}
 
-	if (decoded[0].wireformat !== 2 && decoded[0].wireformat !== 1) {
+	const message = decoded[0];
+	const epoch =
+		message.wireformat === 2 && 'privateMessage' in message
+			? message.privateMessage.epoch
+			: message.wireformat === 1 && 'publicMessage' in message
+				? message.publicMessage.content.epoch
+				: undefined;
+	if (epoch === undefined) {
 		throw new Error('Expected framed MLS message');
 	}
 
-	return processMessage({
+	const processed = await processMessage({
 		context: { cipherSuite, authService: unsafeTestingAuthenticationService },
 		state: params.state,
-		message: decoded[0],
+		message: message as Parameters<typeof processMessage>[0]['message'],
 		callback: params.callback
 	});
+	return { processed, epoch };
 }
 
 /**
@@ -281,9 +331,10 @@ export async function probeSealedMessage(params: {
 		return unopened;
 	}
 	const epochBefore = params.state.groupContext.epoch;
-	let processed: Awaited<ReturnType<typeof processMessageBase64>>;
+	let processed: Awaited<ReturnType<typeof processMessage>>;
+	let messageEpoch: bigint | undefined;
 	try {
-		processed = await processMessageBase64({
+		const result = await processMessageBase64({
 			state: params.state,
 			opaqueMessageBase64,
 			callback: (incoming) => {
@@ -302,6 +353,8 @@ export async function probeSealedMessage(params: {
 				})(incoming);
 			}
 		});
+		processed = result.processed;
+		messageEpoch = result.epoch;
 	} catch (error) {
 		if (error instanceof SiblingCommitSkippedError) {
 			return {
@@ -316,14 +369,13 @@ export async function probeSealedMessage(params: {
 	}
 	const epochMoved = processed.newState.groupContext.epoch !== epochBefore;
 	let thirdParty = epochMoved;
-	if (!thirdParty && processed.kind === 'applicationMessage') {
-		try {
-			thirdParty =
-				safeNormalizePubKey(decodeAuthenticatedSender(processed.aad)) !==
-				safeNormalizePubKey(params.localStablePubkey);
-		} catch {
-			thirdParty = false;
-		}
+	if (!thirdParty && processed.kind === 'applicationMessage' && messageEpoch !== undefined) {
+		const leafIdentity = resolveLeafIdentity(
+			ratchetTreeForEpoch(processed.newState, messageEpoch),
+			processed.senderLeafIndex
+		);
+		thirdParty =
+			leafIdentity !== null && leafIdentity !== safeNormalizePubKey(params.localStablePubkey);
 	}
 	return { state: processed.newState, opened: true, epochMoved, siblingSkipped: false, thirdParty };
 }
@@ -1022,7 +1074,8 @@ export async function ingestChatGroupMessages(params: {
 			formerEpoch = true;
 		}
 
-		let processed: Awaited<ReturnType<typeof processMessageBase64>>;
+		let processed: Awaited<ReturnType<typeof processMessage>>;
+		let messageEpoch: bigint | undefined;
 		let commitSenderPubkey: string | undefined;
 		let commitProposals: ProposalWithSender[] = [];
 		const epochBefore = group.state.groupContext?.epoch;
@@ -1032,7 +1085,7 @@ export async function ingestChatGroupMessages(params: {
 				state: group.state,
 				metadata: group.metadata
 			});
-			processed = await processMessageBase64({
+			const result = await processMessageBase64({
 				state: group.state,
 				opaqueMessageBase64: processableBase64,
 				callback: (incoming) => {
@@ -1057,6 +1110,8 @@ export async function ingestChatGroupMessages(params: {
 					return adminCallback(incoming);
 				}
 			});
+			processed = result.processed;
+			messageEpoch = result.epoch;
 		} catch (error) {
 			// Sibling-skip (§10): the callback detected a Commit from our own shared
 			// leaf before the UpdatePath applied. Advance the cursor and await the
@@ -1215,6 +1270,14 @@ export async function ingestChatGroupMessages(params: {
 		}
 
 		if (!params.previewOnly) noteUnsealSuccess(group.id, formerEpoch);
+		const leafIdentity =
+			processed.kind === 'applicationMessage' && messageEpoch !== undefined
+				? resolveLeafIdentity(
+						ratchetTreeForEpoch(processed.newState, messageEpoch),
+						processed.senderLeafIndex
+					)
+				: null;
+		const verifiedAppSender = aadMatchesLeaf(processed.aad, leafIdentity);
 		// A message that decrypts AT THE CURRENT EPOCH proves this device is on the
 		// group's line (staircase StaleEpochTest: "back to normal"): the
 		// missed-update mark goes and commits work again. A former-epoch decrypt
@@ -1224,14 +1287,8 @@ export async function ingestChatGroupMessages(params: {
 		}
 		if (!formerEpoch) {
 			group.staleMark = undefined;
-			let sender = commitSenderPubkey;
-			if (!sender && processed.kind === 'applicationMessage') {
-				try {
-					sender = decodeAuthenticatedSender(processed.aad);
-				} catch {
-					// no authenticated sender: cannot attribute the line
-				}
-			}
+			const sender =
+				processed.kind === 'applicationMessage' ? (leafIdentity ?? undefined) : commitSenderPubkey;
 			const thirdParty =
 				sender !== undefined &&
 				params.localStablePubkey !== undefined &&
@@ -1283,16 +1340,34 @@ export async function ingestChatGroupMessages(params: {
 				group.removedAtCursor = message.cursor;
 				removedLocalMember = true;
 			}
-			if (processed.aad.length === 0) {
-				throw new Error('Cordn application message missing authenticated sender');
+			let event: ChatCordnMessageEnvelope | null;
+			try {
+				event = decodeCordnMessageEvent(processed.message);
+			} catch {
+				event = null;
+			}
+			// Non-fatal drop: MLS ratchet and cursors already advanced above, so a
+			// forged or malformed row cannot wedge sync or trigger recovery loops.
+			if (
+				!verifiedAppSender ||
+				!event ||
+				typeof event.pubkey !== 'string' ||
+				normalizeHex64(event.pubkey) !== verifiedAppSender ||
+				typeof event.kind !== 'number' ||
+				typeof event.content !== 'string' ||
+				typeof event.created_at !== 'number' ||
+				!Array.isArray(event.tags)
+			) {
+				seenCursors.add(message.cursor);
+				recordSyncIssue(group, issues, {
+					cursor: message.cursor,
+					createdAt: message.createdAt,
+					detail: 'Cordn application message rejected: sender leaf mismatch or invalid envelope'
+				});
+				continue;
 			}
 
-			const sender = decodeAuthenticatedSender(processed.aad);
-			const event = decodeCordnMessageEvent(processed.message);
-			if (event.pubkey !== sender) {
-				throw new Error('Cordn message envelope pubkey does not match sender');
-			}
-
+			const sender = verifiedAppSender;
 			const stored: StoredChatMessage = {
 				cursor: message.cursor,
 				createdAt: message.createdAt,

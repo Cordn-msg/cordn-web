@@ -38,6 +38,7 @@
 	import Trash2 from '@lucide/svelte/icons/trash-2';
 	import Ellipsis from '@lucide/svelte/icons/ellipsis';
 	import Info from '@lucide/svelte/icons/info';
+	import KeyRound from '@lucide/svelte/icons/key-round';
 	import Pencil from '@lucide/svelte/icons/pencil';
 	import SmilePlus from '@lucide/svelte/icons/smile-plus';
 	import Pin from '@lucide/svelte/icons/pin';
@@ -47,6 +48,8 @@
 	import { openMessageLink } from '$lib/utils/groupShareLink';
 	import { publicWebOrigin } from '$lib/utils/appOrigin';
 	import { groupRouteId } from '$lib/services/chatGroupLinks.svelte';
+	import { decodeStoredGroupState, getChatGroup } from '$lib/services/chatGroups.svelte';
+	import { getConfirmedAccountPubkeys } from '$lib/services/chatAccountIdentityProof';
 	import { resolve } from '$app/paths';
 	import type { ChatMessage } from './chat.types';
 	import ChatInlineBody from '$lib/chat/ChatInlineBody.svelte';
@@ -152,6 +155,18 @@
 	const LONG_PRESS_MS = 400;
 
 	const isOwn = $derived(message.isOwn ?? false);
+	const isAccountKeyConfirmed = $derived.by(() => {
+		if (!groupId || !message.author) return false;
+		const group = getChatGroup(groupId);
+		if (!group) return false;
+		try {
+			return getConfirmedAccountPubkeys(decodeStoredGroupState(group)).has(
+				message.author.toLowerCase()
+			);
+		} catch {
+			return false;
+		}
+	});
 	// A queued/sending/failed bubble has no event yet — an edit or a reaction
 	// would target an event id that doesn't exist and silently no-op (no chip
 	// could ever land), so those actions must not appear. Confirmed rows carry
@@ -898,6 +913,14 @@
 						>
 							<span class="min-w-0 truncate">{displayName}</span>
 							<PetnameMark pubkey={message.author} class="size-3" />
+							{#if isAccountKeyConfirmed}
+								<span title="Account key confirmed on this MLS leaf">
+									<KeyRound
+										class="size-3 shrink-0 text-muted-foreground"
+										aria-label="Account key confirmed on this MLS leaf"
+									/>
+								</span>
+							{/if}
 							<BotMark {profile} class="size-3" />
 						</p>
 					{/if}

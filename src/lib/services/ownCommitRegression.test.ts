@@ -245,7 +245,9 @@ import {
 	listChatGroupMessages,
 	sendChatGroupMessage,
 	inviteChatGroupMembers,
+	decodeStoredGroupState,
 	persistGroup,
+	postOwnLeafAccountProofCommit,
 	replaceGroup,
 	reloadChatGroupsForOwner,
 	repairSharedLeafRatchetDivergence,
@@ -267,6 +269,13 @@ import { getChatStorage } from '$lib/storage/chatStorage';
 import { encryptGroupPayloadBase64 } from '$lib/services/chatGroupPayloadCrypto';
 import { CoordinatorRejectedError } from '$lib/services/coordinatorClient';
 import { generateNotificationPreviews } from '$lib/services/chatNotificationPreview';
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
+import {
+	requestAccountIdentityProof,
+	getConfirmedAccountPubkeys,
+	verifyLeafAccountIdentityProof
+} from '$lib/services/chatAccountIdentityProof';
+import { getOwnLeafNode } from 'ts-mls';
 
 function decodeEpoch(stateBase64: string): bigint {
 	const decoded = clientStateDecoder(base64ToBytes(stateBase64), 0);
@@ -1354,5 +1363,121 @@ describe('fresh-group catch-up skip (start-conversation trim)', () => {
 		});
 		expect(fetchCalls, 'welcome-adopted groups always catch up first').toHaveLength(1);
 		expect(fetchCalls[0].gid).toBe(carolGroup.id);
+	});
+});
+
+describe('account identity proof self-update and forged notification previews', () => {
+	test('postOwnLeafAccountProofCommit attaches a verified proof once and then skips', async () => {
+		const sk = generateSecretKey();
+		const testPub = getPublicKey(sk);
+		const prevPubkey = account.pubkey;
+		account.pubkey = testPub;
+		try {
+			const group = await createChatGroup({ name: 'leaf proof', coordinatorKey: 'ef'.repeat(32) });
+			const epochBefore = decodeEpoch(getChatGroup(group.id)!.stateBase64);
+			const storedCountBefore = stored.length;
+
+			const ownLeaf = getOwnLeafNode(decodeStoredGroupState(getChatGroup(group.id)!));
+			const proof = await requestAccountIdentityProof(
+				{
+					signEvent: async (t) => finalizeEvent(t, sk)
+				},
+				testPub,
+				ownLeaf.signaturePublicKey
+			);
+
+			expect(await postOwnLeafAccountProofCommit(group.id, proof)).toBe('posted');
+			const after = getChatGroup(group.id)!;
+			expect(decodeEpoch(after.stateBase64)).toBe(epochBefore + 1n);
+			const afterState = decodeStoredGroupState(after);
+			const afterLeaf = getOwnLeafNode(afterState);
+			expect(
+				verifyLeafAccountIdentityProof(testPub, afterLeaf.signaturePublicKey, afterLeaf.extensions)
+			).toBe(true);
+			expect(getConfirmedAccountPubkeys(afterState).has(testPub)).toBe(true);
+
+			// Idempotent: second call skips and posts nothing to the coordinator.
+			const countAfterFirst = stored.length;
+			expect(stored.length).toBeGreaterThan(storedCountBefore);
+			expect(await postOwnLeafAccountProofCommit(group.id, proof)).toBe('skipped');
+			expect(stored.length).toBe(countAfterFirst);
+		} finally {
+			account.pubkey = prevPubkey;
+		}
+	});
+
+	test('hidden notification preview drops Carol’s forged message impersonating Alice but still notifies for real Carol', async () => {
+		const group = await createChatGroup({
+			name: 'preview sender check',
+			coordinatorKey: 'ef'.repeat(32)
+		});
+		await inviteChatGroupMembers({
+			groupId: group.id,
+			targets: [{ identifier: carolPubkey, expectedStablePubkey: carolPubkey }]
+		});
+		await deliverEcho(group.id);
+		const welcome = storeWelcomeCalls.at(-1)!;
+		const carolState = await joinGroupFromWelcome({
+			welcomeBase64: welcome.welcome_64,
+			keyPackage: carolKeyPackage.publicPackage,
+			privateKeyPackage: carolKeyPackage.privatePackage
+		});
+
+		// Carol forges an envelope from Alice (account.pubkey), signed by Carol's MLS leaf.
+		const forged = await createApplicationMessageBase64({
+			state: carolState,
+			event: createUnsignedCordnMessageEvent({
+				pubkey: account.pubkey,
+				content: 'forged from alice via carol leaf',
+				kind: 9,
+				tags: [],
+				createdAt: Math.floor(Date.now() / 1000)
+			}),
+			authenticatedData: encodeAuthenticatedSender(account.pubkey)
+		});
+		const forgedSeal = await encryptGroupPayloadBase64({
+			state: carolState,
+			opaqueMessageBase64: forged.opaqueMessageBase64
+		});
+
+		const genuine = await createApplicationMessageBase64({
+			state: forged.newState,
+			event: createUnsignedCordnMessageEvent({
+				pubkey: carolPubkey,
+				content: 'real message from carol',
+				kind: 9,
+				tags: [],
+				createdAt: Math.floor(Date.now() / 1000) + 1
+			}),
+			authenticatedData: encodeAuthenticatedSender(carolPubkey)
+		});
+		const genuineSeal = await encryptGroupPayloadBase64({
+			state: carolState,
+			opaqueMessageBase64: genuine.opaqueMessageBase64
+		});
+
+		const baseCursor = group.fetchCursor;
+		const previews = await generateNotificationPreviews({
+			accountPubkey: account.pubkey,
+			rows: [
+				{
+					gid: group.id,
+					cursor: baseCursor + 1,
+					msg64: forgedSeal.encryptedBase64,
+					at: Date.now()
+				},
+				{
+					gid: group.id,
+					cursor: baseCursor + 2,
+					msg64: genuineSeal.encryptedBase64,
+					at: Date.now()
+				}
+			]
+		});
+
+		expect(previews).toHaveLength(1);
+		expect(previews[0].count).toBe(1);
+		expect(previews[0].body).toContain('real message from carol');
+		expect(previews[0].body).not.toContain('forged from alice');
 	});
 });

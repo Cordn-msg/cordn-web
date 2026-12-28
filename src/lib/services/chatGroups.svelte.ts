@@ -37,8 +37,15 @@ import {
 	replaceMembersInGroup,
 	updateGroupMetadataExtension,
 	SelfRemovalNotSupportedError,
-	type CordnGroupMetadata
+	ensureAppDataDictionaryCapability,
+	type CordnGroupMetadata,
+	type LeafNodeProofPatch
 } from '$lib/services/chatMlsUtils';
+import {
+	buildProofLeafExtensions,
+	ownUnprovedLeaf,
+	verifyAccountIdentityProofBytes
+} from '$lib/services/chatAccountIdentityProof';
 import { assertCanAdministerGroup, listGroupMembers } from '$lib/services/chatAdminPolicy';
 import { greetNewMembers } from '$lib/services/chatGreet.svelte';
 import {
@@ -1683,6 +1690,89 @@ async function adoptOwnCommitEvidence(params: {
 	};
 }
 
+async function runSelfUpdateCommitLocked(params: {
+	group: StoredChatGroup;
+	state: ClientState;
+	account: ReturnType<typeof requireActiveAccount>;
+	leafNodePatch?: LeafNodeProofPatch;
+}): Promise<void> {
+	const { group, state, account } = params;
+	const commitResult = await createSelfUpdateCommit({
+		state,
+		leafNodePatch: params.leafNodePatch
+	});
+	const sealedCommit = await sealForPosting({
+		state,
+		opaqueMessageBase64: commitResult.commitMessageBase64
+	});
+
+	enqueuePendingEpochOperation(pendingEpochOperations, {
+		kind: 'self-update',
+		groupId: group.id,
+		commitMessageBase64: sealedCommit.msg_64,
+		preStateBase64: group.stateBase64
+	});
+	await persistCommitIntent(group, commitResult.newState);
+
+	const posted = await postOwnGroupCommit({
+		group,
+		commitMessageBase64: sealedCommit.msg_64,
+		post: () =>
+			withCoordinatorClientRetry(account, group.coordinatorKey, (client) =>
+				client.PostGroupMessage(sealedCommit)
+			)
+	});
+
+	// A self-update changes no membership or metadata, but the epoch
+	// advance must still land as a system message at the Commit's cursor:
+	// that record is what dedupes a re-delivered self-echo via seenCursors
+	// instead of failing decryption (ownCommitRegression "bug 2").
+	// Post-intent record: persistCommitIntent already cleared the old line.
+	const workingGroup = createWorkingChatGroupSession(
+		requireChatGroup(group.id),
+		commitResult.newState
+	);
+	for (const systemMessage of createSystemMessagesFromStateChange({
+		cursor: posted.cursor,
+		createdAt: posted.at,
+		oldState: state,
+		newState: commitResult.newState,
+		oldMetadata: toPersistedGroupMetadata(getCordnGroupMetadataExtension(state)),
+		newMetadata: toPersistedGroupMetadata(getCordnGroupMetadataExtension(commitResult.newState)),
+		committerPubkey: normalizePubKey(account.pubkey)
+	})) {
+		workingGroup.messages.push(systemMessage);
+	}
+	const nextGroup = buildPersistedChatGroup({
+		group,
+		workingGroup,
+		encodeState,
+		metadata: toPersistedGroupMetadata(getCordnGroupMetadataExtension(commitResult.newState))
+	});
+	Object.assign(
+		nextGroup,
+		await adoptOwnCommitEvidence({
+			account,
+			group,
+			preState: state,
+			newState: commitResult.newState,
+			newStateBase64: nextGroup.stateBase64,
+			posted: { cursor: posted.cursor, msg64: sealedCommit.msg_64 }
+		})
+	);
+
+	const tentativeSnapshot = createOutboundTentativeSnapshot({
+		groupId: group.id,
+		stateBase64: nextGroup.stateBase64,
+		fetchCursor: nextGroup.fetchCursor,
+		newEpoch: commitResult.newState.groupContext.epoch,
+		triggerCursor: posted.cursor
+	});
+	nextGroup.snapshots = replaceTentativeSnapshot(nextGroup.snapshots, tentativeSnapshot);
+
+	replaceGroup(group.id, nextGroup);
+}
+
 export async function repairSharedLeafRatchetDivergence(
 	groupId: string,
 	detectedAtEpoch: string
@@ -1701,79 +1791,7 @@ export async function repairSharedLeafRatchetDivergence(
 				// stale detection would be pure churn — and churn forks.
 				if (state.groupContext.epoch.toString() !== detectedAtEpoch) return;
 
-				const commitResult = await createSelfUpdateCommit({ state });
-				const sealedCommit = await sealForPosting({
-					state,
-					opaqueMessageBase64: commitResult.commitMessageBase64
-				});
-
-				enqueuePendingEpochOperation(pendingEpochOperations, {
-					kind: 'self-update',
-					groupId: group.id,
-					commitMessageBase64: sealedCommit.msg_64,
-					preStateBase64: group.stateBase64
-				});
-				await persistCommitIntent(group, commitResult.newState);
-
-				const posted = await postOwnGroupCommit({
-					group,
-					commitMessageBase64: sealedCommit.msg_64,
-					post: () =>
-						withCoordinatorClientRetry(account, group.coordinatorKey, (client) =>
-							client.PostGroupMessage(sealedCommit)
-						)
-				});
-
-				// A self-update changes no membership or metadata, but the epoch
-				// advance must still land as a system message at the Commit's cursor:
-				// that record is what dedupes a re-delivered self-echo via seenCursors
-				// instead of failing decryption (ownCommitRegression "bug 2").
-				// Post-intent record: persistCommitIntent already cleared the old line.
-				const workingGroup = createWorkingChatGroupSession(
-					requireChatGroup(group.id),
-					commitResult.newState
-				);
-				for (const systemMessage of createSystemMessagesFromStateChange({
-					cursor: posted.cursor,
-					createdAt: posted.at,
-					oldState: state,
-					newState: commitResult.newState,
-					oldMetadata: toPersistedGroupMetadata(getCordnGroupMetadataExtension(state)),
-					newMetadata: toPersistedGroupMetadata(
-						getCordnGroupMetadataExtension(commitResult.newState)
-					),
-					committerPubkey: normalizePubKey(account.pubkey)
-				})) {
-					workingGroup.messages.push(systemMessage);
-				}
-				const nextGroup = buildPersistedChatGroup({
-					group,
-					workingGroup,
-					encodeState,
-					metadata: toPersistedGroupMetadata(getCordnGroupMetadataExtension(commitResult.newState))
-				});
-				Object.assign(
-					nextGroup,
-					await adoptOwnCommitEvidence({
-						account,
-						group,
-						preState: state,
-						newState: commitResult.newState,
-						newStateBase64: nextGroup.stateBase64,
-						posted: { cursor: posted.cursor, msg64: sealedCommit.msg_64 }
-					})
-				);
-
-				const tentativeSnapshot = createOutboundTentativeSnapshot({
-					groupId: group.id,
-					stateBase64: nextGroup.stateBase64,
-					fetchCursor: nextGroup.fetchCursor,
-					newEpoch: commitResult.newState.groupContext.epoch,
-					triggerCursor: posted.cursor
-				});
-				nextGroup.snapshots = replaceTentativeSnapshot(nextGroup.snapshots, tentativeSnapshot);
-
-				replaceGroup(group.id, nextGroup);
+				await runSelfUpdateCommitLocked({ group, state, account });
 			} catch (error) {
 				// Transient failure (e.g. coordinator unreachable): release the
 				// rate-limit key so the next detection retries the repair.
@@ -1782,6 +1800,68 @@ export async function repairSharedLeafRatchetDivergence(
 				}
 				throw error;
 			}
+		},
+		{ requireReconciled: true }
+	);
+}
+
+function ownLeafProofTarget(
+	group: StoredChatGroup,
+	accountHex: string,
+	proof: Uint8Array
+): { state: ClientState; leafNodePatch: LeafNodeProofPatch } | null {
+	try {
+		if (group.status === 'removed' || group.status === 'poisoned') return null;
+		const state = decodeStoredGroupState(group);
+		const ownLeaf = ownUnprovedLeaf(state, accountHex);
+		if (
+			!ownLeaf ||
+			!verifyAccountIdentityProofBytes(accountHex, ownLeaf.signaturePublicKey, proof)
+		) {
+			return null;
+		}
+		return {
+			state,
+			leafNodePatch: {
+				extensions: buildProofLeafExtensions(proof, ownLeaf.extensions),
+				capabilities: ensureAppDataDictionaryCapability(ownLeaf.capabilities)
+			}
+		};
+	} catch {
+		return null;
+	}
+}
+
+/** Attach a pre-signed account identity proof to our own current group leaf via
+ *  one self-update Commit. Re-checks everything inside the group lock. */
+export async function postOwnLeafAccountProofCommit(
+	groupId: string,
+	proof: Uint8Array
+): Promise<'posted' | 'skipped'> {
+	const accountHex = normalizePubKey(requireActiveAccount('You must be logged in').pubkey);
+	// Cheap pre-check so already-proved / ineligible groups never run the outbound
+	// wrapper (which republishes multi-device group state on any success).
+	const preGroup = getChatGroup(groupId);
+	if (!preGroup || (pendingEpochOperations.get(groupId)?.length ?? 0) > 0) return 'skipped';
+	if (!ownLeafProofTarget(preGroup, accountHex, proof)) return 'skipped';
+
+	return runOutboundGroupOperation(
+		groupId,
+		async () => {
+			if ((pendingEpochOperations.get(groupId)?.length ?? 0) > 0) return 'skipped';
+			const account = requireActiveAccount('You must be logged in');
+			const group = await assertGroupCanPerformOutboundOperation(groupId, 'commit');
+			if ((pendingEpochOperations.get(group.id)?.length ?? 0) > 0) return 'skipped';
+			const target = ownLeafProofTarget(group, accountHex, proof);
+			if (!target) return 'skipped';
+
+			await runSelfUpdateCommitLocked({
+				group,
+				state: target.state,
+				account,
+				leafNodePatch: target.leafNodePatch
+			});
+			return 'posted';
 		},
 		{ requireReconciled: true }
 	);

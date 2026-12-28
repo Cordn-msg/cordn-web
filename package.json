@@ -99,7 +99,7 @@
 		"nostr-tools": "^2.26.1",
 		"qr-scanner": "^1.4.2",
 		"svelte-sonner": "^1.2.3",
-		"ts-mls": "2.0.0-rc.13",
+		"ts-mls": "2.0.0-rc.15",
 		"zod": "^4.6.6"
 	},
 	"packageManager": "pnpm@10.11.1"
