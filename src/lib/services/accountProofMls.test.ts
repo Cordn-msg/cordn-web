@@ -28,6 +28,9 @@ import {
 } from '$lib/services/chatGroupMessages.svelte';
 import {
 	buildProofLeafExtensions,
+	cacheOwnProof,
+	cachedOwnLeafProofPatch,
+	clearAccountIdentityProofCachesForTests,
 	getConfirmedAccountPubkeys,
 	requestAccountIdentityProof,
 	verifyLeafAccountIdentityProof
@@ -98,7 +101,7 @@ describe('account identity proof on MLS leaves', () => {
 
 		// A ingests B's commit through the real ingest ladder (capabilities validation included).
 		const sealedCommit = await encryptGroupPayloadBase64({
-			state: ownLeafB ? stateA : stateA,
+			state: stateA,
 			opaqueMessageBase64: su.commitMessageBase64
 		});
 		const groupA: GroupMessageIngestionTarget = {
@@ -172,6 +175,86 @@ describe('account identity proof on MLS leaves', () => {
 
 		// A still has no proof (icons never block messaging) and B's proof still verifies in A's state.
 		expect(getConfirmedAccountPubkeys(groupA.state).has(pubA)).toBe(false);
+	});
+
+	test('cachedOwnLeafProofPatch piggybacks on an ordinary Add commit without extra epochs and gives a joinable Welcome', async () => {
+		clearAccountIdentityProofCachesForTests();
+		const cipherSuite = await getCordnCipherSuite();
+		const context = { cipherSuite, authService: unsafeTestingAuthenticationService };
+		const skA = generateSecretKey();
+		const skC = generateSecretKey();
+		const pubA = getPublicKey(skA);
+		const pubC = getPublicKey(skC);
+		const now = Math.floor(Date.now() / 1000);
+		const mkKp = (pub: string) =>
+			generateKeyPackage({
+				credential: createCredential(pub),
+				cipherSuite,
+				capabilities: createCordnMetadataCapabilities(),
+				lifetime: { notBefore: BigInt(now - 3600), notAfter: BigInt(now + 86400) }
+			});
+		const [kpA, kpC] = await Promise.all([mkKp(pubA), mkKp(pubC)]);
+
+		let stateA = await createGroup({
+			context,
+			groupId: new TextEncoder().encode('proof-piggyback-group'),
+			keyPackage: kpA.publicPackage,
+			privateKeyPackage: kpA.privatePackage
+		});
+		// Uncached proof -> patch is undefined (never asks a signer here).
+		expect(cachedOwnLeafProofPatch(stateA, pubA)).toBeUndefined();
+
+		const ownLeafA = getOwnLeafNode(stateA);
+		const proofA = await requestAccountIdentityProof(
+			{ signEvent: async (t) => finalizeEvent(t, skA) },
+			pubA,
+			ownLeafA.signaturePublicKey
+		);
+		cacheOwnProof(pubA, ownLeafA.signaturePublicKey, proofA);
+		const patch = cachedOwnLeafProofPatch(stateA, pubA);
+		expect(patch).toBeDefined();
+		expect(patch!.capabilities.extensions).toContain(0x0006);
+
+		const epochBefore = stateA.groupContext.epoch;
+		const added = await addMembersToGroup({
+			state: stateA,
+			memberKeyPackages: [kpC.publicPackage],
+			leafNodePatch: patch
+		});
+		stateA = added.newState;
+		expect(stateA.groupContext.epoch).toBe(epochBefore + 1n);
+		expect(getConfirmedAccountPubkeys(stateA).has(pubA)).toBe(true);
+		expect(cachedOwnLeafProofPatch(stateA, pubA)).toBeUndefined(); // already proved
+
+		const stateC = await joinGroupFromWelcome({
+			welcomeBase64: added.welcomeBase64,
+			keyPackage: kpC.publicPackage,
+			privateKeyPackage: kpC.privatePackage
+		});
+		expect(getConfirmedAccountPubkeys(stateC).has(pubA)).toBe(true);
+
+		const app = await createApplicationMessageBase64({
+			state: stateC,
+			event: {
+				pubkey: pubC,
+				created_at: now,
+				kind: ChatKinds.Text,
+				tags: [],
+				content: 'hi from C'
+			},
+			authenticatedData: encodeAuthenticatedSender(pubC)
+		});
+		const decoded = mlsMessageDecoder(base64ToBytes(app.opaqueMessageBase64), 0)!;
+		const opened = await processMessage({
+			context,
+			state: stateA,
+			message: decoded[0] as Parameters<typeof processMessage>[0]['message'],
+			callback: () => 'accept'
+		});
+		expect(opened.kind).toBe('applicationMessage');
+		if (opened.kind === 'applicationMessage') {
+			expect(JSON.parse(new TextDecoder().decode(opened.message)).content).toBe('hi from C');
+		}
 	});
 });
 

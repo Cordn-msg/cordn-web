@@ -510,6 +510,7 @@ export async function previewGroupMetadataFromWelcome(params: {
 export async function addMembersToGroup(params: {
 	state: ClientState;
 	memberKeyPackages: KeyPackage[];
+	leafNodePatch?: LeafNodeProofPatch;
 }): Promise<{
 	newState: ClientState;
 	welcome: Welcome;
@@ -529,7 +530,8 @@ export async function addMembersToGroup(params: {
 			add: {
 				keyPackage
 			}
-		}))
+		})),
+		leafNodePatch: params.leafNodePatch
 	});
 
 	if (!result.welcome) {
@@ -555,6 +557,7 @@ export async function replaceMembersInGroup(params: {
 	state: ClientState;
 	removedLeafIndices: number[];
 	memberKeyPackages: KeyPackage[];
+	leafNodePatch?: LeafNodeProofPatch;
 }): Promise<{
 	newState: ClientState;
 	welcome: Welcome;
@@ -575,7 +578,8 @@ export async function replaceMembersInGroup(params: {
 				proposalType: defaultProposalTypes.add,
 				add: { keyPackage }
 			}))
-		]
+		],
+		leafNodePatch: params.leafNodePatch
 	});
 
 	if (!result.welcome) {
@@ -630,6 +634,7 @@ export class SelfRemovalNotSupportedError extends Error {
 export async function removeMemberFromGroup(params: {
 	state: ClientState;
 	removedLeafIndex: number;
+	leafNodePatch?: LeafNodeProofPatch;
 }): Promise<{
 	newState: ClientState;
 	commitMessageBase64: string;
@@ -646,7 +651,8 @@ export async function removeMemberFromGroup(params: {
 					removed: params.removedLeafIndex
 				}
 			}
-		]
+		],
+		leafNodePatch: params.leafNodePatch
 	});
 
 	return {
@@ -693,6 +699,7 @@ export async function createSelfUpdateCommit(params: {
 export async function updateGroupMetadataExtension(params: {
 	state: ClientState;
 	metadata: CordnGroupMetadata;
+	leafNodePatch?: LeafNodeProofPatch;
 }): Promise<{
 	newState: ClientState;
 	commitMessageBase64: string;
@@ -715,7 +722,8 @@ export async function updateGroupMetadataExtension(params: {
 					extensions
 				}
 			}
-		]
+		],
+		leafNodePatch: params.leafNodePatch
 	});
 
 	return {

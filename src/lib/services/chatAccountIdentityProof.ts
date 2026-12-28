@@ -12,7 +12,9 @@ import {
 	decodeAppDataDictionary,
 	decodeVarBytes,
 	encodeAppDataDictionaryExtension,
-	encodeVarBytes
+	encodeVarBytes,
+	ensureAppDataDictionaryCapability,
+	type LeafNodeProofPatch
 } from '$lib/services/chatMlsUtils';
 
 const ACCOUNT_IDENTITY_PROOF_COMPONENT_ID = 0x8009;
@@ -321,6 +323,25 @@ export function cacheOwnProof(
 	} catch {
 		// Storage full or disabled: the memory copy still serves this session.
 	}
+}
+
+export function proofLeafNodePatch(proof: Uint8Array, leaf: LeafNode): LeafNodeProofPatch {
+	return {
+		extensions: buildProofLeafExtensions(proof, leaf.extensions),
+		capabilities: ensureAppDataDictionaryCapability(leaf.capabilities)
+	};
+}
+
+/** Cached-only `leafNodePatch` for ordinary commits: never asks a signer, so a
+ *  commit already going out writes our proof when its proof is at hand. */
+export function cachedOwnLeafProofPatch(
+	state: ClientState,
+	accountHex: string
+): LeafNodeProofPatch | undefined {
+	const leaf = ownUnprovedLeaf(state, accountHex);
+	if (!leaf) return undefined;
+	const proof = getCachedOwnProof(accountHex, leaf.signaturePublicKey);
+	return proof ? proofLeafNodePatch(proof, leaf) : undefined;
 }
 
 /** Our own leaf when its credential is `accountHex` and it has no valid proof yet. */

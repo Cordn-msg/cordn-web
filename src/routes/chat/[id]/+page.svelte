@@ -35,6 +35,7 @@
 	} from '$lib/services/chatUiActions.svelte';
 	import { useProfileHints } from '$lib/services/useProfileHints.svelte';
 	import { normalizePubKey } from '$lib/utils';
+	import { queueOwnLeafProofOnOpen } from '$lib/services/chatAccountProofUpkeep';
 	import { DIALOG_IDS, dialogState } from '$lib/stores/dialog-state.svelte';
 	import { resolveGroupLocator } from '$lib/utils/groupShareLink';
 	import MessageCirclePlus from '@lucide/svelte/icons/message-circle-plus';
@@ -66,6 +67,14 @@
 			});
 			markCoordinatorUsed(locator.coordinatorKey);
 		});
+	});
+
+	// Cheap local check on group open; queues at most one idle self-update per group.
+	$effect(() => {
+		const pubkey = $activeAccount?.pubkey;
+		const gid = groupId;
+		if (!pubkey || !gid) return;
+		untrack(() => queueOwnLeafProofOnOpen(gid, pubkey));
 	});
 
 	let requesting = $state(false);

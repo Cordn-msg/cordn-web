@@ -37,13 +37,13 @@ import {
 	replaceMembersInGroup,
 	updateGroupMetadataExtension,
 	SelfRemovalNotSupportedError,
-	ensureAppDataDictionaryCapability,
 	type CordnGroupMetadata,
 	type LeafNodeProofPatch
 } from '$lib/services/chatMlsUtils';
 import {
-	buildProofLeafExtensions,
+	cachedOwnLeafProofPatch,
 	ownUnprovedLeaf,
+	proofLeafNodePatch,
 	verifyAccountIdentityProofBytes
 } from '$lib/services/chatAccountIdentityProof';
 import { assertCanAdministerGroup, listGroupMembers } from '$lib/services/chatAdminPolicy';
@@ -1699,7 +1699,8 @@ async function runSelfUpdateCommitLocked(params: {
 	const { group, state, account } = params;
 	const commitResult = await createSelfUpdateCommit({
 		state,
-		leafNodePatch: params.leafNodePatch
+		leafNodePatch:
+			params.leafNodePatch ?? cachedOwnLeafProofPatch(state, normalizePubKey(account.pubkey))
 	});
 	const sealedCommit = await sealForPosting({
 		state,
@@ -1820,13 +1821,7 @@ function ownLeafProofTarget(
 		) {
 			return null;
 		}
-		return {
-			state,
-			leafNodePatch: {
-				extensions: buildProofLeafExtensions(proof, ownLeaf.extensions),
-				capabilities: ensureAppDataDictionaryCapability(ownLeaf.capabilities)
-			}
-		};
+		return { state, leafNodePatch: proofLeafNodePatch(proof, ownLeaf) };
 	} catch {
 		return null;
 	}
@@ -2181,11 +2176,13 @@ export async function inviteChatGroupMembers(input: {
 				? await replaceMembersInGroup({
 						state,
 						removedLeafIndices,
-						memberKeyPackages: uniqueTargets.map((target) => target.keyPackage)
+						memberKeyPackages: uniqueTargets.map((target) => target.keyPackage),
+						leafNodePatch: cachedOwnLeafProofPatch(state, normalizePubKey(account.pubkey))
 					})
 				: await addMembersToGroup({
 						state,
-						memberKeyPackages: uniqueTargets.map((target) => target.keyPackage)
+						memberKeyPackages: uniqueTargets.map((target) => target.keyPackage),
+						leafNodePatch: cachedOwnLeafProofPatch(state, normalizePubKey(account.pubkey))
 					});
 
 		const sealedAddCommit = await sealForPosting({
@@ -2392,7 +2389,11 @@ export async function removeChatGroupMember(input: {
 			throw new Error('Member not found in group');
 		}
 
-		const commitResult = await removeMemberFromGroup({ state, removedLeafIndex });
+		const commitResult = await removeMemberFromGroup({
+			state,
+			removedLeafIndex,
+			leafNodePatch: cachedOwnLeafProofPatch(state, normalizePubKey(account.pubkey))
+		});
 
 		const sealedRemoveCommit = await sealForPosting({
 			state,
@@ -2508,7 +2509,8 @@ export async function updateChatGroupMetadata(input: {
 		const state = decodeStoredGroupState(group);
 		const commitResult = await updateGroupMetadataExtension({
 			state,
-			metadata
+			metadata,
+			leafNodePatch: cachedOwnLeafProofPatch(state, normalizePubKey(account.pubkey))
 		});
 
 		const sealedMetadataCommit = await sealForPosting({
