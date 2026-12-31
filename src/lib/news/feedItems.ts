@@ -846,6 +846,12 @@ const newsReleases: NewsRelease[] = [
 		version: 2,
 		title: 'See how your chats are spread across coordinators',
 		body: '- ✨ Settings → Coordinators now shows a distribution card: a donut chart of how many groups each coordinator hosts, with each coordinator’s share, count, connection health and how many chats behind or needing recovery.\n- ✨ Summary tiles show how many coordinators host groups, your largest share, and how many coordinators your published key packages cover — flagging any coordinator where you have no key package.\n- ✨ Opening a coordinator’s detail page now puts groups that may be behind, missing earlier messages or in an unhealthy state at the top with a warning icon, instead of flagging old sync-issue history that already moved on.'
+	},
+	{
+		id: 'cordn-news-2026-12-31-unconfirmed-keys-and-commit-guards',
+		createdAt: Date.UTC(2026, 11, 31),
+		title: 'Clearer unconfirmed keys and stronger group commit checks',
+		body: '- 🐛 Group commits can no longer change which account a member’s key belongs to or let someone join themselves from outside the group without an invitation. Refused commits are skipped cleanly and never stop the rest of your chat from syncing.\n- 🔄 Instead of a small key on confirmed accounts, names in a group’s member list and on message headers now show a small amber warning icon (**Key not confirmed**) when a current member’s group key is not yet confirmed for their Nostr account. Confirmed members have no icon, and unconfirmed members can still join, be invited, and write messages as usual.\n- 🔄 Cordn now confirms new key packages and group creator keys with your signer before creating them. If you decline, nothing is created — automatic background attempts pause for the session and any button tries again when you click it.'
 	}
 ];
 

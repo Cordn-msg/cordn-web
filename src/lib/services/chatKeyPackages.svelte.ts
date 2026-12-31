@@ -2,7 +2,6 @@ import {
 	base64ToBytes,
 	bytesToBase64,
 	encode,
-	generateKeyPackage,
 	generateKeyPackageWithKey,
 	keyPackageEncoder,
 	keyPackageDecoder,
@@ -10,8 +9,7 @@ import {
 	privateKeyPackageDecoder,
 	privateKeyPackageEncoder,
 	type KeyPackage,
-	type PrivateKeyPackage,
-	type LeafNodeExtension
+	type PrivateKeyPackage
 } from 'ts-mls';
 import {
 	CLI_CIPHERSUITE,
@@ -334,6 +332,22 @@ function buildKeyPackageLabel(input: {
 	return `${suffix} ${input.ownerPubkey.slice(0, 8)}`;
 }
 
+export class KeyPackageProofDeclinedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = 'KeyPackageProofDeclinedError';
+	}
+}
+
+let proofBackoffOwnerPubkey = '';
+let autoMintProofDeclined = false;
+
+/** Test-only: clear the per-session automatic proof-prompt backoff. */
+export function resetKeyPackageProofBackoffForTests(): void {
+	proofBackoffOwnerPubkey = '';
+	autoMintProofDeclined = false;
+}
+
 export async function createChatKeyPackage(): Promise<{
 	record: StoredKeyPackageRecord;
 	keyPackage: KeyPackage;
@@ -343,6 +357,8 @@ export async function createChatKeyPackage(input: {
 	label?: string;
 	isLastResort?: boolean;
 	publishCoordinatorKey?: string;
+	/** Explicit user-initiated mint: retries the signer even after a decline. */
+	asked?: boolean;
 }): Promise<{
 	record: StoredKeyPackageRecord;
 	keyPackage: KeyPackage;
@@ -352,6 +368,7 @@ export async function createChatKeyPackage(input?: {
 	label?: string;
 	isLastResort?: boolean;
 	publishCoordinatorKey?: string;
+	asked?: boolean;
 }): Promise<{
 	record: StoredKeyPackageRecord;
 	keyPackage: KeyPackage;
@@ -359,6 +376,16 @@ export async function createChatKeyPackage(input?: {
 }> {
 	const account = requireActiveAccount('You must be logged in to create a key package');
 	const ownerPubkey = normalizePubKey(account.pubkey);
+	const asked = input?.asked ?? false;
+	if (proofBackoffOwnerPubkey !== ownerPubkey) {
+		proofBackoffOwnerPubkey = ownerPubkey;
+		autoMintProofDeclined = false;
+	}
+	if (!asked && autoMintProofDeclined) {
+		throw new KeyPackageProofDeclinedError(
+			'Account key proof signing was declined; automatic key package minting is paused for this session'
+		);
+	}
 	const cipherSuite = await getCipherSuite();
 	const nowSeconds = Math.floor(Date.now() / 1000);
 	const lifetime = {
@@ -369,40 +396,36 @@ export async function createChatKeyPackage(input?: {
 	const outerExtensions = input?.isLastResort ? ensureLastResortKeyPackageExtension([]) : undefined;
 	const capabilities = createCordnMetadataCapabilities();
 
-	// Sign a kind-450 proof over a fresh leaf key before minting. A declined or
-	// failing external signer never blocks key-package creation.
-	let leafNodeExtensions: LeafNodeExtension[] | undefined;
-	let signatureKeyPair: Awaited<ReturnType<typeof cipherSuite.signature.keygen>> | undefined;
+	// Mandatory own proof (spec PR #26 §6.1): mint ONLY with a valid kind-450
+	// proof. A decline or failure never falls back to an unproved package and
+	// pauses automatic mint prompts for the session (explicit asks still retry).
+	const signatureKeyPair = await cipherSuite.signature.keygen();
+	let proof: Uint8Array;
 	try {
-		const keyPair = await cipherSuite.signature.keygen();
-		const cached = getCachedOwnProof(ownerPubkey, keyPair.publicKey);
-		const proof =
-			cached ?? (await requestAccountIdentityProof(account.signer, ownerPubkey, keyPair.publicKey));
-		if (!cached) cacheOwnProof(ownerPubkey, keyPair.publicKey, proof);
-		leafNodeExtensions = buildProofLeafExtensions(proof, []);
-		signatureKeyPair = keyPair;
+		const cached = getCachedOwnProof(ownerPubkey, signatureKeyPair.publicKey);
+		proof =
+			cached ??
+			(await requestAccountIdentityProof(account.signer, ownerPubkey, signatureKeyPair.publicKey));
+		if (!cached) cacheOwnProof(ownerPubkey, signatureKeyPair.publicKey, proof);
 	} catch (error) {
-		console.warn('Account identity proof skipped for key package:', errorMessage(error));
+		autoMintProofDeclined = true;
+		console.warn('Account identity proof failed; key package not minted:', errorMessage(error));
+		throw new KeyPackageProofDeclinedError(
+			`Account key proof was not confirmed; no key package was minted (${errorMessage(error)})`
+		);
 	}
+	autoMintProofDeclined = false;
+	const leafNodeExtensions = buildProofLeafExtensions(proof, []);
 
-	const generated =
-		leafNodeExtensions && signatureKeyPair
-			? await generateKeyPackageWithKey({
-					credential: createCredential(ownerPubkey),
-					cipherSuite,
-					capabilities,
-					lifetime,
-					extensions: outerExtensions,
-					leafNodeExtensions,
-					signatureKeyPair
-				})
-			: await generateKeyPackage({
-					credential: createCredential(ownerPubkey),
-					cipherSuite,
-					capabilities,
-					extensions: outerExtensions,
-					lifetime
-				});
+	const generated = await generateKeyPackageWithKey({
+		credential: createCredential(ownerPubkey),
+		cipherSuite,
+		capabilities,
+		lifetime,
+		extensions: outerExtensions,
+		leafNodeExtensions,
+		signatureKeyPair
+	});
 	const isLastResort = isLastResortKeyPackage(generated.publicPackage);
 
 	const keyPackageRef = bytesToHex(
@@ -461,10 +484,10 @@ let lastResortMintInFlight: Promise<StoredKeyPackageRecord> | null = null;
  * manual click can race, and a second mint would evict the first from every
  * coordinator (quota = 1) — stranding pending invites that cited it.
  */
-function getOrMintLastResort(ownerPubkey: string): Promise<StoredKeyPackageRecord> {
+function getOrMintLastResort(ownerPubkey: string, asked = false): Promise<StoredKeyPackageRecord> {
 	const existing = pickLastResortRecord(ownerPubkey);
 	if (existing) return Promise.resolve(existing);
-	lastResortMintInFlight ??= createChatKeyPackage({ isLastResort: true })
+	lastResortMintInFlight ??= createChatKeyPackage({ isLastResort: true, asked })
 		.then((created) => created.record)
 		.finally(() => {
 			lastResortMintInFlight = null;
@@ -525,10 +548,13 @@ export async function detectForeignKeyPackage(coordinatorKey: string): Promise<b
  * has pulled the canonical last-resort via loadLastResortKeyPackage holds it
  * locally, so it is reused instead of minted. Linking itself is the caller's
  * job (multi-device flow), not done inline here.
+ *
+ * `options.asked`: explicit user actions set it so a prior proof-prompt decline
+ * does not block this mint; automatic passes omit it and back off for the session.
  */
 export async function ensureLastResortPublished(
 	coordinatorKey: string,
-	options: { force?: boolean } = {}
+	options: { force?: boolean; asked?: boolean } = {}
 ): Promise<EnsureLastResortResult> {
 	const ownerPubkey = normalizePubKey(getActivePubkey());
 	const normalizedCoordinator = normalizePubKey(coordinatorKey);
@@ -586,21 +612,24 @@ export async function ensureLastResortPublished(
 
 	// 3. Coordinator has no last-resort for us -> safe to publish ours, minting
 	// one first if the device holds none (single-flight, see getOrMintLastResort).
-	const lastResort = await getOrMintLastResort(ownerPubkey);
+	const lastResort = await getOrMintLastResort(ownerPubkey, options.asked ?? false);
 	await publishChatKeyPackage(lastResort.keyPackageRef, normalizedCoordinator);
 	return { kind: 'ready', keyPackageRef: lastResort.keyPackageRef };
 }
 
 /**
- * Explicit last-resort take-over: publish this device's last-resort to
- * `coordinatorKey`, evicting whatever foreign last-resort is there. Only the
- * user-facing conflict prompt should call this — ensureLastResortPublished
- * refuses to publish over a foreign one. Returns the published ref.
+ * Last-resort take-over: publish this device's last-resort to `coordinatorKey`,
+ * evicting whatever foreign last-resort is there. User-facing conflict prompts
+ * pass `{ asked: true }` so they still prompt after an earlier proof decline;
+ * automatic callers omit it. Returns the published ref.
  */
-export async function takeOverLastResort(coordinatorKey: string): Promise<string> {
+export async function takeOverLastResort(
+	coordinatorKey: string,
+	options: { asked?: boolean } = {}
+): Promise<string> {
 	const ownerPubkey = normalizePubKey(getActivePubkey());
 	const normalizedCoordinator = normalizePubKey(coordinatorKey);
-	const lastResort = await getOrMintLastResort(ownerPubkey);
+	const lastResort = await getOrMintLastResort(ownerPubkey, options.asked ?? false);
 	await publishChatKeyPackage(lastResort.keyPackageRef, normalizedCoordinator);
 	return lastResort.keyPackageRef;
 }
@@ -833,7 +862,7 @@ export async function removeOrphanedLastResortPackage(
 		await publishChatKeyPackage(canonical.keyPackageRef, normalizedCoordinator);
 		return undefined;
 	}
-	return ensureLastResortPublished(normalizedCoordinator);
+	return ensureLastResortPublished(normalizedCoordinator, { asked: true });
 }
 
 let lastReconciledOwnerPubkey = '';
@@ -1576,7 +1605,7 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 					now - first.at >= FOREIGN_ADOPTION_GRACE_MS
 				) {
 					try {
-						await takeOverLastResort(coordinatorKey);
+						await takeOverLastResort(coordinatorKey, { asked: false });
 						adoptedOne = true;
 						return undefined;
 					} catch (error) {

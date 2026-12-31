@@ -13,8 +13,10 @@ import {
 import { normalizePubKey } from '$lib/utils';
 
 const IDLE_DELAY_MS = 10_000;
+const MAX_UPKEEP_ATTEMPTS = 3;
 
 const pendingGroupIds = new Set<string>();
+const attemptCounts = new Map<string, number>();
 let timer: ReturnType<typeof setTimeout> | undefined;
 let sessionAccount: string | null = null;
 let signerDisabled = false;
@@ -51,8 +53,14 @@ async function flushNext(): Promise<void> {
 		const account = requireActiveAccount('Logged out');
 		if (normalizePubKey(account.pubkey) !== accountHex) return;
 		const group = getChatGroup(groupId);
-		const leaf = group ? ownUnprovedLeaf(decodeStoredGroupState(group), accountHex) : null;
-		if (!leaf) return;
+		const leaf =
+			group && group.status !== 'removed' && group.status !== 'poisoned'
+				? ownUnprovedLeaf(decodeStoredGroupState(group), accountHex)
+				: null;
+		if (!leaf) {
+			attemptCounts.delete(groupId);
+			return;
+		}
 
 		let proof = getCachedOwnProof(accountHex, leaf.signaturePublicKey);
 		if (!proof && !signerDisabled) {
@@ -69,10 +77,21 @@ async function flushNext(): Promise<void> {
 			}
 		}
 		if (proof && sessionAccount === accountHex) {
-			await postOwnLeafAccountProofCommit(groupId, proof);
+			const outcome = await postOwnLeafAccountProofCommit(groupId, proof);
+			if (outcome === 'skipped') {
+				// Transient lock / pending op: retry in a later idle pass without
+				// dropping the need until reopen, up to a small bounded budget.
+				const attempts = (attemptCounts.get(groupId) ?? 0) + 1;
+				attemptCounts.set(groupId, attempts);
+				if (attempts < MAX_UPKEEP_ATTEMPTS) pendingGroupIds.add(groupId);
+				else attemptCounts.delete(groupId);
+			} else {
+				attemptCounts.delete(groupId);
+			}
 		}
 	} catch {
-		// Best effort: a skipped or failed post retries on the next visit to the group.
+		// Best effort: a failed post retries on the next visit to the group.
+		attemptCounts.delete(groupId);
 	} finally {
 		scheduleNext();
 	}
@@ -86,12 +105,19 @@ export function queueOwnLeafProofOnOpen(groupId: string, pubkey: string): void {
 		if (timer !== undefined) clearTimeout(timer);
 		timer = undefined;
 		pendingGroupIds.clear();
+		attemptCounts.clear();
 		signerDisabled = false;
 		sessionAccount = account;
 	}
 	try {
 		const group = getChatGroup(groupId);
-		if (!group || !ownUnprovedLeaf(decodeStoredGroupState(group), account)) return;
+		if (
+			!group ||
+			group.status === 'removed' ||
+			group.status === 'poisoned' ||
+			!ownUnprovedLeaf(decodeStoredGroupState(group), account)
+		)
+			return;
 	} catch {
 		return;
 	}

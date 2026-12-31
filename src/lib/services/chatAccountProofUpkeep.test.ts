@@ -103,6 +103,28 @@ describe('queueOwnLeafProofOnOpen', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	test('skips removed/poisoned groups without prompting and retries skipped posts up to a small bound', async () => {
+		const account = nextAccount();
+		mocks.requireActiveAccount.mockReturnValue({ pubkey: account, signer: {} });
+		mocks.getChatGroup.mockImplementation((id: string) => ({
+			id,
+			status: id === 'g-removed' ? 'removed' : id === 'g-poisoned' ? 'poisoned' : 'active'
+		}));
+		const cachedProof = new Uint8Array(104).fill(3);
+		mocks.getCachedOwnProof.mockReturnValue(cachedProof);
+		mocks.postOwnLeafAccountProofCommit.mockResolvedValue('skipped');
+
+		queueOwnLeafProofOnOpen('g-removed', account);
+		queueOwnLeafProofOnOpen('g-poisoned', account);
+		queueOwnLeafProofOnOpen('g-skip', account);
+		await vi.advanceTimersByTimeAsync(120_000);
+
+		expect(mocks.requestAccountIdentityProof).not.toHaveBeenCalled();
+		expect(mocks.postOwnLeafAccountProofCommit).toHaveBeenCalledTimes(3);
+		expect(mocks.postOwnLeafAccountProofCommit).toHaveBeenCalledWith('g-skip', cachedProof);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	test('switching accounts drops the previous account queue without touching timers later', async () => {
 		const first = nextAccount();
 		const second = nextAccount();

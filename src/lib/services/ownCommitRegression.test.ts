@@ -17,27 +17,35 @@ import {
 	bytesToBase64,
 	clientStateDecoder,
 	clientStateEncoder,
+	createGroup,
 	encode,
 	generateKeyPackage,
+	generateKeyPackageWithKey,
 	keyPackageEncoder,
 	privateKeyPackageEncoder,
+	unsafeTestingAuthenticationService,
 	type ClientState
 } from 'ts-mls';
 import {
 	createCordnMetadataCapabilities,
 	createCredential,
 	createSelfUpdateCommit,
-	getCordnCipherSuite
+	getCordnCipherSuite,
+	makeCordnGroupMetadataExtension
 } from '$lib/services/chatMlsUtils';
+import { buildProofLeafExtensions } from '$lib/services/chatAccountIdentityProof';
 
-const account = { id: 'acc-1', pubkey: 'ab'.repeat(32) };
+const accountSecrets = new Map<string, Uint8Array>();
+const initialAccountSecret = generateSecretKey();
+accountSecrets.set(getPublicKey(initialAccountSecret), initialAccountSecret);
+const account = { id: 'acc-1', pubkey: getPublicKey(initialAccountSecret) };
 const carolPubkey = 'cd'.repeat(32);
 const davePubkey = 'de'.repeat(32);
 
-async function makeKeyPackage(pubkey: string) {
+async function makeKeyPackage(pubkey: string, withOwnProof = false) {
 	const cipherSuite = await getCordnCipherSuite();
 	const nowSeconds = Math.floor(Date.now() / 1000);
-	return generateKeyPackage({
+	const params = {
 		credential: createCredential(pubkey),
 		cipherSuite,
 		capabilities: createCordnMetadataCapabilities(),
@@ -45,6 +53,19 @@ async function makeKeyPackage(pubkey: string) {
 			notBefore: BigInt(nowSeconds - 86400),
 			notAfter: BigInt(nowSeconds + 3153600000)
 		}
+	};
+	if (!withOwnProof) return generateKeyPackage(params);
+	const secretKey = accountSecrets.get(pubkey)!;
+	const signatureKeyPair = await cipherSuite.signature.keygen();
+	const proof = await requestAccountIdentityProof(
+		{ signEvent: async (t) => finalizeEvent(t, secretKey) },
+		pubkey,
+		signatureKeyPair.publicKey
+	);
+	return generateKeyPackageWithKey({
+		...params,
+		leafNodeExtensions: buildProofLeafExtensions(proof, []),
+		signatureKeyPair
 	});
 }
 
@@ -184,7 +205,7 @@ vi.mock('$lib/services/multiDevice.svelte', async (importOriginal) => {
 // Key packages: real ts-mls generation, no coordinator publish.
 vi.mock('$lib/services/chatKeyPackages.svelte', () => ({
 	createChatKeyPackage: vi.fn(async () => {
-		const generated = await makeKeyPackage(account.pubkey);
+		const generated = await makeKeyPackage(account.pubkey, true);
 		return {
 			keyPackage: generated.publicPackage,
 			privateKeyPackage: generated.privatePackage,
@@ -1372,8 +1393,27 @@ describe('account identity proof self-update and forged notification previews', 
 		const testPub = getPublicKey(sk);
 		const prevPubkey = account.pubkey;
 		account.pubkey = testPub;
+		accountSecrets.set(testPub, sk);
 		try {
 			const group = await createChatGroup({ name: 'leaf proof', coordinatorKey: 'ef'.repeat(32) });
+			// Simulate a pre-proof group leaf (joined/created before this client proved).
+			const unprovedOwn = await makeKeyPackage(testPub);
+			const unprovedState = await createGroup({
+				context: {
+					cipherSuite: await getCordnCipherSuite(),
+					authService: unsafeTestingAuthenticationService
+				},
+				groupId: new TextEncoder().encode(group.id),
+				keyPackage: unprovedOwn.publicPackage,
+				privateKeyPackage: unprovedOwn.privatePackage,
+				extensions: [makeCordnGroupMetadataExtension({ name: 'leaf proof' })]
+			});
+			const stateBase64 = bytesToBase64(encode(clientStateEncoder, unprovedState));
+			await replaceGroup(group.id, {
+				...getChatGroup(group.id)!,
+				stateBase64,
+				snapshots: []
+			});
 			const epochBefore = decodeEpoch(getChatGroup(group.id)!.stateBase64);
 			const storedCountBefore = stored.length;
 
@@ -1402,6 +1442,7 @@ describe('account identity proof self-update and forged notification previews', 
 			expect(await postOwnLeafAccountProofCommit(group.id, proof)).toBe('skipped');
 			expect(stored.length).toBe(countAfterFirst);
 		} finally {
+			accountSecrets.delete(testPub);
 			account.pubkey = prevPubkey;
 		}
 	});

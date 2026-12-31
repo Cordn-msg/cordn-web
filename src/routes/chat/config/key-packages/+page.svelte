@@ -190,7 +190,7 @@
 			loading = true;
 			error = '';
 			if (isLastResort && publishCoordinatorKey.trim()) {
-				const result = await ensureLastResortPublished(publishCoordinatorKey);
+				const result = await ensureLastResortPublished(publishCoordinatorKey, { asked: true });
 				if (result.kind === 'foreign') {
 					if (!(await promptForeignLastResort(publishCoordinatorKey))) return;
 				}
@@ -198,7 +198,8 @@
 				await createChatKeyPackage({
 					label,
 					isLastResort,
-					publishCoordinatorKey
+					publishCoordinatorKey,
+					asked: true
 				});
 			}
 			label = '';
@@ -224,7 +225,7 @@
 		try {
 			rotating = true;
 			error = '';
-			await takeOverLastResort(coordinatorKey);
+			await takeOverLastResort(coordinatorKey, { asked: true });
 			toast.success('Last-resort rotated');
 		} catch (err) {
 			error = err instanceof Error ? err.message : 'Failed to rotate last-resort';

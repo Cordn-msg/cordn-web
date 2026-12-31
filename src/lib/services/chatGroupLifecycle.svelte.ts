@@ -8,6 +8,7 @@ import {
 import type { StoredKeyPackageRecord } from '$lib/services/chatKeyPackages.svelte';
 import { decodeStoredKeyPackage, getChatKeyPackage } from '$lib/services/chatKeyPackages.svelte';
 import {
+	decodeKeyPackageIdentity,
 	getCordnCipherSuite,
 	getCordnGroupMetadataExtension,
 	isLastResortKeyPackage,
@@ -15,6 +16,8 @@ import {
 	makeCordnGroupMetadataExtension,
 	type CordnGroupMetadata
 } from '$lib/services/chatMlsUtils';
+import { verifyLeafAccountIdentityProof } from '$lib/services/chatAccountIdentityProof';
+import { normalizePubKey } from '$lib/utils';
 import type { StoredChatGroup } from '$lib/services/chatGroups.svelte';
 import type { WelcomeNotificationEntry } from '$lib/services/chatWelcomeNotifications.svelte';
 
@@ -69,7 +72,21 @@ export async function createInitialGroupState(params: {
 		keyPackage: KeyPackage;
 		privateKeyPackage: PrivateKeyPackage;
 	};
+	ownerPubkey: string;
 }) {
+	// Mandatory own proof (spec PR #26 §6.1): never create a group on an unproved
+	// creator leaf (e.g. a stored pre-proof or legacy key package selection).
+	const ownerPubkey = normalizePubKey(params.ownerPubkey);
+	const leaf = params.memberArtifacts.keyPackage.leafNode;
+	if (
+		decodeKeyPackageIdentity(params.memberArtifacts.keyPackage).trim().toLowerCase() !==
+			ownerPubkey ||
+		!verifyLeafAccountIdentityProof(ownerPubkey, leaf.signaturePublicKey, leaf.extensions)
+	) {
+		throw new Error(
+			'Group creator key package must carry a confirmed account proof for your account. Generate a new key package and try again.'
+		);
+	}
 	const cipherSuite = await getCordnCipherSuite();
 	return createGroup({
 		context: { cipherSuite, authService: unsafeTestingAuthenticationService },

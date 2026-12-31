@@ -9,12 +9,13 @@
  */
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { browser } from '$app/environment';
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import {
 	base64ToBytes,
 	bytesToBase64,
 	clientStateDecoder,
 	encode,
-	generateKeyPackage,
+	generateKeyPackageWithKey,
 	keyPackageEncoder,
 	privateKeyPackageEncoder
 } from 'ts-mls';
@@ -23,20 +24,33 @@ import {
 	createCredential,
 	getCordnCipherSuite
 } from '$lib/services/chatMlsUtils';
+import {
+	buildProofLeafExtensions,
+	requestAccountIdentityProof
+} from '$lib/services/chatAccountIdentityProof';
 
-const account = { id: 'acc-1', pubkey: 'ab'.repeat(32) };
+const accountSecretKey = generateSecretKey();
+const account = { id: 'acc-1', pubkey: getPublicKey(accountSecretKey) };
 
 async function makeKeyPackage(pubkey: string) {
 	const cipherSuite = await getCordnCipherSuite();
 	const nowSeconds = Math.floor(Date.now() / 1000);
-	return generateKeyPackage({
+	const signatureKeyPair = await cipherSuite.signature.keygen();
+	const proof = await requestAccountIdentityProof(
+		{ signEvent: async (t) => finalizeEvent(t, accountSecretKey) },
+		pubkey,
+		signatureKeyPair.publicKey
+	);
+	return generateKeyPackageWithKey({
 		credential: createCredential(pubkey),
 		cipherSuite,
 		capabilities: createCordnMetadataCapabilities(),
 		lifetime: {
 			notBefore: BigInt(nowSeconds - 86400),
 			notAfter: BigInt(nowSeconds + 3153600000)
-		}
+		},
+		leafNodeExtensions: buildProofLeafExtensions(proof, []),
+		signatureKeyPair
 	});
 }
 

@@ -28,7 +28,12 @@ const hasUnpublishedLastResortChangeMock = vi.fn((): boolean => false);
 const keyPackageDecoderMock = vi.fn();
 const privateKeyPackageDecoderMock = vi.fn();
 const makeKeyPackageRefMock = vi.fn();
-const generateKeyPackageMock = vi.fn();
+const generateKeyPackageWithKeyMock = vi.fn();
+const keygenMock = vi.fn();
+const requestAccountIdentityProofMock = vi.fn();
+const getCachedOwnProofMock = vi.fn();
+const cacheOwnProofMock = vi.fn();
+const buildProofLeafExtensionsMock = vi.fn();
 const encodeMock = vi.fn();
 const isLastResortKeyPackageMock = vi.fn();
 
@@ -39,7 +44,7 @@ vi.mock('ts-mls', async () => {
 		keyPackageDecoder: keyPackageDecoderMock,
 		privateKeyPackageDecoder: privateKeyPackageDecoderMock,
 		makeKeyPackageRef: makeKeyPackageRefMock,
-		generateKeyPackage: generateKeyPackageMock,
+		generateKeyPackageWithKey: generateKeyPackageWithKeyMock,
 		encode: encodeMock
 	};
 });
@@ -85,7 +90,14 @@ vi.mock('$lib/services/chatMlsUtils', () => ({
 	createCredential: vi.fn(),
 	ensureLastResortKeyPackageExtension: vi.fn(),
 	isLastResortKeyPackage: isLastResortKeyPackageMock,
-	getCordnCipherSuite: vi.fn(() => 1)
+	getCordnCipherSuite: vi.fn(async () => ({ signature: { keygen: keygenMock } }))
+}));
+
+vi.mock('$lib/services/chatAccountIdentityProof', () => ({
+	buildProofLeafExtensions: buildProofLeafExtensionsMock,
+	cacheOwnProof: cacheOwnProofMock,
+	getCachedOwnProof: getCachedOwnProofMock,
+	requestAccountIdentityProof: requestAccountIdentityProofMock
 }));
 
 vi.mock('$lib/services/multiDevice.svelte', () => ({
@@ -751,19 +763,32 @@ describe('summarizeCoordinatorReachability()', () => {
 	});
 });
 
+function mockWorkingProofMint() {
+	keygenMock.mockReset().mockResolvedValue({
+		publicKey: new Uint8Array(32).fill(5),
+		privateKey: new Uint8Array(32).fill(6)
+	});
+	requestAccountIdentityProofMock.mockReset().mockResolvedValue(new Uint8Array(104).fill(7));
+	getCachedOwnProofMock.mockReset().mockReturnValue(null);
+	cacheOwnProofMock.mockReset();
+	buildProofLeafExtensionsMock.mockReset().mockReturnValue([]);
+	generateKeyPackageWithKeyMock.mockReset().mockResolvedValue({
+		publicPackage: { leafNode: { lifetime: { notBefore: 1_700_000_000n } } },
+		privatePackage: {}
+	});
+}
+
 describe('ensureLastResortPublished() mint single-flight', () => {
-	beforeEach(() => {
+	beforeEach(async () => {
+		mockWorkingProofMint();
+		const { resetKeyPackageProofBackoffForTests } = await import('./chatKeyPackages.svelte');
+		resetKeyPackageProofBackoffForTests();
 		fetchQueryMock.mockReset();
 		fetchQueryMock.mockResolvedValue([]);
 		publishKeyPackageMock.mockClear();
 		publishKeyPackageMock.mockResolvedValue({ last_resort: true });
 		makeKeyPackageRefMock.mockReset();
 		makeKeyPackageRefMock.mockResolvedValue(new Uint8Array([7]));
-		generateKeyPackageMock.mockReset();
-		generateKeyPackageMock.mockResolvedValue({
-			publicPackage: { leafNode: { lifetime: { notBefore: 1_700_000_000n } } },
-			privatePackage: {}
-		});
 		encodeMock.mockReset();
 		encodeMock.mockReturnValue(new Uint8Array([1]));
 		isLastResortKeyPackageMock.mockReset();
@@ -790,7 +815,10 @@ describe('ensureLastResortPublished() mint single-flight', () => {
 });
 
 describe('maintainReachability()', () => {
-	beforeEach(() => {
+	beforeEach(async () => {
+		mockWorkingProofMint();
+		const { resetKeyPackageProofBackoffForTests } = await import('./chatKeyPackages.svelte');
+		resetKeyPackageProofBackoffForTests();
 		fetchQueryMock.mockReset();
 		publishKeyPackageMock.mockClear();
 		publishKeyPackageMock.mockResolvedValue({ last_resort: true });
@@ -878,6 +906,38 @@ describe('maintainReachability()', () => {
 		expect(publishKeyPackageMock).not.toHaveBeenCalled();
 		expect(chatKeyPackagesStore.keyPackages).toHaveLength(0);
 		expect(reachabilityStore.uncoveredCoordinatorKeys).toEqual([COORD_A]);
+	});
+
+	test('auto-mint proof decline mints/publishes nothing, backs off auto prompts, and asked retries', async () => {
+		const {
+			chatKeyPackagesStore,
+			ensureLastResortPublished,
+			maintainReachability,
+			reachabilityStore
+		} = await import('./chatKeyPackages.svelte');
+		chatKeyPackagesStore.keyPackages = [];
+		listKnownCoordinatorKeysMock.mockReturnValue([COORD_A]);
+		serve({ [COORD_A]: [] });
+		requestAccountIdentityProofMock.mockRejectedValue(new Error('declined'));
+
+		await maintainReachability();
+		expect(requestAccountIdentityProofMock).toHaveBeenCalledTimes(1);
+		expect(chatKeyPackagesStore.keyPackages).toHaveLength(0);
+		expect(publishKeyPackageMock).not.toHaveBeenCalled();
+		expect(reachabilityStore.uncoveredCoordinatorKeys).toEqual([COORD_A]);
+
+		// A second automatic pass does not prompt the signer again.
+		await maintainReachability();
+		expect(requestAccountIdentityProofMock).toHaveBeenCalledTimes(1);
+		expect(publishKeyPackageMock).not.toHaveBeenCalled();
+
+		// Explicit user action retries the signer and succeeds.
+		requestAccountIdentityProofMock.mockResolvedValue(new Uint8Array(104).fill(8));
+		const result = await ensureLastResortPublished(COORD_A, { asked: true });
+		expect(result.kind).toBe('ready');
+		expect(requestAccountIdentityProofMock).toHaveBeenCalledTimes(2);
+		expect(publishKeyPackageMock).toHaveBeenCalledTimes(1);
+		expect(chatKeyPackagesStore.keyPackages).toHaveLength(1);
 	});
 
 	test('sweep re-checks immediately when the coordinator set changes, TTL or not', async () => {

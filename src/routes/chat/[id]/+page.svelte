@@ -185,7 +185,7 @@
 			// material instead of minting (and evicting) a new one. If another device
 			// already published one we don't hold, surface that as a multi-device
 			// prompt instead of silently taking over.
-			const result = await ensureLastResortPublished(targetCoordinator);
+			const result = await ensureLastResortPublished(targetCoordinator, { asked: true });
 			const keyPackageRef =
 				result.kind === 'foreign'
 					? await promptForeignLastResort(result.coordinatorKey)

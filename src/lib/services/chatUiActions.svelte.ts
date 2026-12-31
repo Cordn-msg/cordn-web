@@ -371,7 +371,8 @@ export async function makeReachableAction(coordinatorKey?: string): Promise<void
 	// honor a power user's flagged default if set; otherwise publish to the
 	// default coordinator (seeded on first run), so new users never pick one.
 	const result = await ensureLastResortPublished(
-		coordinatorKey || getDefaultChatCoordinator()?.pubkey || DEFAULT_CHAT_COORDINATOR_PUBKEY
+		coordinatorKey || getDefaultChatCoordinator()?.pubkey || DEFAULT_CHAT_COORDINATOR_PUBKEY,
+		{ asked: true }
 	);
 	if (result.kind === 'foreign') {
 		void promptForeignLastResort(result.coordinatorKey);
@@ -577,7 +578,10 @@ export async function requestGroupRepairAction(
 			// A repair goes out on the account's shared last-resort key, so any
 			// linked device can open the Welcome and the request does not mint a
 			// one-time package that only this install can use.
-			const shared = await ensureLastResortPublished(group.coordinatorKey, { force: true });
+			const shared = await ensureLastResortPublished(group.coordinatorKey, {
+				force: true,
+				asked: true
+			});
 			const keyPackageRef =
 				shared.kind === 'ready'
 					? shared.keyPackageRef

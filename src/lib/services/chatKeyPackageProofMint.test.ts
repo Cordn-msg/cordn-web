@@ -2,8 +2,8 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { decode, encode, keyPackageDecoder, keyPackageEncoder } from 'ts-mls';
 
-const secretKey = generateSecretKey();
-const accountHex = getPublicKey(secretKey);
+let secretKey = generateSecretKey();
+let accountHex = getPublicKey(secretKey);
 let signerFails = false;
 const signEventMock = vi.fn(
 	async (template: { kind: number; created_at: number; tags: string[][]; content: string }) => {
@@ -11,6 +11,9 @@ const signEventMock = vi.fn(
 		return finalizeEvent(template, secretKey);
 	}
 );
+const { withCoordinatorClientRetryMock } = vi.hoisted(() => ({
+	withCoordinatorClientRetryMock: vi.fn()
+}));
 
 vi.mock('$app/environment', () => ({ browser: false }));
 vi.mock('$lib/services/chatRuntime', () => ({
@@ -19,7 +22,7 @@ vi.mock('$lib/services/chatRuntime', () => ({
 		signer: { signEvent: (t: never) => signEventMock(t) }
 	}),
 	withCoordinatorClient: vi.fn(),
-	withCoordinatorClientRetry: vi.fn()
+	withCoordinatorClientRetry: withCoordinatorClientRetryMock
 }));
 vi.mock('$lib/services/accountManager.svelte', () => ({
 	manager: {
@@ -53,17 +56,24 @@ vi.mock('$lib/queries/chatKeyPackageQueries', () => ({
 	fetchCoordinatorAvailableKeyPackages: vi.fn(async () => [])
 }));
 
-import { createChatKeyPackage } from '$lib/services/chatKeyPackages.svelte';
-import { isLastResortKeyPackage } from '$lib/services/chatMlsUtils';
 import {
-	accountProofOfLeaf,
-	verifyLeafAccountIdentityProof
-} from '$lib/services/chatAccountIdentityProof';
+	chatKeyPackagesStore,
+	createChatKeyPackage,
+	KeyPackageProofDeclinedError,
+	resetKeyPackageProofBackoffForTests
+} from '$lib/services/chatKeyPackages.svelte';
+import { isLastResortKeyPackage } from '$lib/services/chatMlsUtils';
+import { verifyLeafAccountIdentityProof } from '$lib/services/chatAccountIdentityProof';
 
 describe('createChatKeyPackage account identity proof', () => {
 	beforeEach(() => {
 		signerFails = false;
+		secretKey = generateSecretKey();
+		accountHex = getPublicKey(secretKey);
 		signEventMock.mockClear();
+		withCoordinatorClientRetryMock.mockClear();
+		chatKeyPackagesStore.keyPackages = [];
+		resetKeyPackageProofBackoffForTests();
 	});
 
 	test('mints a last-resort key package carrying a valid leaf proof and outer 0x0004 marker', async () => {
@@ -91,10 +101,58 @@ describe('createChatKeyPackage account identity proof', () => {
 		).toBe(true);
 	});
 
-	test('falls back to an unproved key package when the signer declines or fails', async () => {
+	test('refuses to mint when the signer declines — persists and publishes nothing', async () => {
 		signerFails = true;
-		const { keyPackage } = await createChatKeyPackage({ isLastResort: true });
-		expect(isLastResortKeyPackage(keyPackage)).toBe(true);
-		expect(accountProofOfLeaf(keyPackage.leafNode.extensions)).toBeNull();
+		await expect(createChatKeyPackage({ isLastResort: true, asked: true })).rejects.toBeInstanceOf(
+			KeyPackageProofDeclinedError
+		);
+		expect(chatKeyPackagesStore.keyPackages).toHaveLength(0);
+		expect(withCoordinatorClientRetryMock).not.toHaveBeenCalled();
+	});
+
+	test('backs off automatic mint prompts after a decline; explicit asks and account switches retry', async () => {
+		signerFails = true;
+		await expect(createChatKeyPackage({ isLastResort: true })).rejects.toBeInstanceOf(
+			KeyPackageProofDeclinedError
+		);
+		expect(signEventMock).toHaveBeenCalledTimes(1);
+
+		// Automatic callers do not re-prompt for the rest of the session.
+		await expect(createChatKeyPackage({ isLastResort: true })).rejects.toBeInstanceOf(
+			KeyPackageProofDeclinedError
+		);
+		expect(signEventMock).toHaveBeenCalledTimes(1);
+		expect(chatKeyPackagesStore.keyPackages).toHaveLength(0);
+
+		// Switching accounts clears the session backoff (and uses the new account keypair).
+		secretKey = generateSecretKey();
+		accountHex = getPublicKey(secretKey);
+		signerFails = false;
+		const minted = await createChatKeyPackage({ isLastResort: true });
+		expect(signEventMock).toHaveBeenCalledTimes(2);
+		expect(
+			verifyLeafAccountIdentityProof(
+				accountHex,
+				minted.keyPackage.leafNode.signaturePublicKey,
+				minted.keyPackage.leafNode.extensions
+			)
+		).toBe(true);
+
+		// A fresh decline still allows an explicit `asked: true` retry on the same account.
+		signerFails = true;
+		await expect(createChatKeyPackage({ isLastResort: true })).rejects.toBeInstanceOf(
+			KeyPackageProofDeclinedError
+		);
+		expect(signEventMock).toHaveBeenCalledTimes(3);
+		signerFails = false;
+		const retried = await createChatKeyPackage({ isLastResort: true, asked: true });
+		expect(signEventMock).toHaveBeenCalledTimes(4);
+		expect(
+			verifyLeafAccountIdentityProof(
+				accountHex,
+				retried.keyPackage.leafNode.signaturePublicKey,
+				retried.keyPackage.leafNode.extensions
+			)
+		).toBe(true);
 	});
 });

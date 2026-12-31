@@ -33,7 +33,11 @@ const localProofKey = (accountHex: string) =>
 const utf8 = new TextDecoder();
 const verdictCache = new Map<string, boolean>();
 const memoryProofCache = new Map<string, Map<string, string>>();
-let confirmedTreeCache = new WeakMap<object, ReadonlySet<string>>();
+interface AccountProofTreeSummary {
+	confirmed: ReadonlySet<string>;
+	unconfirmed: ReadonlySet<string>;
+}
+let treeSummaryCache = new WeakMap<object, AccountProofTreeSummary>();
 
 export interface AccountProofSigner {
 	signEvent(template: {
@@ -358,12 +362,8 @@ export function ownUnprovedLeaf(state: ClientState, accountHex: string): LeafNod
 	}
 }
 
-/**
- * Pubkeys whose EVERY current tree leaf carries a valid account proof. Proof only
- * drives the key icon — never membership, messaging or invites.
- */
-export function getConfirmedAccountPubkeys(state: ClientState): ReadonlySet<string> {
-	const cached = confirmedTreeCache.get(state.ratchetTree);
+function summarizeAccountProofs(state: ClientState): AccountProofTreeSummary {
+	const cached = treeSummaryCache.get(state.ratchetTree);
 	if (cached) return cached;
 
 	const leafOk = new Map<string, boolean>();
@@ -378,14 +378,36 @@ export function getConfirmedAccountPubkeys(state: ClientState): ReadonlySet<stri
 	}
 
 	const confirmed = new Set<string>();
-	for (const [identity, ok] of leafOk) if (ok) confirmed.add(identity);
-	confirmedTreeCache.set(state.ratchetTree, confirmed);
-	return confirmed;
+	const unconfirmed = new Set<string>();
+	for (const [identity, ok] of leafOk) {
+		if (ok) confirmed.add(identity);
+		else unconfirmed.add(identity);
+	}
+	const summary = { confirmed, unconfirmed };
+	treeSummaryCache.set(state.ratchetTree, summary);
+	return summary;
+}
+
+/**
+ * Pubkeys whose EVERY current tree leaf carries a valid account proof.
+ * Informational only — never gates membership, messaging or invites.
+ */
+export function getConfirmedAccountPubkeys(state: ClientState): ReadonlySet<string> {
+	return summarizeAccountProofs(state).confirmed;
+}
+
+/**
+ * Current-tree pubkeys NOT fully proven: an account is here when at least one of
+ * its current leaves lacks a valid proof (the inverse of the all-leaves confirmed
+ * set, never covering former members who no longer hold a leaf). Display only.
+ */
+export function getUnconfirmedAccountPubkeys(state: ClientState): ReadonlySet<string> {
+	return summarizeAccountProofs(state).unconfirmed;
 }
 
 /** Test-only escape hatch to keep cache tests deterministic. */
 export function clearAccountIdentityProofCachesForTests(): void {
 	verdictCache.clear();
 	memoryProofCache.clear();
-	confirmedTreeCache = new WeakMap();
+	treeSummaryCache = new WeakMap();
 }

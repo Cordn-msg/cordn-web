@@ -38,7 +38,7 @@
 	import Trash2 from '@lucide/svelte/icons/trash-2';
 	import Ellipsis from '@lucide/svelte/icons/ellipsis';
 	import Info from '@lucide/svelte/icons/info';
-	import KeyRound from '@lucide/svelte/icons/key-round';
+	import ShieldAlert from '@lucide/svelte/icons/shield-alert';
 	import Pencil from '@lucide/svelte/icons/pencil';
 	import SmilePlus from '@lucide/svelte/icons/smile-plus';
 	import Pin from '@lucide/svelte/icons/pin';
@@ -49,7 +49,7 @@
 	import { publicWebOrigin } from '$lib/utils/appOrigin';
 	import { groupRouteId } from '$lib/services/chatGroupLinks.svelte';
 	import { decodeStoredGroupState, getChatGroup } from '$lib/services/chatGroups.svelte';
-	import { getConfirmedAccountPubkeys } from '$lib/services/chatAccountIdentityProof';
+	import { getUnconfirmedAccountPubkeys } from '$lib/services/chatAccountIdentityProof';
 	import { resolve } from '$app/paths';
 	import type { ChatMessage } from './chat.types';
 	import ChatInlineBody from '$lib/chat/ChatInlineBody.svelte';
@@ -155,12 +155,12 @@
 	const LONG_PRESS_MS = 400;
 
 	const isOwn = $derived(message.isOwn ?? false);
-	const isAccountKeyConfirmed = $derived.by(() => {
+	const isAccountKeyUnconfirmed = $derived.by(() => {
 		if (!groupId || !message.author) return false;
 		const group = getChatGroup(groupId);
 		if (!group) return false;
 		try {
-			return getConfirmedAccountPubkeys(decodeStoredGroupState(group)).has(
+			return getUnconfirmedAccountPubkeys(decodeStoredGroupState(group)).has(
 				message.author.toLowerCase()
 			);
 		} catch {
@@ -919,11 +919,13 @@
 						>
 							<span class="min-w-0 truncate">{displayName}</span>
 							<PetnameMark pubkey={message.author} class="size-3" />
-							{#if isAccountKeyConfirmed}
-								<span title="Account key confirmed on this MLS leaf">
-									<KeyRound
-										class="size-3 shrink-0 text-muted-foreground"
-										aria-label="Account key confirmed on this MLS leaf"
+							{#if isAccountKeyUnconfirmed}
+								<span
+									title="Key not confirmed: this member's group key has no confirmed link to their Nostr account yet"
+								>
+									<ShieldAlert
+										class="size-3 shrink-0 text-amber-600 dark:text-amber-400"
+										aria-label="Key not confirmed"
 									/>
 								</span>
 							{/if}
