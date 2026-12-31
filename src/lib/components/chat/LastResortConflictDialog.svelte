@@ -26,7 +26,7 @@
 		}
 		takingOver = true;
 		try {
-			const ref = await takeOverLastResort(coordinatorKey);
+			const ref = await takeOverLastResort(coordinatorKey, { asked: true });
 			toast.success('This device is now reachable for invites');
 			resolveForeignLastResortPrompt(ref);
 		} catch (error) {

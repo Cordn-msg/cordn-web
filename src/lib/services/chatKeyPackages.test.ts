@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+
+const toB64 = (text: string) => btoa(text);
 import {
 	CoordinatorReadBackoffError,
 	isCoordinatorReadBackoffError
@@ -28,7 +30,12 @@ const hasUnpublishedLastResortChangeMock = vi.fn((): boolean => false);
 const keyPackageDecoderMock = vi.fn();
 const privateKeyPackageDecoderMock = vi.fn();
 const makeKeyPackageRefMock = vi.fn();
-const generateKeyPackageMock = vi.fn();
+const generateKeyPackageWithKeyMock = vi.fn();
+const keygenMock = vi.fn();
+const requestAccountIdentityProofMock = vi.fn();
+const getCachedOwnProofMock = vi.fn();
+const cacheOwnProofMock = vi.fn();
+const buildProofLeafExtensionsMock = vi.fn();
 const encodeMock = vi.fn();
 const isLastResortKeyPackageMock = vi.fn();
 
@@ -39,7 +46,7 @@ vi.mock('ts-mls', async () => {
 		keyPackageDecoder: keyPackageDecoderMock,
 		privateKeyPackageDecoder: privateKeyPackageDecoderMock,
 		makeKeyPackageRef: makeKeyPackageRefMock,
-		generateKeyPackage: generateKeyPackageMock,
+		generateKeyPackageWithKey: generateKeyPackageWithKeyMock,
 		encode: encodeMock
 	};
 });
@@ -85,7 +92,19 @@ vi.mock('$lib/services/chatMlsUtils', () => ({
 	createCredential: vi.fn(),
 	ensureLastResortKeyPackageExtension: vi.fn(),
 	isLastResortKeyPackage: isLastResortKeyPackageMock,
-	getCordnCipherSuite: vi.fn(() => 1)
+	getCordnCipherSuite: vi.fn(async () => ({ signature: { keygen: keygenMock } }))
+}));
+
+const verifyLeafAccountIdentityProofMock = vi.fn(
+	(_identityHex: string, _mlsSignatureKey: Uint8Array, _leafExtensions: readonly unknown[]) => false
+);
+
+vi.mock('$lib/services/chatAccountIdentityProof', () => ({
+	buildProofLeafExtensions: buildProofLeafExtensionsMock,
+	cacheOwnProof: cacheOwnProofMock,
+	getCachedOwnProof: getCachedOwnProofMock,
+	requestAccountIdentityProof: requestAccountIdentityProofMock,
+	verifyLeafAccountIdentityProof: verifyLeafAccountIdentityProofMock
 }));
 
 vi.mock('$lib/services/multiDevice.svelte', () => ({
@@ -751,19 +770,32 @@ describe('summarizeCoordinatorReachability()', () => {
 	});
 });
 
+function mockWorkingProofMint() {
+	keygenMock.mockReset().mockResolvedValue({
+		publicKey: new Uint8Array(32).fill(5),
+		privateKey: new Uint8Array(32).fill(6)
+	});
+	requestAccountIdentityProofMock.mockReset().mockResolvedValue(new Uint8Array(104).fill(7));
+	getCachedOwnProofMock.mockReset().mockReturnValue(null);
+	cacheOwnProofMock.mockReset();
+	buildProofLeafExtensionsMock.mockReset().mockReturnValue([]);
+	generateKeyPackageWithKeyMock.mockReset().mockResolvedValue({
+		publicPackage: { leafNode: { lifetime: { notBefore: 1_700_000_000n } } },
+		privatePackage: {}
+	});
+}
+
 describe('ensureLastResortPublished() mint single-flight', () => {
-	beforeEach(() => {
+	beforeEach(async () => {
+		mockWorkingProofMint();
+		const { resetKeyPackageProofBackoffForTests } = await import('./chatKeyPackages.svelte');
+		resetKeyPackageProofBackoffForTests();
 		fetchQueryMock.mockReset();
 		fetchQueryMock.mockResolvedValue([]);
 		publishKeyPackageMock.mockClear();
 		publishKeyPackageMock.mockResolvedValue({ last_resort: true });
 		makeKeyPackageRefMock.mockReset();
 		makeKeyPackageRefMock.mockResolvedValue(new Uint8Array([7]));
-		generateKeyPackageMock.mockReset();
-		generateKeyPackageMock.mockResolvedValue({
-			publicPackage: { leafNode: { lifetime: { notBefore: 1_700_000_000n } } },
-			privatePackage: {}
-		});
 		encodeMock.mockReset();
 		encodeMock.mockReturnValue(new Uint8Array([1]));
 		isLastResortKeyPackageMock.mockReset();
@@ -790,7 +822,12 @@ describe('ensureLastResortPublished() mint single-flight', () => {
 });
 
 describe('maintainReachability()', () => {
-	beforeEach(() => {
+	beforeEach(async () => {
+		mockWorkingProofMint();
+		const { resetKeyPackageProofBackoffForTests } = await import('./chatKeyPackages.svelte');
+		resetKeyPackageProofBackoffForTests();
+		keyPackageDecoderMock.mockReset();
+		verifyLeafAccountIdentityProofMock.mockReset().mockReturnValue(false);
 		fetchQueryMock.mockReset();
 		publishKeyPackageMock.mockClear();
 		publishKeyPackageMock.mockResolvedValue({ last_resort: true });
@@ -812,7 +849,8 @@ describe('maintainReachability()', () => {
 	test('publishes the last-resort where a coordinator serves none and reports no gaps', async () => {
 		const { chatKeyPackagesStore, maintainReachability, reachabilityStore } =
 			await import('./chatKeyPackages.svelte');
-		chatKeyPackagesStore.keyPackages = [makeRecord('kp-lr', [], { isLastResort: true })];
+		const makeFit = installFakeKpFacts({ 'kp-lr': { proven: true } });
+		chatKeyPackagesStore.keyPackages = [makeFit('kp-lr', [])];
 		serve({
 			[COORD_A]: [],
 			[COORD_B]: [{ pk: OWNER, kp_ref: 'kp-lr', last_resort: true, at: 1 }]
@@ -880,9 +918,42 @@ describe('maintainReachability()', () => {
 		expect(reachabilityStore.uncoveredCoordinatorKeys).toEqual([COORD_A]);
 	});
 
+	test('auto-mint proof decline mints/publishes nothing, backs off auto prompts, and asked retries', async () => {
+		const {
+			chatKeyPackagesStore,
+			ensureLastResortPublished,
+			maintainReachability,
+			reachabilityStore
+		} = await import('./chatKeyPackages.svelte');
+		chatKeyPackagesStore.keyPackages = [];
+		listKnownCoordinatorKeysMock.mockReturnValue([COORD_A]);
+		serve({ [COORD_A]: [] });
+		requestAccountIdentityProofMock.mockRejectedValue(new Error('declined'));
+
+		await maintainReachability();
+		expect(requestAccountIdentityProofMock).toHaveBeenCalledTimes(1);
+		expect(chatKeyPackagesStore.keyPackages).toHaveLength(0);
+		expect(publishKeyPackageMock).not.toHaveBeenCalled();
+		expect(reachabilityStore.uncoveredCoordinatorKeys).toEqual([COORD_A]);
+
+		// A second automatic pass does not prompt the signer again.
+		await maintainReachability();
+		expect(requestAccountIdentityProofMock).toHaveBeenCalledTimes(1);
+		expect(publishKeyPackageMock).not.toHaveBeenCalled();
+
+		// Explicit user action retries the signer and succeeds.
+		requestAccountIdentityProofMock.mockResolvedValue(new Uint8Array(104).fill(8));
+		const result = await ensureLastResortPublished(COORD_A, { asked: true });
+		expect(result.kind).toBe('ready');
+		expect(requestAccountIdentityProofMock).toHaveBeenCalledTimes(2);
+		expect(publishKeyPackageMock).toHaveBeenCalledTimes(1);
+		expect(chatKeyPackagesStore.keyPackages).toHaveLength(1);
+	});
+
 	test('sweep re-checks immediately when the coordinator set changes, TTL or not', async () => {
 		const { chatKeyPackagesStore, sweepReachability } = await import('./chatKeyPackages.svelte');
-		chatKeyPackagesStore.keyPackages = [makeRecord('kp-lr', [], { isLastResort: true })];
+		const makeFit = installFakeKpFacts({ 'kp-lr': { proven: true } });
+		chatKeyPackagesStore.keyPackages = [makeFit('kp-lr', [])];
 		// Deterministic clock: the first sweep sees the daily TTL as expired no
 		// matter what earlier tests stamped; the second runs purely because the
 		// coordinator set changed.
@@ -906,6 +977,291 @@ describe('maintainReachability()', () => {
 		} finally {
 			nowSpy.mockRestore();
 		}
+	});
+});
+
+let lastMintedLifetime: { notBefore: bigint; notAfter: bigint } | undefined;
+
+/**
+ * Per-test fake KeyPackage bytes -> leaf facts: `verifyLeafAccountIdentityProof`
+ * is true only for leaves carrying a non-empty `extensions` array (`proven !== false`).
+ */
+function installFakeKpFacts(
+	entries: Record<string, { proven?: boolean; lifetimeDays?: number; mintedAtSec?: number }>
+) {
+	const nowSec = Math.floor(Date.now() / 1000);
+	const b64ByRef = new Map(Object.keys(entries).map((ref) => [ref, toB64(ref)]));
+	keyPackageDecoderMock.mockImplementation((bytes: Uint8Array) => {
+		const keyText = new TextDecoder().decode(bytes);
+		const spec = entries[keyText];
+		if (!spec) {
+			if (lastMintedLifetime && keyText === '\x01') {
+				return [
+					{
+						leafNode: {
+							credential: { identity: new TextEncoder().encode(OWNER) },
+							signaturePublicKey: new Uint8Array(32).fill(5),
+							extensions: [{ extensionType: 6 }],
+							lifetime: lastMintedLifetime
+						}
+					}
+				];
+			}
+			return undefined;
+		}
+		const mint = spec.mintedAtSec ?? nowSec;
+		const days = spec.lifetimeDays ?? 60;
+		return [
+			{
+				leafNode: {
+					credential: { identity: new TextEncoder().encode(OWNER) },
+					signaturePublicKey: new Uint8Array(32).fill(1),
+					extensions: spec.proven === false ? [] : [{ extensionType: 6 }],
+					lifetime: { notBefore: BigInt(mint - 86_400), notAfter: BigInt(mint + days * 86_400) }
+				}
+			}
+		];
+	});
+	verifyLeafAccountIdentityProofMock.mockImplementation(
+		(_identity: unknown, _sigKey: unknown, extensions: unknown) =>
+			Array.isArray(extensions) && extensions.length > 0
+	);
+	return (ref: string, coordinators: string[], overrides: Partial<StoredKeyPackageRecord> = {}) =>
+		makeRecord(ref, coordinators, {
+			isLastResort: true,
+			keyPackageBase64: b64ByRef.get(ref)!,
+			createdAt: (entries[ref]?.mintedAtSec ?? nowSec) * 1000,
+			...overrides
+		});
+}
+
+describe('last-resort fit-to-serve and rotation (Staircase fitToServe / KeyPackageReconciler)', () => {
+	beforeEach(async () => {
+		mockWorkingProofMint();
+		const { resetKeyPackageProofBackoffForTests } = await import('./chatKeyPackages.svelte');
+		resetKeyPackageProofBackoffForTests();
+		keyPackageDecoderMock.mockReset();
+		verifyLeafAccountIdentityProofMock.mockReset().mockReturnValue(false);
+		fetchQueryMock.mockReset();
+		publishKeyPackageMock.mockReset().mockResolvedValue({ last_resort: true });
+		makeKeyPackageRefMock.mockReset().mockResolvedValue(new Uint8Array([7]));
+		encodeMock.mockReset().mockReturnValue(new Uint8Array([1]));
+		isLastResortKeyPackageMock.mockReset().mockReturnValue(true);
+		lastMintedLifetime = undefined;
+		generateKeyPackageWithKeyMock.mockImplementation(
+			async (params: { lifetime: { notBefore: bigint; notAfter: bigint } }) => {
+				lastMintedLifetime = params.lifetime;
+				return {
+					publicPackage: { leafNode: { lifetime: params.lifetime } },
+					privatePackage: {}
+				};
+			}
+		);
+		listKnownCoordinatorKeysMock.mockReset().mockReturnValue([COORD_A, COORD_B]);
+		isAutoCoverageRetiredMock.mockReset().mockReturnValue(false);
+		withCoordinatorClientMock.mockClear();
+	});
+
+	test('fitToServe requires proof and half-life remaining within the chosen lifetime', async () => {
+		const nowSec = Math.floor(Date.now() / 1000);
+		const make = installFakeKpFacts({
+			unproved: { proven: false },
+			fresh: { proven: true, lifetimeDays: 60, mintedAtSec: nowSec },
+			overHalf: { proven: true, lifetimeDays: 60, mintedAtSec: nowSec - 20 * 86_400 },
+			pastHalf: { proven: true, lifetimeDays: 60, mintedAtSec: nowSec - 31 * 86_400 },
+			long100y: { proven: true, lifetimeDays: 36_500, mintedAtSec: nowSec },
+			short30: { proven: true, lifetimeDays: 30, mintedAtSec: nowSec }
+		});
+		const { isLastResortFitToServe } = await import('./chatKeyPackages.svelte');
+		expect(isLastResortFitToServe(make('unproved', []))).toBe(false);
+		expect(isLastResortFitToServe(make('fresh', []))).toBe(true);
+		expect(isLastResortFitToServe(make('overHalf', []))).toBe(true);
+		expect(isLastResortFitToServe(make('pastHalf', []))).toBe(false);
+		// Old ~100-year KPs are replaced down to the 60-day lifetime.
+		expect(isLastResortFitToServe(make('long100y', []))).toBe(false);
+		// A 30-day package is unfit while the account's choice is default 60.
+		expect(isLastResortFitToServe(make('short30', []))).toBe(false);
+	});
+
+	test('canonical pick prefers a fit package over an older published unproved one', async () => {
+		const make = installFakeKpFacts({
+			'kp-unproved': { proven: false, mintedAtSec: 1_700_000_000 },
+			'kp-fit': { proven: true, mintedAtSec: 1_700_010_000 }
+		});
+		const { chatKeyPackagesStore, getLastResortKeyPackageRef } =
+			await import('./chatKeyPackages.svelte');
+		chatKeyPackagesStore.keyPackages = [
+			make('kp-unproved', [COORD_A, COORD_B], { createdAt: 1_700_000_000_000 }),
+			make('kp-fit', [], { createdAt: 1_700_010_000_000 })
+		];
+		expect(getLastResortKeyPackageRef()).toBe('kp-fit');
+	});
+
+	test('pass replaces an unfit served last-resort with ONE fresh proven package on all eligible coordinators and withdraws old held ones', async () => {
+		const make = installFakeKpFacts({ 'kp-old': { proven: false, lifetimeDays: 100 } });
+		const removeMock = vi.fn().mockResolvedValue({});
+		withCoordinatorClientMock.mockImplementation(
+			(_account: unknown, _key: string, op: (c: unknown) => Promise<unknown>) =>
+				op({ RemoveKeyPackages: removeMock })
+		);
+		const {
+			chatKeyPackagesStore,
+			maintainReachability,
+			getLastResortKeyPackageRef,
+			reachabilityStore
+		} = await import('./chatKeyPackages.svelte');
+		const onMeta = (await import('./multiDevice.svelte')).onMetaStateChange as ReturnType<
+			typeof vi.fn
+		>;
+		chatKeyPackagesStore.keyPackages = [make('kp-old', [COORD_A])];
+		fetchQueryMock.mockImplementation((opts: { queryKey: string[] }) => {
+			const c = coordinatorKeyFromQueryKey(opts.queryKey);
+			return Promise.resolve(
+				c === COORD_A ? [{ pk: OWNER, kp_ref: 'kp-old', last_resort: true, at: 1 }] : []
+			);
+		});
+
+		await maintainReachability();
+
+		// Exactly one fresh last-resort minted and held.
+		const lastResorts = chatKeyPackagesStore.keyPackages.filter((kp) => kp.isLastResort);
+		expect(lastResorts).toHaveLength(2);
+		const nextRef = getLastResortKeyPackageRef();
+		expect(nextRef).toBeDefined();
+		expect(nextRef).not.toBe('kp-old');
+		// Published once on each of the two coordinators (2 total publishes).
+		expect(publishKeyPackageMock).toHaveBeenCalledTimes(2);
+		// Old held last-resort withdrawn on COORD_A where it was still listed; markers dropped.
+		expect(removeMock).toHaveBeenCalledWith({ kp_refs: ['kp-old'] });
+		const oldRecord = lastResorts.find((kp) => kp.keyPackageRef === 'kp-old')!;
+		expect(oldRecord.publishedCoordinatorKeys).not.toContain(COORD_A);
+		expect(onMeta).toHaveBeenCalled();
+		expect(reachabilityStore.uncoveredCoordinatorKeys).toEqual([]);
+
+		// Once coordinators serve the fit canonical, a later pass mints and publishes nothing.
+		const keygenBefore = keygenMock.mock.calls.length;
+		publishKeyPackageMock.mockClear();
+		fetchQueryMock.mockImplementation(() =>
+			Promise.resolve([{ pk: OWNER, kp_ref: nextRef, last_resort: true, at: 2 }])
+		);
+		await maintainReachability();
+		expect(keygenMock.mock.calls.length).toBe(keygenBefore);
+		expect(publishKeyPackageMock).not.toHaveBeenCalled();
+	});
+
+	test('unfit rotation never evicts on decline and never touches a foreign last-resort', async () => {
+		const make = installFakeKpFacts({ 'kp-old': { proven: false, lifetimeDays: 60 } });
+		const removeMock = vi.fn().mockResolvedValue({});
+		withCoordinatorClientMock.mockImplementation(
+			(_account: unknown, _key: string, op: (c: unknown) => Promise<unknown>) =>
+				op({ RemoveKeyPackages: removeMock })
+		);
+		const { chatKeyPackagesStore, maintainReachability } = await import('./chatKeyPackages.svelte');
+		chatKeyPackagesStore.keyPackages = [make('kp-old', [COORD_A])];
+		listKnownCoordinatorKeysMock.mockReturnValue([COORD_A, COORD_B]);
+		fetchQueryMock.mockImplementation((opts: { queryKey: string[] }) => {
+			const c = coordinatorKeyFromQueryKey(opts.queryKey);
+			return Promise.resolve(
+				c === COORD_A
+					? [{ pk: OWNER, kp_ref: 'kp-old', last_resort: true, at: 1 }]
+					: [{ pk: OWNER, kp_ref: 'kp-foreign', last_resort: true, at: 1 }]
+			);
+		});
+
+		// Automatic rotation declined: nothing published over old, signer not re-asked on next auto pass.
+		requestAccountIdentityProofMock.mockRejectedValue(new Error('declined'));
+		await maintainReachability();
+		await maintainReachability();
+		expect(requestAccountIdentityProofMock).toHaveBeenCalledTimes(1);
+		expect(publishKeyPackageMock).not.toHaveBeenCalled();
+
+		// Explicit pass retries and replaces only our held last-resort, never foreign on COORD_B.
+		requestAccountIdentityProofMock.mockResolvedValue(new Uint8Array(104).fill(8));
+		await maintainReachability({ publish: true, asked: true });
+		expect(publishKeyPackageMock).toHaveBeenCalledTimes(1);
+		expect(removeMock).not.toHaveBeenCalledWith({ kp_refs: ['kp-foreign'] });
+		const publishedRefs = publishKeyPackageMock.mock.calls.map(
+			(c) => (c[0] as { kp_ref: string }).kp_ref
+		);
+		expect(publishedRefs).not.toContain('kp-old');
+	});
+
+	test('explicit Rotate mints a fresh proven package and publishes it', async () => {
+		const { chatKeyPackagesStore, rotateLastResort, getLastResortKeyPackageRef } =
+			await import('./chatKeyPackages.svelte');
+		const make = installFakeKpFacts({
+			'kp-existing': { proven: true, mintedAtSec: 1_700_000_000 }
+		});
+		chatKeyPackagesStore.keyPackages = [make('kp-existing', [COORD_A])];
+		// Generated KP uses notBefore ~ now (newer than kp-existing), distinct ref via makeKeyPackageRefMock.
+		const ref = await rotateLastResort(COORD_A);
+		expect(ref).not.toBe('kp-existing');
+		expect(getLastResortKeyPackageRef()).toBe(ref);
+		expect(publishKeyPackageMock).toHaveBeenCalledTimes(1);
+		expect(requestAccountIdentityProofMock).toHaveBeenCalledTimes(1);
+		expect(
+			chatKeyPackagesStore.keyPackages.find((kp) => kp.keyPackageRef === 'kp-existing')!
+				.publishedCoordinatorKeys
+		).not.toContain(COORD_A);
+	});
+
+	test('lifetime choice 30 days forces fresh 30d package and follows newer replicated shared choice without fighting', async () => {
+		const nowSec = Math.floor(Date.now() / 1000);
+		const make = installFakeKpFacts({
+			'kp-60': { proven: true, lifetimeDays: 60, mintedAtSec: nowSec - 100 }
+		});
+		const {
+			chatKeyPackagesStore,
+			setKeyPackageLifetimeDays,
+			getKeyPackageLifetimeDays,
+			maintainReachability,
+			isLastResortFitToServe,
+			loadLastResortKeyPackage
+		} = await import('./chatKeyPackages.svelte');
+		chatKeyPackagesStore.keyPackages = [make('kp-60', [COORD_A])];
+		listKnownCoordinatorKeysMock.mockReturnValue([COORD_A]);
+		fetchQueryMock.mockImplementation(() =>
+			Promise.resolve([{ pk: OWNER, kp_ref: 'kp-60', last_resort: true, at: 1 }])
+		);
+
+		setKeyPackageLifetimeDays(30, OWNER);
+		await maintainReachability({ publish: false }); // join serialized chain after kicked pass
+		expect(getKeyPackageLifetimeDays(OWNER)).toBe(30);
+		const fresh = chatKeyPackagesStore.keyPackages.find((kp) => kp.keyPackageRef !== 'kp-60');
+		expect(fresh).toBeDefined();
+		expect(isLastResortFitToServe(fresh!, nowSec)).toBe(true);
+
+		// Replicated shared package with a 90-day span from a sibling wins when newer than every held proven mint.
+		makeKeyPackageRefMock.mockResolvedValueOnce(new Uint8Array(32).fill(0xab));
+		privateKeyPackageDecoderMock.mockReturnValueOnce([{}]);
+		// keyPackageDecoderMock for the incoming base64 gives a 90d span minted after everything held.
+		const repMintSec = nowSec + 10_000;
+		const repB64 = toB64('replicated-90');
+		const prevDecoderImpl = keyPackageDecoderMock.getMockImplementation();
+		keyPackageDecoderMock.mockImplementation((bytes: Uint8Array, offset?: number) => {
+			if (new TextDecoder().decode(bytes) === 'replicated-90') {
+				return [
+					{
+						leafNode: {
+							credential: { identity: new TextEncoder().encode(OWNER) },
+							signaturePublicKey: new Uint8Array(32).fill(9),
+							extensions: [{ extensionType: 6 }],
+							lifetime: {
+								notBefore: BigInt(repMintSec - 86_400),
+								notAfter: BigInt(repMintSec + 90 * 86_400)
+							}
+						}
+					}
+				];
+			}
+			return prevDecoderImpl ? prevDecoderImpl(bytes, offset) : undefined;
+		});
+		await loadLastResortKeyPackage({
+			keyPackage: repB64,
+			privateKeyPackage: toB64('pk'),
+			coordinators: [COORD_A]
+		});
+		expect(getKeyPackageLifetimeDays(OWNER)).toBe(90);
 	});
 });
 

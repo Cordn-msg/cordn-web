@@ -2,7 +2,6 @@ import {
 	base64ToBytes,
 	bytesToBase64,
 	encode,
-	generateKeyPackage,
 	generateKeyPackageWithKey,
 	keyPackageEncoder,
 	keyPackageDecoder,
@@ -10,8 +9,7 @@ import {
 	privateKeyPackageDecoder,
 	privateKeyPackageEncoder,
 	type KeyPackage,
-	type PrivateKeyPackage,
-	type LeafNodeExtension
+	type PrivateKeyPackage
 } from 'ts-mls';
 import {
 	CLI_CIPHERSUITE,
@@ -46,7 +44,8 @@ import {
 	buildProofLeafExtensions,
 	cacheOwnProof,
 	getCachedOwnProof,
-	requestAccountIdentityProof
+	requestAccountIdentityProof,
+	verifyLeafAccountIdentityProof
 } from '$lib/services/chatAccountIdentityProof';
 import { bytesToHex } from 'applesauce-core/helpers';
 import { queryClient } from '$lib/query-client';
@@ -334,6 +333,24 @@ function buildKeyPackageLabel(input: {
 	return `${suffix} ${input.ownerPubkey.slice(0, 8)}`;
 }
 
+export class KeyPackageProofDeclinedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = 'KeyPackageProofDeclinedError';
+	}
+}
+
+let proofBackoffOwnerPubkey = '';
+let autoMintProofDeclined = false;
+
+/** Test-only: clear session proof backoff, cached package facts, and lifetime choices. */
+export function resetKeyPackageProofBackoffForTests(): void {
+	proofBackoffOwnerPubkey = '';
+	autoMintProofDeclined = false;
+	keyPackageLifetimeChoices = {};
+	keyPackageFactsCache.clear();
+}
+
 export async function createChatKeyPackage(): Promise<{
 	record: StoredKeyPackageRecord;
 	keyPackage: KeyPackage;
@@ -343,6 +360,8 @@ export async function createChatKeyPackage(input: {
 	label?: string;
 	isLastResort?: boolean;
 	publishCoordinatorKey?: string;
+	/** Explicit user-initiated mint: retries the signer even after a decline. */
+	asked?: boolean;
 }): Promise<{
 	record: StoredKeyPackageRecord;
 	keyPackage: KeyPackage;
@@ -352,6 +371,7 @@ export async function createChatKeyPackage(input?: {
 	label?: string;
 	isLastResort?: boolean;
 	publishCoordinatorKey?: string;
+	asked?: boolean;
 }): Promise<{
 	record: StoredKeyPackageRecord;
 	keyPackage: KeyPackage;
@@ -359,50 +379,58 @@ export async function createChatKeyPackage(input?: {
 }> {
 	const account = requireActiveAccount('You must be logged in to create a key package');
 	const ownerPubkey = normalizePubKey(account.pubkey);
+	const asked = input?.asked ?? false;
+	if (proofBackoffOwnerPubkey !== ownerPubkey) {
+		proofBackoffOwnerPubkey = ownerPubkey;
+		autoMintProofDeclined = false;
+	}
+	if (!asked && autoMintProofDeclined) {
+		throw new KeyPackageProofDeclinedError(
+			'Account key proof signing was declined; automatic key package minting is paused for this session'
+		);
+	}
 	const cipherSuite = await getCipherSuite();
 	const nowSeconds = Math.floor(Date.now() / 1000);
+	const lifetimeDays = input?.isLastResort ? getKeyPackageLifetimeDays(ownerPubkey) : undefined;
 	const lifetime = {
 		notBefore: BigInt(nowSeconds) - KEY_PACKAGE_NOT_BEFORE_SLACK_SECONDS,
-		// ~100-year notAfter: effectively disables MLS-level key package expiry
-		notAfter: BigInt(nowSeconds + 3153600000)
+		// Last-resorts live for the chosen lifetime (60d default) and rotate at
+		// half-life; non-last-resort packages keep the long local lifetime.
+		notAfter: BigInt(nowSeconds + (lifetimeDays !== undefined ? lifetimeDays * 86_400 : 3153600000))
 	};
 	const outerExtensions = input?.isLastResort ? ensureLastResortKeyPackageExtension([]) : undefined;
 	const capabilities = createCordnMetadataCapabilities();
 
-	// Sign a kind-450 proof over a fresh leaf key before minting. A declined or
-	// failing external signer never blocks key-package creation.
-	let leafNodeExtensions: LeafNodeExtension[] | undefined;
-	let signatureKeyPair: Awaited<ReturnType<typeof cipherSuite.signature.keygen>> | undefined;
+	// Mandatory own proof (spec PR #26 §6.1): mint ONLY with a valid kind-450
+	// proof. A decline or failure never falls back to an unproved package and
+	// pauses automatic mint prompts for the session (explicit asks still retry).
+	const signatureKeyPair = await cipherSuite.signature.keygen();
+	let proof: Uint8Array;
 	try {
-		const keyPair = await cipherSuite.signature.keygen();
-		const cached = getCachedOwnProof(ownerPubkey, keyPair.publicKey);
-		const proof =
-			cached ?? (await requestAccountIdentityProof(account.signer, ownerPubkey, keyPair.publicKey));
-		if (!cached) cacheOwnProof(ownerPubkey, keyPair.publicKey, proof);
-		leafNodeExtensions = buildProofLeafExtensions(proof, []);
-		signatureKeyPair = keyPair;
+		const cached = getCachedOwnProof(ownerPubkey, signatureKeyPair.publicKey);
+		proof =
+			cached ??
+			(await requestAccountIdentityProof(account.signer, ownerPubkey, signatureKeyPair.publicKey));
+		if (!cached) cacheOwnProof(ownerPubkey, signatureKeyPair.publicKey, proof);
 	} catch (error) {
-		console.warn('Account identity proof skipped for key package:', errorMessage(error));
+		autoMintProofDeclined = true;
+		console.warn('Account identity proof failed; key package not minted:', errorMessage(error));
+		throw new KeyPackageProofDeclinedError(
+			`Account key proof was not confirmed; no key package was minted (${errorMessage(error)})`
+		);
 	}
+	autoMintProofDeclined = false;
+	const leafNodeExtensions = buildProofLeafExtensions(proof, []);
 
-	const generated =
-		leafNodeExtensions && signatureKeyPair
-			? await generateKeyPackageWithKey({
-					credential: createCredential(ownerPubkey),
-					cipherSuite,
-					capabilities,
-					lifetime,
-					extensions: outerExtensions,
-					leafNodeExtensions,
-					signatureKeyPair
-				})
-			: await generateKeyPackage({
-					credential: createCredential(ownerPubkey),
-					cipherSuite,
-					capabilities,
-					extensions: outerExtensions,
-					lifetime
-				});
+	const generated = await generateKeyPackageWithKey({
+		credential: createCredential(ownerPubkey),
+		cipherSuite,
+		capabilities,
+		lifetime,
+		extensions: outerExtensions,
+		leafNodeExtensions,
+		signatureKeyPair
+	});
 	const isLastResort = isLastResortKeyPackage(generated.publicPackage);
 
 	const keyPackageRef = bytesToHex(
@@ -461,15 +489,19 @@ let lastResortMintInFlight: Promise<StoredKeyPackageRecord> | null = null;
  * manual click can race, and a second mint would evict the first from every
  * coordinator (quota = 1) — stranding pending invites that cited it.
  */
-function getOrMintLastResort(ownerPubkey: string): Promise<StoredKeyPackageRecord> {
-	const existing = pickLastResortRecord(ownerPubkey);
-	if (existing) return Promise.resolve(existing);
-	lastResortMintInFlight ??= createChatKeyPackage({ isLastResort: true })
+function mintFreshLastResort(asked: boolean): Promise<StoredKeyPackageRecord> {
+	lastResortMintInFlight ??= createChatKeyPackage({ isLastResort: true, asked })
 		.then((created) => created.record)
 		.finally(() => {
 			lastResortMintInFlight = null;
 		});
 	return lastResortMintInFlight;
+}
+
+function getOrMintLastResort(ownerPubkey: string, asked = false): Promise<StoredKeyPackageRecord> {
+	const existing = pickLastResortRecord(ownerPubkey);
+	if (existing) return Promise.resolve(existing);
+	return mintFreshLastResort(asked);
 }
 
 /**
@@ -510,13 +542,15 @@ export async function detectForeignKeyPackage(coordinatorKey: string): Promise<b
  * The coordinator keeps ONE last-resort per identity (quota eviction, see
  * references/cordn enforceKeyPackageQuota). Publishing a second last-resort
  * silently removes the first, stranding pending join requests / invites that
- * referenced it — so this MUST NOT publish when the coordinator already holds
- * a last-resort for this identity.
+ * referenced it — so this MUST NOT publish over a FOREIGN last-resort (one we
+ * do not hold). Publishing our own canonical fit package over another package
+ * of ours we hold is safe and used to align or replace unfit ones.
  *
  * Resolution order:
- *  1. local last-resort already marked published to this coordinator -> reuse.
+ *  1. fit canonical last-resort already marked published here -> reuse.
  *  2. coordinator query (ListAvailableKeyPackages, my identity's last-resort):
- *     - present and held locally -> reuse (re-marks the local claim on drift).
+ *     - present and held locally -> publish fit canonical if different, else
+ *       re-mark the local claim on drift.
  *     - present but NOT held locally -> 'foreign' (another device published it;
  *       caller must prompt link/take-over; never auto-publish).
  *     - absent -> publish a held local last-resort, or mint one if we have none.
@@ -525,14 +559,18 @@ export async function detectForeignKeyPackage(coordinatorKey: string): Promise<b
  * has pulled the canonical last-resort via loadLastResortKeyPackage holds it
  * locally, so it is reused instead of minted. Linking itself is the caller's
  * job (multi-device flow), not done inline here.
+ *
+ * `options.asked`: explicit user actions set it so a prior proof-prompt decline
+ * does not block this mint; automatic passes omit it and back off for the session.
  */
 export async function ensureLastResortPublished(
 	coordinatorKey: string,
-	options: { force?: boolean } = {}
+	options: { force?: boolean; asked?: boolean } = {}
 ): Promise<EnsureLastResortResult> {
 	const ownerPubkey = normalizePubKey(getActivePubkey());
 	const normalizedCoordinator = normalizePubKey(coordinatorKey);
 
+	const canonical = pickLastResortRecord(ownerPubkey);
 	// 1. Already published to this coordinator and held locally.
 	const localAlreadyPublished = chatKeyPackagesStore.keyPackages.find(
 		(entry) =>
@@ -540,7 +578,12 @@ export async function ensureLastResortPublished(
 			normalizePubKey(entry.ownerPubkey) === ownerPubkey &&
 			entry.publishedCoordinatorKeys.includes(normalizedCoordinator)
 	);
-	if (localAlreadyPublished) {
+	if (
+		localAlreadyPublished &&
+		(isLastResortFitToServe(localAlreadyPublished) ||
+			!canonical ||
+			canonical.keyPackageRef === localAlreadyPublished.keyPackageRef)
+	) {
 		return { kind: 'ready', keyPackageRef: localAlreadyPublished.keyPackageRef };
 	}
 
@@ -562,6 +605,14 @@ export async function ensureLastResortPublished(
 			(entry) => entry.keyPackageRef === coordinatorLastResort.kp_ref
 		);
 		if (heldLocally) {
+			if (
+				canonical &&
+				canonical.keyPackageRef !== coordinatorLastResort.kp_ref &&
+				isLastResortFitToServe(canonical)
+			) {
+				await publishChatKeyPackage(canonical.keyPackageRef, normalizedCoordinator);
+				return { kind: 'ready', keyPackageRef: canonical.keyPackageRef };
+			}
 			// Reconcile drift: published remotely but our local record lost the
 			// coordinator marker. Re-mark it rather than re-publish, and establish
 			// the coordinator relationship so the list stays consistent with the kp
@@ -586,23 +637,41 @@ export async function ensureLastResortPublished(
 
 	// 3. Coordinator has no last-resort for us -> safe to publish ours, minting
 	// one first if the device holds none (single-flight, see getOrMintLastResort).
-	const lastResort = await getOrMintLastResort(ownerPubkey);
+	const lastResort = await getOrMintLastResort(ownerPubkey, options.asked ?? false);
 	await publishChatKeyPackage(lastResort.keyPackageRef, normalizedCoordinator);
 	return { kind: 'ready', keyPackageRef: lastResort.keyPackageRef };
 }
 
 /**
- * Explicit last-resort take-over: publish this device's last-resort to
- * `coordinatorKey`, evicting whatever foreign last-resort is there. Only the
- * user-facing conflict prompt should call this — ensureLastResortPublished
- * refuses to publish over a foreign one. Returns the published ref.
+ * Last-resort take-over: publish this device's last-resort to `coordinatorKey`,
+ * evicting whatever foreign last-resort is there. User-facing conflict prompts
+ * pass `{ asked: true }` so they still prompt after an earlier proof decline;
+ * automatic callers omit it. Returns the published ref.
  */
-export async function takeOverLastResort(coordinatorKey: string): Promise<string> {
+export async function takeOverLastResort(
+	coordinatorKey: string,
+	options: { asked?: boolean } = {}
+): Promise<string> {
 	const ownerPubkey = normalizePubKey(getActivePubkey());
 	const normalizedCoordinator = normalizePubKey(coordinatorKey);
-	const lastResort = await getOrMintLastResort(ownerPubkey);
+	const lastResort = await getOrMintLastResort(ownerPubkey, options.asked ?? false);
 	await publishChatKeyPackage(lastResort.keyPackageRef, normalizedCoordinator);
 	return lastResort.keyPackageRef;
+}
+
+/**
+ * Explicit user rotation of the last-resort: always mints a fresh proved
+ * package with the chosen lifetime and publishes it on `coordinatorKey`.
+ * Distinct from takeOverLastResort, which reuses held canonical material.
+ */
+export async function rotateLastResort(coordinatorKey: string): Promise<string> {
+	const created = await createChatKeyPackage({
+		isLastResort: true,
+		label: 'Last resort',
+		asked: true
+	});
+	await publishChatKeyPackage(created.record.keyPackageRef, coordinatorKey);
+	return created.record.keyPackageRef;
 }
 
 export function decodeStoredKeyPackage(record: StoredKeyPackageRecord): {
@@ -833,7 +902,7 @@ export async function removeOrphanedLastResortPackage(
 		await publishChatKeyPackage(canonical.keyPackageRef, normalizedCoordinator);
 		return undefined;
 	}
-	return ensureLastResortPublished(normalizedCoordinator);
+	return ensureLastResortPublished(normalizedCoordinator, { asked: true });
 }
 
 let lastReconciledOwnerPubkey = '';
@@ -986,10 +1055,188 @@ async function markKeyPackagePublished(
  * replicates — peers' repair would publish the stale sticky package right
  * back over it.
  */
+interface KeyPackageFacts {
+	proven: boolean;
+	notBefore?: number;
+	notAfter?: number;
+	/** Unix seconds (`notBefore` plus the 24h clock-skew backdate). */
+	mintedAt?: number;
+	lifetimeDays?: number;
+}
+
+const KEY_PACKAGE_LIFETIME_SKEW_SECONDS = Number(KEY_PACKAGE_NOT_BEFORE_SLACK_SECONDS);
+const KEY_PACKAGE_LIFETIME_DAY_TOLERANCE_SECONDS = 3_600;
+const keyPackageFactsCache = new Map<string, KeyPackageFacts>();
+
+function keyPackageFactsOf(record: StoredKeyPackageRecord): KeyPackageFacts {
+	const cached = keyPackageFactsCache.get(record.keyPackageRef);
+	if (cached) return cached;
+	let facts: KeyPackageFacts = { proven: false };
+	try {
+		const decoded = keyPackageDecoder(base64ToBytes(record.keyPackageBase64), 0);
+		const leaf = decoded?.[0]?.leafNode;
+		if (leaf) {
+			const identity =
+				leaf.credential && 'identity' in leaf.credential
+					? new TextDecoder().decode(leaf.credential.identity)
+					: '';
+			const notBefore = leaf.lifetime ? Number(leaf.lifetime.notBefore) : undefined;
+			const notAfter = leaf.lifetime ? Number(leaf.lifetime.notAfter) : undefined;
+			const mintedAt =
+				notBefore !== undefined ? notBefore + KEY_PACKAGE_LIFETIME_SKEW_SECONDS : undefined;
+			const span =
+				notAfter !== undefined && mintedAt !== undefined ? notAfter - mintedAt : undefined;
+			const lifetimeDays =
+				span !== undefined
+					? KEY_PACKAGE_LIFETIME_DAY_CHOICES.find(
+							(days) => Math.abs(span - days * 86_400) <= KEY_PACKAGE_LIFETIME_DAY_TOLERANCE_SECONDS
+						)
+					: undefined;
+			facts = {
+				proven: Boolean(
+					identity &&
+					verifyLeafAccountIdentityProof(identity, leaf.signaturePublicKey, leaf.extensions)
+				),
+				notBefore,
+				notAfter,
+				mintedAt,
+				lifetimeDays
+			};
+		}
+	} catch {
+		facts = { proven: false };
+	}
+	if (keyPackageFactsCache.size >= 512) {
+		const first = keyPackageFactsCache.keys().next().value;
+		if (first !== undefined) keyPackageFactsCache.delete(first);
+	}
+	keyPackageFactsCache.set(record.keyPackageRef, facts);
+	return facts;
+}
+
+interface LastResortLifetimeChoice {
+	days: number;
+	/** Unix seconds; set when a choice was made locally or followed from a shared package. */
+	chosenAt?: number;
+}
+
+const LAST_RESORT_LIFETIME_KEY = 'cordn.keyPackageLifetime';
+export const KEY_PACKAGE_LIFETIME_DAY_CHOICES = [30, 60, 90] as const;
+const DEFAULT_KEY_PACKAGE_LIFETIME_DAYS = 60;
+let keyPackageLifetimeChoices: Record<string, LastResortLifetimeChoice> | null = null;
+
+function loadKeyPackageLifetimeChoices(): Record<string, LastResortLifetimeChoice> {
+	if (!keyPackageLifetimeChoices) {
+		keyPackageLifetimeChoices = {};
+		if (browser) {
+			try {
+				keyPackageLifetimeChoices = JSON.parse(
+					localStorage.getItem(LAST_RESORT_LIFETIME_KEY) ?? '{}'
+				) as Record<string, LastResortLifetimeChoice>;
+			} catch {
+				/* corrupted -> start empty */
+			}
+		}
+	}
+	return keyPackageLifetimeChoices;
+}
+
+function saveKeyPackageLifetimeChoice(owner: string, choice: LastResortLifetimeChoice): void {
+	const choices = loadKeyPackageLifetimeChoices();
+	choices[owner] = choice;
+	if (browser) localStorage.setItem(LAST_RESORT_LIFETIME_KEY, JSON.stringify(choices));
+}
+
+function isLifetimeChoiceDays(value: number): boolean {
+	return (KEY_PACKAGE_LIFETIME_DAY_CHOICES as readonly number[]).includes(value);
+}
+
+export function getKeyPackageLifetimeDays(ownerPubkey?: string): number {
+	const rawOwner = ownerPubkey ?? manager.getActive()?.pubkey;
+	const stored = rawOwner
+		? loadKeyPackageLifetimeChoices()[normalizePubKey(rawOwner)]?.days
+		: undefined;
+	return stored !== undefined && isLifetimeChoiceDays(stored)
+		? stored
+		: DEFAULT_KEY_PACKAGE_LIFETIME_DAYS;
+}
+
+/**
+ * Choose how long new last-resort key packages live (30/60/90 days). `chosenAt`
+ * moves past every held package's mint time so the next reconcile mints a new
+ * package for the choice instead of reusing an older one.
+ */
+export function setKeyPackageLifetimeDays(days: number, ownerPubkey?: string): void {
+	if (!isLifetimeChoiceDays(days))
+		throw new Error('Key package lifetime must be 30, 60 or 90 days');
+	const owner = normalizePubKey(ownerPubkey ?? getActivePubkey());
+	if (days === getKeyPackageLifetimeDays(owner)) return;
+	const newestHeldMinted = chatKeyPackagesStore.keyPackages.reduce((max, kp) => {
+		if (!kp.isLastResort || normalizePubKey(kp.ownerPubkey) !== owner) return max;
+		return Math.max(max, keyPackageFactsOf(kp).mintedAt ?? 0);
+	}, 0);
+	const chosenAt = Math.max(Math.floor(Date.now() / 1000), newestHeldMinted + 1);
+	saveKeyPackageLifetimeChoice(owner, { days, chosenAt });
+	void maintainReachability({ publish: getAutoPublishKeyPackages() }).catch(() => undefined);
+}
+
+/**
+ * Staircase's fitToServe: a shared last-resort is fit to serve while it carries
+ * a current-wording proof for its account and has more than half of the chosen
+ * lifetime left (and was not minted longer than the chosen setting). Packages
+ * with no lifetime field keep serving once proven, matching Staircase.
+ */
+export function isLastResortFitToServe(
+	record: StoredKeyPackageRecord,
+	nowSeconds = Math.floor(Date.now() / 1000)
+): boolean {
+	const facts = keyPackageFactsOf(record);
+	if (!facts.proven) return false;
+	if (facts.notAfter === undefined) return true;
+	const days = getKeyPackageLifetimeDays(record.ownerPubkey);
+	const chosen = loadKeyPackageLifetimeChoices()[normalizePubKey(record.ownerPubkey)]?.chosenAt;
+	if (chosen !== undefined && (facts.mintedAt ?? 0) < chosen) return false;
+	if (facts.lifetimeDays !== undefined && facts.lifetimeDays !== days) return false;
+	const left = facts.notAfter - nowSeconds;
+	return left > (days * 86_400) / 2 && left <= (days + 1) * 86_400;
+}
+
+/** The lifetime choice travels inside a replicated package's mint span (newest proven mint wins). */
+function followLastResortLifetime(record: StoredKeyPackageRecord, owner: string): void {
+	const facts = keyPackageFactsOf(record);
+	if (!facts.proven || facts.lifetimeDays === undefined || facts.mintedAt === undefined) return;
+	const current = loadKeyPackageLifetimeChoices()[owner];
+	if ((current?.chosenAt ?? 0) > facts.mintedAt) return;
+	const mintedAt = facts.mintedAt;
+	const newerHeld = chatKeyPackagesStore.keyPackages.some((other) => {
+		if (
+			!other.isLastResort ||
+			normalizePubKey(other.ownerPubkey) !== owner ||
+			other.keyPackageRef === record.keyPackageRef
+		)
+			return false;
+		const f = keyPackageFactsOf(other);
+		return (
+			f.proven &&
+			f.mintedAt !== undefined &&
+			(f.mintedAt > mintedAt ||
+				(f.mintedAt === mintedAt && other.keyPackageRef > record.keyPackageRef))
+		);
+	});
+	if (newerHeld) return;
+	saveKeyPackageLifetimeChoice(owner, { days: facts.lifetimeDays, chosenAt: mintedAt });
+}
+
 function pickLastResortRecord(ownerPubkey: string): StoredKeyPackageRecord | undefined {
-	const candidates = chatKeyPackagesStore.keyPackages
-		.filter((kp) => kp.isLastResort && normalizePubKey(kp.ownerPubkey) === ownerPubkey)
-		.sort((a, b) => b.createdAt - a.createdAt);
+	const held = chatKeyPackagesStore.keyPackages.filter(
+		(kp) => kp.isLastResort && normalizePubKey(kp.ownerPubkey) === ownerPubkey
+	);
+	// Staircase's canonicalLastResort: fit packages outrank proven-only ones,
+	// which outrank any held package, so linked devices converge on a proven one.
+	let pool = held.filter((kp) => isLastResortFitToServe(kp));
+	if (pool.length === 0) pool = held.filter((kp) => keyPackageFactsOf(kp).proven);
+	if (pool.length === 0) pool = held;
+	const candidates = pool.sort((a, b) => b.createdAt - a.createdAt);
 	const baseline = getLastResortClaimBaseline(ownerPubkey);
 	const stickyIdx = baseline
 		? candidates.findIndex((kp) => kp.keyPackageRef === baseline.keyPackageRef)
@@ -1180,6 +1427,7 @@ export async function loadLastResortKeyPackage(entry: LastResortKeyPackageEntry)
 		createdAt: timestamp,
 		publishedCoordinatorKeys: coordinators
 	};
+	followLastResortLifetime(record, ownerPubkey);
 	await setKeyPackages([record, ...chatKeyPackagesStore.keyPackages]);
 	// Establish each coordinator relationship so they appear in the coordinator
 	// list + operational queries — idempotent if already known.
@@ -1423,8 +1671,10 @@ function reachabilityFingerprint(ownerPubkey: string): string {
 
 /**
  * Keep the account reachable on every known coordinator: verify what each one
- * serves for us, then (unless opted out) publish the local last-resort where it
- * is missing — the staircase KeyPackageReconciler model, last-resort only (it
+ * serves for us, then (unless opted out) publish the canonical fit last-resort
+ * where it is missing, converge onto it over other held last-resorts, withdraw
+ * older held duplicates, and mint one fresh proven package per pass to replace
+ * an unfit held last-resort — the staircase KeyPackageReconciler model, last-resort only (it
  * is the one package the meta document replicates, so every device can process
  * a Welcome against it). A foreign last-resort is only taken over by a fresh
  * install that is invitable nowhere after a 24-hour grace; otherwise never
@@ -1432,7 +1682,9 @@ function reachabilityFingerprint(ownerPubkey: string): string {
  * {@link reachabilityStore} summary from what was verified: a failed publish or
  * an opted-out run leaves the coordinator listed as uncovered.
  */
-export async function maintainReachability(options: { publish?: boolean } = {}): Promise<void> {
+export async function maintainReachability(
+	options: { publish?: boolean; asked?: boolean } = {}
+): Promise<void> {
 	// Serialize passes (startup, heartbeat sweep, callout button): each caller
 	// gets a full pass, in order, without interleaved store writes.
 	const run = maintainReachabilityChain.then(() => runMaintainReachability(options));
@@ -1440,7 +1692,56 @@ export async function maintainReachability(options: { publish?: boolean } = {}):
 	return run;
 }
 
-async function runMaintainReachability(options: { publish?: boolean }): Promise<void> {
+async function withdrawOlderServedLastResorts(
+	coordinatorKey: string,
+	entries: readonly { pk: string; kp_ref: string; last_resort: boolean }[] | undefined,
+	canonicalRef: string | undefined,
+	heldRefs: ReadonlySet<string>,
+	ownerPubkey: string
+): Promise<void> {
+	if (!entries || !canonicalRef) return;
+	// Only packages whose private half we hold are ours to withdraw; never
+	// another holder's packages. Some coordinators list old beside new.
+	const older = entries
+		.filter(
+			(entry) =>
+				normalizePubKey(entry.pk) === ownerPubkey &&
+				entry.last_resort &&
+				entry.kp_ref !== canonicalRef &&
+				heldRefs.has(entry.kp_ref)
+		)
+		.map((entry) => entry.kp_ref);
+	if (older.length === 0) return;
+	try {
+		const account = requireActiveAccount('Logged out');
+		await withCoordinatorClient(account, coordinatorKey, (client) =>
+			client.RemoveKeyPackages({ kp_refs: older })
+		);
+		await setKeyPackages(
+			chatKeyPackagesStore.keyPackages.map((entry) =>
+				older.includes(entry.keyPackageRef) &&
+				entry.publishedCoordinatorKeys.includes(coordinatorKey)
+					? {
+							...entry,
+							publishedCoordinatorKeys: entry.publishedCoordinatorKeys.filter(
+								(key) => key !== coordinatorKey
+							)
+						}
+					: entry
+			)
+		);
+	} catch (error) {
+		console.debug(
+			`[key-packages] maintain: could not withdraw older last-resorts on ${getCoordinatorLabel(coordinatorKey)}`,
+			errorMessage(error)
+		);
+	}
+}
+
+async function runMaintainReachability(options: {
+	publish?: boolean;
+	asked?: boolean;
+}): Promise<void> {
 	if (!manager.getActive()) return;
 	const ownerPubkey = normalizePubKey(getActivePubkey());
 	const publish = options.publish ?? getAutoPublishKeyPackages();
@@ -1556,9 +1857,33 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 			const first = seen[coordinatorKey];
 			return first?.ref === summary.lastResort.ref && now - first.at >= FOREIGN_ADOPTION_GRACE_MS;
 		});
+	// Replace an unfit held last-resort (unproved, or outside its fit window) once
+	// per pass BEFORE the per-coordinator fan-out so parallel legs never mint one
+	// each. Only coordinators that serve none or one of our held last-resorts
+	// qualify — a foreign last-resort is never rotated through this branch.
+	if (publish) {
+		const canonical = pickLastResortRecord(ownerPubkey);
+		const needsUnfitMint =
+			canonical !== undefined &&
+			!isLastResortFitToServe(canonical) &&
+			activeObservations.some(
+				({ summary }) => summary !== undefined && (!summary.lastResort || summary.lastResort.held)
+			);
+		if (needsUnfitMint) {
+			try {
+				await mintFreshLastResort(options.asked ?? false);
+			} catch (error) {
+				console.warn(
+					'[key-packages] maintain: could not replace unfit last-resort with a proven one',
+					errorMessage(error)
+				);
+			}
+		}
+	}
+
 	let adoptedOne = false;
 	const stillUncovered = await Promise.all(
-		activeObservations.map(async ({ coordinatorKey, summary }) => {
+		activeObservations.map(async ({ coordinatorKey, entries, summary }) => {
 			if (!summary) return undefined; // unverifiable: neither a trigger nor a target
 			const uncovered = !summary.reachable;
 			// Observe-only (opted out): report, never write — the paths below
@@ -1576,7 +1901,7 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 					now - first.at >= FOREIGN_ADOPTION_GRACE_MS
 				) {
 					try {
-						await takeOverLastResort(coordinatorKey);
+						await takeOverLastResort(coordinatorKey, { asked: false });
 						adoptedOne = true;
 						return undefined;
 					} catch (error) {
@@ -1592,9 +1917,25 @@ async function runMaintainReachability(options: { publish?: boolean }): Promise<
 				return uncovered ? coordinatorKey : undefined;
 			}
 			try {
-				// Reuses (and re-marks on drift) a held last-resort, publishes
-				// where one is missing; refuses foreign ones on its own observation.
-				await ensureLastResortPublished(coordinatorKey);
+				// Converge on the canonical fit pick wherever the coordinator serves
+				// none or another held last-resort of ours; only mint when nothing
+				// is held at all. Foreign ones were handled above.
+				const canonical = pickLastResortRecord(ownerPubkey);
+				if (
+					canonical &&
+					(!summary.lastResort || summary.lastResort.ref !== canonical.keyPackageRef)
+				) {
+					await publishChatKeyPackage(canonical.keyPackageRef, coordinatorKey);
+				} else {
+					await ensureLastResortPublished(coordinatorKey, { asked: options.asked ?? false });
+				}
+				await withdrawOlderServedLastResorts(
+					coordinatorKey,
+					entries,
+					canonical?.keyPackageRef,
+					heldRefs,
+					ownerPubkey
+				);
 				if (adoptingFleet) adoptedOne = true;
 				return undefined;
 			} catch (error) {

@@ -70,22 +70,22 @@
 	import EyeOff from '@lucide/svelte/icons/eye-off';
 	import Crown from '@lucide/svelte/icons/crown';
 	import Shield from '@lucide/svelte/icons/shield';
-	import KeyRound from '@lucide/svelte/icons/key-round';
+	import ShieldAlert from '@lucide/svelte/icons/shield-alert';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
 	import UserRoundX from '@lucide/svelte/icons/user-round-x';
 	import { resolveGroupLocator } from '$lib/utils/groupShareLink';
 	import { groupRouteId } from '$lib/services/chatGroupLinks.svelte';
-	import { getConfirmedAccountPubkeys } from '$lib/services/chatAccountIdentityProof';
+	import { getUnconfirmedAccountPubkeys } from '$lib/services/chatAccountIdentityProof';
 
 	let { params } = $props();
 
 	const gid = $derived(resolveGroupLocator(params.id, page.url.searchParams).gid);
 	const group = $derived.by(() => (gid ? getChatGroup(gid) : undefined) ?? listChatGroups()[0]);
 	const members = $derived.by(() => (group ? listChatGroupMembers(group.id) : []));
-	const confirmedPubkeys = $derived.by(() => {
+	const unconfirmedPubkeys = $derived.by(() => {
 		if (!group) return new Set<string>();
 		try {
-			return getConfirmedAccountPubkeys(decodeStoredGroupState(group));
+			return getUnconfirmedAccountPubkeys(decodeStoredGroupState(group));
 		} catch {
 			return new Set<string>();
 		}
@@ -996,11 +996,13 @@
 										<div class="flex flex-wrap items-center gap-2">
 											<div class="flex min-w-0 flex-1 items-center gap-1.5">
 												<ProfileCard pubkey={member.stablePubkey} />
-												{#if confirmedPubkeys.has(member.stablePubkey)}
-													<span title="Account key confirmed on this MLS leaf">
-														<KeyRound
-															class="size-3.5 shrink-0 text-muted-foreground"
-															aria-label="Account key confirmed on this MLS leaf"
+												{#if unconfirmedPubkeys.has(member.stablePubkey)}
+													<span
+														title="Key not confirmed: this member's group key has no confirmed link to their Nostr account yet"
+													>
+														<ShieldAlert
+															class="size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+															aria-label="Key not confirmed"
 														/>
 													</span>
 												{/if}

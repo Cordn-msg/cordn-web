@@ -2000,12 +2000,14 @@ export async function createChatGroup(input: {
 			createChatKeyPackage({
 				label: input.keyPackageLabel,
 				isLastResort: input.keyPackageIsLastResort,
-				publishCoordinatorKey: undefined
+				publishCoordinatorKey: undefined,
+				asked: true
 			})
 	});
 	const state = await createInitialGroupState({
 		metadata,
-		memberArtifacts
+		memberArtifacts,
+		ownerPubkey: normalizePubKey(account.pubkey)
 	});
 
 	const normalizedCoordinatorKey = normalizePubKey(input.coordinatorKey);

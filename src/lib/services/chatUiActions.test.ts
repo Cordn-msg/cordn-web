@@ -127,6 +127,7 @@ vi.mock('$lib/services/chatWelcomeNotifications.svelte', () => ({
 import { sentJoinRequestsStore } from '$lib/services/chatJoinRequests.svelte';
 import {
 	autoAcceptJoinRequestWelcomesAction,
+	makeReachableAction,
 	refreshAvailableKeyPackagesAction,
 	repairChatGroupAction,
 	requestGroupRepairAction
@@ -151,6 +152,16 @@ describe('refreshAvailableKeyPackagesAction', () => {
 	});
 });
 
+describe('makeReachableAction', () => {
+	beforeEach(() => vi.clearAllMocks());
+
+	test('explicitly asks the signer when ensuring last-resort coverage', async () => {
+		ensureLastResortPublished.mockResolvedValue({ kind: 'ready', keyPackageRef: 'shared-kp' });
+		await makeReachableAction(COORDINATOR);
+		expect(ensureLastResortPublished).toHaveBeenCalledWith(COORDINATOR, { asked: true });
+	});
+});
+
 describe('requestGroupRepairAction', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
@@ -162,7 +173,10 @@ describe('requestGroupRepairAction', () => {
 
 	test('asks on the account shared last-resort key instead of minting a one-time package', async () => {
 		expect(await requestGroupRepairAction('repair-gid')).toBe(true);
-		expect(ensureLastResortPublished).toHaveBeenCalledWith(COORDINATOR, { force: true });
+		expect(ensureLastResortPublished).toHaveBeenCalledWith(COORDINATOR, {
+			force: true,
+			asked: true
+		});
 		expect(storeJoinRequest).toHaveBeenCalledWith(COORDINATOR, 'repair-gid', 'shared-kp');
 		expect(sentJoinRequestsStore.entries[0]).toMatchObject({
 			gid: 'repair-gid',

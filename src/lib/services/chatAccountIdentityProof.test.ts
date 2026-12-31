@@ -12,6 +12,7 @@ import {
 	encodeAccountProof,
 	getCachedOwnProof,
 	getConfirmedAccountPubkeys,
+	getUnconfirmedAccountPubkeys,
 	ownUnprovedLeaf,
 	requestAccountIdentityProof,
 	verifyAccountIdentityProofBytes,
@@ -254,6 +255,29 @@ describe('getConfirmedAccountPubkeys', () => {
 			{ pubkey: accountHex, sigKey: new Uint8Array(32).fill(4), extensions: [] }
 		]);
 		expect(getConfirmedAccountPubkeys(twoLeaf).has(accountHex)).toBe(false);
+	});
+
+	test('unconfirmed set is the current-tree inverse: flags partly proved accounts, never former ones', async () => {
+		const proof = await validProof();
+		const goodExt = buildProofLeafExtensions(proof, []);
+		const state = stateWithLeaves([
+			{ pubkey: accountHex, sigKey: mlsSigKey, extensions: goodExt },
+			{ pubkey: accountHex, sigKey: new Uint8Array(32).fill(4), extensions: [] },
+			{ pubkey: otherHex, sigKey: new Uint8Array(32).fill(9), extensions: [] }
+		]);
+		const unconfirmed = getUnconfirmedAccountPubkeys(state);
+		expect(unconfirmed.has(accountHex)).toBe(true); // one unproved leaf is enough
+		expect(unconfirmed.has(otherHex)).toBe(true);
+		expect(getConfirmedAccountPubkeys(state).size).toBe(0);
+		expect(getUnconfirmedAccountPubkeys(state)).toBe(unconfirmed); // cached per tree
+
+		// After removal from the tree, the account is in neither set.
+		const afterRemoval = stateWithLeaves([
+			{ pubkey: otherHex, sigKey: new Uint8Array(32).fill(9), extensions: [] }
+		]);
+		expect(getUnconfirmedAccountPubkeys(afterRemoval).has(accountHex)).toBe(false);
+		expect(getConfirmedAccountPubkeys(afterRemoval).has(accountHex)).toBe(false);
+		expect(getUnconfirmedAccountPubkeys(afterRemoval).has(otherHex)).toBe(true);
 	});
 });
 

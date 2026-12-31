@@ -1,6 +1,7 @@
 import {
 	base64ToBytes,
 	bytesToBase64,
+	contentTypes,
 	createApplicationMessage,
 	defaultProposalTypes,
 	encode,
@@ -9,6 +10,7 @@ import {
 	mlsMessageDecoder,
 	mlsMessageEncoder,
 	processMessage,
+	senderTypes,
 	unsafeTestingAuthenticationService,
 	type ClientState,
 	type IncomingMessageCallback,
@@ -36,6 +38,13 @@ import {
 	createUnauthorizedAdminRejectionDetail,
 	listGroupMembers
 } from '$lib/services/chatAdminPolicy';
+import {
+	assertCommitCredentialContinuity,
+	assertMlsIncomingPolicy,
+	EXTERNAL_COMMIT_DETAIL,
+	isNonFatalCommitSkipError,
+	MlsPolicyRejectionError
+} from '$lib/services/chatCommitPolicy';
 import {
 	decodeKeyPackageIdentity,
 	getCordnCipherSuite,
@@ -282,12 +291,48 @@ async function processMessageBase64(params: {
 		throw new Error('Expected framed MLS message');
 	}
 
+	if (
+		message.wireformat === 1 &&
+		'publicMessage' in message &&
+		message.publicMessage.content.contentType === contentTypes.commit &&
+		message.publicMessage.content.sender.senderType !== senderTypes.member
+	) {
+		throw new MlsPolicyRejectionError(EXTERNAL_COMMIT_DETAIL);
+	}
+
+	let committerLeafIndex: number | undefined;
+	let updateTargetIndices: number[] = [];
 	const processed = await processMessage({
 		context: { cipherSuite, authService: unsafeTestingAuthenticationService },
 		state: params.state,
 		message: message as Parameters<typeof processMessage>[0]['message'],
-		callback: params.callback
+		callback: (incoming) => {
+			assertMlsIncomingPolicy(incoming, params.state);
+			if (incoming.kind === 'commit') {
+				committerLeafIndex = incoming.senderLeafIndex;
+				updateTargetIndices = (incoming.proposals ?? [])
+					.filter(
+						(entry) =>
+							isDefaultProposal(entry.proposal) &&
+							entry.proposal.proposalType === defaultProposalTypes.update
+					)
+					.map((entry) => entry.senderLeafIndex)
+					.filter((index): index is number => index !== undefined);
+			}
+			return params.callback ? params.callback(incoming) : 'accept';
+		}
 	});
+	if (
+		committerLeafIndex !== undefined &&
+		processed.kind === 'newState' &&
+		processed.actionTaken !== 'reject' &&
+		processed.newState.groupActiveState?.kind !== 'removedFromGroup'
+	) {
+		assertCommitCredentialContinuity(params.state.ratchetTree, processed.newState.ratchetTree, [
+			committerLeafIndex,
+			...updateTargetIndices
+		]);
+	}
 	return { processed, epoch };
 }
 
@@ -1238,6 +1283,21 @@ export async function ingestChatGroupMessages(params: {
 						error: errorMessage(synthesisError)
 					});
 				}
+				continue;
+			}
+
+			// Credential-continuity / external-commit refusal (PR #26 §2.3–2.4): keep
+			// previous MLS state and epoch, advance the delivery cursor, record a
+			// diagnostic. Never poison or count as an unseal failure on this basis.
+			if (isNonFatalCommitSkipError(error)) {
+				seenCursors.add(message.cursor);
+				group.fetchCursor = message.cursor;
+				group.lastCursor = Math.max(group.lastCursor, message.cursor);
+				recordSyncIssue(group, issues, {
+					cursor: message.cursor,
+					createdAt: message.createdAt,
+					detail: errorMessage(error)
+				});
 				continue;
 			}
 
