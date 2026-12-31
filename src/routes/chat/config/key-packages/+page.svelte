@@ -23,7 +23,9 @@
 		createChatKeyPackage,
 		ensureLastResortPublished,
 		getAutoPublishKeyPackages,
+		getKeyPackageLifetimeDays,
 		getLastResortKeyPackageRef,
+		KEY_PACKAGE_LIFETIME_DAY_CHOICES,
 		listChatKeyPackages,
 		listZombieKeyPackageRefs,
 		pruneZombieKeyPackages,
@@ -31,8 +33,9 @@
 		removeChatKeyPackage,
 		removeOrphanedLastResortPackage,
 		retractLastResortFromCoordinator,
+		rotateLastResort,
 		setAutoPublishKeyPackages,
-		takeOverLastResort
+		setKeyPackageLifetimeDays
 	} from '$lib/services/chatKeyPackages.svelte';
 	import { isMultiDeviceActive } from '$lib/services/multiDevice.svelte';
 	import { promptForeignLastResort } from '$lib/services/lastResortConflict.svelte';
@@ -60,6 +63,7 @@
 
 	let loading = $state(false);
 	let rotating = $state(false);
+	let lifetimeDays = $state(getKeyPackageLifetimeDays());
 	let error = $state('');
 	let label = $state('');
 	let publishCoordinatorKey = $state('');
@@ -225,7 +229,7 @@
 		try {
 			rotating = true;
 			error = '';
-			await takeOverLastResort(coordinatorKey, { asked: true });
+			await rotateLastResort(coordinatorKey);
 			toast.success('Last-resort rotated');
 		} catch (err) {
 			error = err instanceof Error ? err.message : 'Failed to rotate last-resort';
@@ -405,6 +409,29 @@
 					</p>
 				</div>
 				<Switch checked={getAutoPublishKeyPackages()} onCheckedChange={setAutoPublishKeyPackages} />
+			</div>
+			<div class="mx-auto mt-4 max-w-4xl rounded-2xl border border-border p-4">
+				<p class="font-medium">Last-resort key package lifetime</p>
+				<p class="mt-0.5 text-sm text-muted-foreground">
+					How long a new shared key package stays usable to invite you. Cordn replaces it with a
+					confirmed one once less than half its lifetime is left; older packages already used for an
+					invite keep working until they expire.
+				</p>
+				<div class="mt-3 flex flex-wrap gap-2">
+					{#each KEY_PACKAGE_LIFETIME_DAY_CHOICES as days (days)}
+						<Button
+							type="button"
+							size="sm"
+							variant={lifetimeDays === days ? 'default' : 'outline'}
+							onclick={() => {
+								setKeyPackageLifetimeDays(days);
+								lifetimeDays = getKeyPackageLifetimeDays();
+							}}
+						>
+							{days} days
+						</Button>
+					{/each}
+				</div>
 			</div>
 		</div>
 		<div class="mx-auto mt-6 grid max-w-4xl gap-6 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">

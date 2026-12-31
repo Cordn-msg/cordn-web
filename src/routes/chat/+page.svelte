@@ -322,8 +322,8 @@
 		try {
 			makingReachable = true;
 			reachabilityError = '';
-			// Explicit action overrides the auto-publish opt-out.
-			await maintainReachability({ publish: true });
+			// Explicit action overrides the auto-publish opt-out and prior decline.
+			await maintainReachability({ publish: true, asked: true });
 			if (reachabilityStore.uncoveredCoordinatorKeys.length > 0) {
 				reachabilityError = `Still unreachable on ${uncoveredCoordinatorLabels.join(', ')}.`;
 				return;
