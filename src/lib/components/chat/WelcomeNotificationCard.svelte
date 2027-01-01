@@ -3,7 +3,10 @@
 	import GroupAvatarFallback from './GroupAvatarFallback.svelte';
 	import { Button } from '$lib/components/ui/button';
 	import { Spinner } from '$lib/components/ui/spinner';
-	import { resolveWelcomeDisplayName } from '$lib/components/chat/chatGroupDisplay';
+	import {
+		resolveWelcomeDisplayName,
+		resolveWelcomeInviterLabel
+	} from '$lib/components/chat/chatGroupDisplay';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
 	import type { ProfileHints } from '$lib/services/useProfileHints.svelte';
 	import type { WelcomeNotificationEntry } from '$lib/services/chatWelcomeNotifications.svelte';
@@ -29,6 +32,14 @@
 		onAccept: () => void;
 		onReject?: () => void;
 	} = $props();
+
+	const inviterLabel = $derived(
+		resolveWelcomeInviterLabel({
+			preview: notification.preview,
+			activePubkey: $activeAccount?.pubkey,
+			profileHints
+		})
+	);
 </script>
 
 <div
@@ -59,7 +70,7 @@
 						activePubkey: $activeAccount?.pubkey
 					})}
 				</p>
-				<p class="text-xs text-muted-foreground">Invited you to join</p>
+				<p class="text-xs text-muted-foreground">{inviterLabel ?? 'Invited you to join'}</p>
 				{#if notification.preview?.description}
 					<p class="line-clamp-2 text-xs break-words text-muted-foreground">
 						{notification.preview.description}

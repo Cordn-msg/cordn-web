@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 import { ChatKinds } from '$lib/chat/kinds';
+import type { StoredChatMessage } from './chatGroupMessages.svelte';
 import type { StoredChatGroup } from './chatGroups.svelte';
 
 const groups = vi.hoisted(() => new Map<string, StoredChatGroup>());
@@ -397,5 +398,143 @@ describe('unread ledger below the loaded window', () => {
 		const targets = listUnreadChatGroupReferenceTargets(id, MENTIONED);
 		expect(targets.map((entry) => entry.reference.cursor)).toEqual([5, 30]);
 		expect(targets[1]?.target.id).toBe(`${id}-0`);
+	});
+});
+
+describe('chat list preview row selection & overlays', () => {
+	function previewRow(
+		id: string,
+		overrides: Partial<StoredChatMessage> & Pick<StoredChatMessage, 'cursor' | 'kind'>
+	): StoredChatMessage {
+		return {
+			createdAt: overrides.cursor * 10,
+			direction: 'inbound',
+			sender: MEMBER,
+			id: `${id}-r${overrides.cursor}`,
+			tags: [],
+			content: '',
+			...overrides
+		};
+	}
+
+	function seedRows(id: string, rows: StoredChatMessage[], description?: string) {
+		groups.set(id, {
+			id,
+			coordinatorKey: 'aa'.repeat(32),
+			createdAt: 1,
+			stateBase64: '',
+			lastCursor: rows.reduce((max, row) => Math.max(max, row.cursor), 0),
+			fetchCursor: rows.reduce((max, row) => Math.max(max, row.cursor), 0),
+			messages: rows,
+			syncIssues: [],
+			snapshots: [],
+			joinEpoch: 0n,
+			status: 'active',
+			metadata: description ? { name: id, description } : undefined
+		});
+	}
+
+	test('reactions, pins and poll votes never replace the preview or leak shortcodes', () => {
+		const id = 'preview-annotations';
+		const first = previewRow(id, { cursor: 1, kind: ChatKinds.Text, content: 'hello world' });
+		seedRows(id, [
+			first,
+			previewRow(id, {
+				cursor: 2,
+				kind: ChatKinds.Reaction,
+				content: ':fire:',
+				tags: [['e', first.id]]
+			}),
+			previewRow(id, {
+				cursor: 3,
+				kind: ChatKinds.Pin,
+				tags: [
+					['e', first.id],
+					['op', 'add']
+				]
+			}),
+			previewRow(id, { cursor: 4, kind: ChatKinds.PollResponse, content: 'opt1' })
+		]);
+		expect(getChatGroupSummary(id).preview).toBe('hello world');
+	});
+
+	test('deleting another (older) message does not blank the preview to description', () => {
+		const id = 'preview-other-delete';
+		const first = previewRow(id, { cursor: 1, kind: ChatKinds.Text, content: 'first' });
+		const second = previewRow(id, { cursor: 2, kind: ChatKinds.Text, content: 'latest real row' });
+		seedRows(
+			id,
+			[
+				first,
+				second,
+				previewRow(id, {
+					cursor: 3,
+					kind: ChatKinds.Deletion,
+					tags: [
+						['e', first.id],
+						['k', String(first.kind)]
+					]
+				})
+			],
+			'Group description'
+		);
+		expect(getChatGroupSummary(id).preview).toBe('latest real row');
+	});
+
+	test('edited latest message previews effective edit text; newer message still wins', () => {
+		const id = 'preview-edit';
+		const target = previewRow(id, { cursor: 1, kind: ChatKinds.Text, content: 'original text' });
+		const edit = previewRow(id, {
+			cursor: 2,
+			kind: ChatKinds.Edit,
+			content: 'edited text',
+			tags: [['e', target.id]]
+		});
+		seedRows(id, [target, edit]);
+		expect(getChatGroupSummary(id).preview).toBe('edited text');
+
+		seedRows(id, [
+			target,
+			edit,
+			previewRow(id, { cursor: 3, kind: ChatKinds.Text, content: 'newer message' })
+		]);
+		expect(getChatGroupSummary(id).preview).toBe('newer message');
+	});
+
+	test('non-author edits are ignored in the preview', () => {
+		const id = 'preview-forged-edit';
+		const target = previewRow(id, { cursor: 1, kind: ChatKinds.Text, content: 'honest text' });
+		seedRows(id, [
+			target,
+			previewRow(id, {
+				cursor: 2,
+				kind: ChatKinds.Edit,
+				content: 'forged text',
+				sender: 'dd'.repeat(32),
+				tags: [['e', target.id]]
+			})
+		]);
+		expect(getChatGroupSummary(id).preview).toBe('honest text');
+	});
+
+	test('deleted latest message previews "Message deleted" rather than description', () => {
+		const id = 'preview-deleted';
+		const target = previewRow(id, { cursor: 1, kind: ChatKinds.Text, content: 'secret text' });
+		seedRows(
+			id,
+			[
+				target,
+				previewRow(id, {
+					cursor: 2,
+					kind: ChatKinds.Deletion,
+					tags: [
+						['e', target.id],
+						['k', String(target.kind)]
+					]
+				})
+			],
+			'Group description'
+		);
+		expect(getChatGroupSummary(id).preview).toBe('Message deleted');
 	});
 });

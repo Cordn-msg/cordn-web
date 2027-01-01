@@ -46,7 +46,11 @@ import {
 	proofLeafNodePatch,
 	verifyAccountIdentityProofBytes
 } from '$lib/services/chatAccountIdentityProof';
-import { assertCanAdministerGroup, listGroupMembers } from '$lib/services/chatAdminPolicy';
+import {
+	assertCanAdministerGroup,
+	deriveGroupStateFacts,
+	type GroupStateFacts
+} from '$lib/services/chatAdminPolicy';
 import { greetNewMembers } from '$lib/services/chatGreet.svelte';
 import {
 	buildInboundSystemMessage,
@@ -167,6 +171,8 @@ export interface StoredChatGroup {
 	coordinatorKey: string;
 	createdAt: number;
 	stateBase64: string;
+	/** Tiny derived facts matching stateBase64; refreshed with stateBase64. */
+	stateFacts?: GroupStateFacts;
 	lastCursor: number;
 	fetchCursor: number;
 	messages: StoredChatMessage[];
@@ -250,11 +256,6 @@ let groupsLoaded = false;
  * they describe (the bytes determine the ClientState, as before).
  * `fromStoredGroupData` seeds the facts from its load-time decode.
  */
-type GroupStateFacts = {
-	members: Array<{ leafIndex: number; stablePubkey: string }>;
-	removed: boolean;
-	gid: string;
-};
 type GroupStateEntry = {
 	stateBase64: string;
 	/** Fat tier, trimmed to DECODED_STATE_CACHE_MAX; only crypto paths need it. */
@@ -274,18 +275,34 @@ function groupStateEntry(groupId: string, stateBase64: string): GroupStateEntry 
 	return entry;
 }
 
-function deriveGroupStateFacts(state: ClientState): GroupStateFacts {
-	return {
-		members: listGroupMembers(state),
-		removed: state.groupActiveState?.kind === 'removedFromGroup',
-		gid: groupIdDecoder.decode(state.groupContext.groupId)
-	};
-}
-
 function groupFacts(group: StoredChatGroup): GroupStateFacts {
 	const entry = groupStateEntry(group.id, group.stateBase64);
-	entry.facts ??= deriveGroupStateFacts(decodeStoredGroupState(group));
+	if (!entry.facts) {
+		entry.facts = group.stateFacts ?? deriveGroupStateFacts(decodeStoredGroupState(group));
+	}
 	return entry.facts;
+}
+
+/** base64 -> Uint8Array LRU: putGroup re-encodes unchanged state bytes on every
+ *  persist otherwise. Storage backends clone bytes on write, so cached buffers
+ *  are never handed to a writer by reference. */
+const stateBytesCache = new Map<string, Uint8Array>();
+const STATE_BYTES_CACHE_MAX = 128;
+
+function stateBytesFromBase64(base64: string): Uint8Array {
+	const cached = stateBytesCache.get(base64);
+	if (cached) {
+		stateBytesCache.delete(base64);
+		stateBytesCache.set(base64, cached);
+		return cached;
+	}
+	const bytes = base64ToBytes(base64);
+	if (stateBytesCache.size >= STATE_BYTES_CACHE_MAX) {
+		const oldest = stateBytesCache.keys().next().value;
+		if (oldest !== undefined) stateBytesCache.delete(oldest);
+	}
+	stateBytesCache.set(base64, bytes);
+	return bytes;
 }
 
 export const chatGroupsStore = $state<{ groups: StoredChatGroup[] }>({
@@ -445,31 +462,29 @@ export async function loadChatGroupMessagesAround(
 	);
 }
 
-/** Per group: the event ids already looked up in storage (found or not) and
- *  the rows that were found, so a lookup never scans twice for the same id and
- *  a row the window later evicts can be merged back without a read. */
-const durableIdLookups = new Map<
-	string,
-	{ asked: Set<string>; found: Map<string, StoredChatMessage> }
->();
+/** Per group: event ids already point-looked up in storage (`asked`, found or
+ *  not) and the out-of-window rows found (`found`). Kept OUTSIDE group.messages
+ *  so resolving a below-window quote never churns the scroll window, the
+ *  summary cache, or virtualizer measurements. */
+interface DurableIdMemo {
+	asked: Set<string>;
+	found: Map<string, StoredChatMessage>;
+	list?: StoredChatMessage[];
+}
+const durableIdLookups = new Map<string, DurableIdMemo>();
 const durableIdLookupsInFlight = new Map<string, Promise<void>>();
+let durableIdLookupEpoch = $state(0);
 
-/** Pull messages the window does not hold into it by event id — the durable
- *  fallback behind a quote whose parent, or a permalink whose message, is
- *  older than the loaded window (docs/long-history.md). Callers pass only the
- *  ids the window lacks; whatever storage has joins the window, so every
- *  reader (quote, jump target, annotations) resolves it unchanged.
- *
- *  shortcut: storage has no index on `id`, so a lookup scans the group's
- *  history newest-first until it has found every id asked for — an id that
- *  isn't there costs the whole history, once per group per session. Add an
- *  `id` index to the message store if that scan ever shows up in a trace. */
+/** Look up messages by event id through the durable `groupIdId` index and keep
+ *  found rows in a side map (`getChatGroupDurableMessage(s)`). Callers pass only
+ *  the ids the window lacks; each id is queried at most once per session
+ *  unless storage threw. */
 export async function loadChatGroupMessagesById(
 	groupId: string,
 	ids: readonly string[]
 ): Promise<void> {
 	if (ids.length === 0) return;
-	// One scan at a time per group: a second caller waits instead of repeating it.
+	// One batch at a time per group: a second caller waits instead of repeating it.
 	const previous = durableIdLookupsInFlight.get(groupId) ?? Promise.resolve();
 	const run = previous.then(() => lookupChatGroupMessagesById(groupId, ids));
 	durableIdLookupsInFlight.set(
@@ -482,34 +497,51 @@ export async function loadChatGroupMessagesById(
 async function lookupChatGroupMessagesById(groupId: string, ids: readonly string[]): Promise<void> {
 	const group = getChatGroup(groupId);
 	if (!group) return;
-	const memo = durableIdLookups.get(groupId) ?? { asked: new Set(), found: new Map() };
+	const memo: DurableIdMemo = durableIdLookups.get(groupId) ?? {
+		asked: new Set(),
+		found: new Map()
+	};
 	durableIdLookups.set(groupId, memo);
 
-	const wanted = ids.filter((id) => !memo.asked.has(id));
-	if (wanted.length > 0) {
+	const wanted = [...new Set(ids.filter((id) => !memo.asked.has(id)))];
+	if (wanted.length === 0) return;
+	for (const id of wanted) memo.asked.add(id);
+	try {
 		const storage = await getChatStorage();
-		const remaining = new Set(wanted);
-		let before: number | undefined;
-		while (remaining.size > 0) {
-			const page = await storage.getGroupMessagesPage(groupId, {
-				before,
-				limit: HISTORY_PAGE_ROWS
-			});
-			if (page.length === 0) break;
-			before = page[0].cursor;
-			for (const message of page) {
-				if (remaining.delete(message.id)) memo.found.set(message.id, message);
-			}
-			if (page.length < HISTORY_PAGE_ROWS) break;
-		}
-		for (const id of wanted) memo.asked.add(id);
+		const rows = await withLegacyEmojiMediaKey(
+			group,
+			await storage.getGroupMessagesByIds(groupId, wanted)
+		);
+		if (rows.length === 0) return;
+		for (const message of rows) memo.found.set(message.id, message);
+		memo.list = undefined;
+		durableIdLookupEpoch += 1;
+	} catch (error) {
+		// A failed read may be retried later; a confirmed absence is remembered.
+		for (const id of wanted) memo.asked.delete(id);
+		throw error;
 	}
+}
 
-	const rows = ids
-		.map((id) => memo.found.get(id))
-		.filter((message): message is StoredChatMessage => message !== undefined);
-	if (rows.length === 0) return;
-	updateGroupMessagesWindow(groupId, await withLegacyEmojiMediaKey(group, rows));
+/** Reactive single-row read of the below-window lookup side map (reads the
+ *  lookup epoch so $derived callers update when a batch lands). */
+export function getChatGroupDurableMessage(
+	groupId: string,
+	id: string
+): StoredChatMessage | undefined {
+	void durableIdLookupEpoch;
+	if (!getChatGroup(groupId)) return undefined;
+	return durableIdLookups.get(groupId)?.found.get(id);
+}
+
+/** Reactive list of all below-window rows currently cached for this group. */
+export function getChatGroupDurableMessages(groupId: string): StoredChatMessage[] {
+	void durableIdLookupEpoch;
+	if (!getChatGroup(groupId)) return [];
+	const memo = durableIdLookups.get(groupId);
+	if (!memo || memo.found.size === 0) return [];
+	memo.list ??= [...memo.found.values()];
+	return memo.list;
 }
 
 function toStoredGroupData(
@@ -521,6 +553,11 @@ function toStoredGroupData(
 	// proxy reaching IDB's structured clone aborts the whole putGroup
 	// transaction (DataCloneError) — record, MLS state and snapshots together.
 	// See ownCommitRegression.test.ts ("bug 3").
+	const stateEntry = groupStateEntries.get(group.id);
+	const stateFacts =
+		stateEntry && stateEntry.stateBase64 === group.stateBase64
+			? stateEntry.facts
+			: group.stateFacts;
 	return $state.snapshot({
 		id: group.id,
 		ownerPubkey: group.ownerPubkey,
@@ -544,7 +581,9 @@ function toStoredGroupData(
 		formerPayloadKeys: group.formerPayloadKeys,
 		commitPoint: group.commitPoint,
 		forkDecision: group.forkDecision,
-		stateBytes: base64ToBytes(group.stateBase64),
+		metadata: group.metadata,
+		stateFacts,
+		stateBytes: stateBytesFromBase64(group.stateBase64),
 		rebaseStateCursor: opts?.rebaseStateCursor === true ? true : undefined,
 		// Passed through un-cloned: both storage backends clone what they
 		// actually persist (IDB per written message, memory backend on write),
@@ -562,7 +601,7 @@ function toStoredGroupData(
 			epoch: snapshot.epoch,
 			cursor: snapshot.cursor,
 			createdAt: snapshot.createdAt,
-			stateBytes: base64ToBytes(snapshot.stateBase64),
+			stateBytes: stateBytesFromBase64(snapshot.stateBase64),
 			triggerCursor: snapshot.triggerCursor,
 			triggerMessageId: snapshot.triggerMessageId
 		})),
@@ -575,23 +614,34 @@ function toStoredGroupData(
 }
 
 function fromStoredGroupData(group: StoredChatGroupData): StoredChatGroup {
-	const decoded = clientStateDecoder(group.stateBytes, 0);
-	const metadata = decoded
-		? toPersistedGroupMetadata(getCordnGroupMetadataExtension(decoded[0]))
-		: undefined;
 	const stateBase64 = bytesToBase64(group.stateBytes);
-	// Seed the read-side facts from this load-time decode (see groupStateEntries)
-	// so the first paint never re-decodes for rosters or the removed flag. The
-	// fat decoded state is deliberately NOT retained — boot must not pin 80.
+	// Fast path: stateFacts and metadata on GROUP_STORE were written in the same
+	// putGroup transaction as stateBytes, so they describe this exact state and
+	// need no clientStateDecoder run.
+	const canUseStoredFacts = group.stateFacts !== undefined;
+	const decoded = canUseStoredFacts ? undefined : clientStateDecoder(group.stateBytes, 0);
+	let metadata = group.metadata;
+	let stateFacts = group.stateFacts;
 	if (decoded) {
-		groupStateEntry(group.id, stateBase64).facts ??= deriveGroupStateFacts(decoded[0]);
+		try {
+			metadata = toPersistedGroupMetadata(getCordnGroupMetadataExtension(decoded[0]));
+		} catch {
+			// A malformed metadata extension must not abort loading the group.
+		}
+		stateFacts = deriveGroupStateFacts(decoded[0]);
+	}
+	// Seed the read-side facts cache (see groupStateEntries) so the first paint
+	// never decodes for rosters or the removed flag. The fat decoded state is
+	// deliberately NOT retained — boot must not pin all groups' states.
+	if (stateFacts) {
+		groupStateEntry(group.id, stateBase64).facts = stateFacts;
 	}
 	// Records from before `lineCursor` existed: derive it from the loaded window
 	// so the first verdict needs no new traffic. Only messages after the current
 	// epoch began count.
 	const derivedLineCursor = (() => {
-		if (group.lineCursor !== undefined || !decoded) return group.lineCursor;
-		const epoch = decoded[0].groupContext.epoch.toString();
+		const epoch = decoded ? decoded[0].groupContext.epoch.toString() : stateFacts?.epoch;
+		if (group.lineCursor !== undefined || !epoch) return group.lineCursor;
 		const epochStarts = (group.snapshots ?? [])
 			.filter((snapshot) => snapshot.epoch === epoch)
 			.map((snapshot) => snapshot.cursor);
@@ -613,6 +663,7 @@ function fromStoredGroupData(group: StoredChatGroupData): StoredChatGroup {
 		coordinatorKey: group.coordinatorKey,
 		createdAt: group.createdAt,
 		stateBase64,
+		stateFacts,
 		lastCursor: group.lastCursor ?? 0,
 		fetchCursor: group.fetchCursor ?? 0,
 		// Shallow spread only: both storage backends return freshly-cloned
@@ -655,7 +706,9 @@ async function loadAndNormalizeChatGroup(
 
 	const group = fromStoredGroupData(data);
 	group.messages = await withLegacyEmojiMediaKey(group, group.messages);
-	let changed = false;
+	// Persist once when the record predates stored stateFacts so the next boot
+	// takes the decode-free path.
+	let changed = group.stateFacts !== undefined && !data.stateFacts;
 
 	if (group.snapshots.length === 0 && !isChatGroupPoisoned(group)) {
 		try {
@@ -690,6 +743,7 @@ async function loadGroups(ownerPubkey?: string) {
 	// pending Welcome (the next watch sync finalizes + delivers it).
 	pendingEpochOperations.clear();
 	groupStateEntries.clear();
+	stateBytesCache.clear();
 	// Group ids can be shared across accounts; a stale signature would let
 	// ensureChatGroupWindow skip a read this owner still needs.
 	ensuredWindowSignatures.clear();
@@ -721,13 +775,25 @@ async function loadGroups(ownerPubkey?: string) {
 			);
 		}
 	}
-	const loaded = await Promise.all(
-		records.map((record) => loadAndNormalizeChatGroup(storage, record.id))
+	const settled = await Promise.all(
+		records.map((record) =>
+			loadAndNormalizeChatGroup(storage, record.id).then(
+				(entry) => ({ ok: true as const, entry }),
+				(error: unknown) => {
+					// One corrupt or unreadable record must never reject loading every
+					// other group on the account. Leave its durable row untouched.
+					console.error('[chat-storage] failed to load group', { groupId: record.id, error });
+					return { ok: false as const };
+				}
+			)
+		)
 	);
+	const loaded = settled.flatMap((result) => (result.ok ? [result.entry] : []));
 
 	chatGroupsStore.groups = loaded.map((entry) => asStoredGroup(entry.group));
-	if (loaded.some((entry) => entry.changed)) {
-		void persistGroups(chatGroupsStore.groups);
+	// Persist only the records normalization actually changed, never all groups.
+	for (const entry of loaded) {
+		if (entry.changed) void persistSingleGroup(entry.group);
 	}
 	groupsLoaded = true;
 	traceChat('loadGroups', {
@@ -746,18 +812,6 @@ async function loadGroups(ownerPubkey?: string) {
 export async function ensureGroupsLoaded() {
 	groupsReady ??= loadGroups(manager.getActive()?.pubkey);
 	await groupsReady;
-}
-
-function persistGroups(groups: StoredChatGroup[]) {
-	persistGroupsPromise = persistGroupsPromise
-		.then(async () => {
-			const storage = await getChatStorage();
-			for (const group of groups) {
-				await storage.putGroup(toStoredGroupData(group));
-			}
-		})
-		.catch(() => undefined);
-	return persistGroupsPromise;
 }
 
 /**
@@ -921,6 +975,7 @@ function trimDecodedStates(keep: GroupStateEntry): void {
  *  reset the memo or a previous case's state leaks into the next. */
 export function clearDecodedStateCacheForTests(): void {
 	groupStateEntries.clear();
+	stateBytesCache.clear();
 }
 
 class RemovedFromGroupError extends Error {
@@ -1477,6 +1532,7 @@ function markOwnCommitLost(
 	const restored: StoredChatGroup = {
 		...group,
 		stateBase64: operation?.preStateBase64 ?? group.stateBase64,
+		stateFacts: preState ? deriveGroupStateFacts(preState) : undefined,
 		// Cumulative (see adoptOwnCommitEvidence): the post-intent record holds
 		// the retained payload keys this rollback must not drop.
 		formerPayloadKeys: getChatGroup(group.id)?.formerPayloadKeys ?? group.formerPayloadKeys,
@@ -2021,6 +2077,7 @@ export async function createChatGroup(input: {
 		coordinatorKey: normalizedCoordinatorKey,
 		stateBase64: encodeState(state),
 		metadata,
+		stateFacts: deriveGroupStateFacts(state),
 		joinedWithKeyPackageRef: memberArtifacts.keyPackageRef
 	});
 
@@ -2591,6 +2648,16 @@ export async function inviteChatGroupMember(input: {
 	return result.group;
 }
 
+/** Normalized member pubkeys without per-member isAdmin/isSelf objects — for
+ *  list rows and profile-hint lists that only need the roster. */
+export function listChatGroupMemberPubkeys(groupId: string): string[] {
+	const group = getChatGroup(groupId);
+	if (!group) return [];
+	return groupFacts(group)
+		.members.map((member) => normalizePubKey(member.stablePubkey))
+		.filter((pubkey): pubkey is string => Boolean(pubkey));
+}
+
 export function listChatGroupMembers(
 	groupId: string,
 	activePubkey?: string
@@ -2633,22 +2700,36 @@ export async function removeChatGroupMember(input: {
 			stablePubkey: account.pubkey
 		});
 
-		if (normalizePubKey(input.targetStablePubkey) === normalizePubKey(account.pubkey)) {
+		const targetPubkey = normalizePubKey(input.targetStablePubkey);
+		if (targetPubkey === normalizePubKey(account.pubkey)) {
 			throw new SelfRemovalNotSupportedError(group.id);
 		}
 
 		const state = decodeStoredGroupState(group);
-		const removedLeafIndex = findMemberLeafIndexByStablePubkey(
-			state,
-			normalizePubKey(input.targetStablePubkey)
-		);
+		const removedLeafIndex = findMemberLeafIndexByStablePubkey(state, targetPubkey);
 		if (removedLeafIndex < 0) {
 			throw new Error('Member not found in group');
+		}
+
+		// Removing an admin drops their admin role in the same Commit (never on a
+		// repair re-add). Empty adminPubkeys means egalitarian in isGroupAdmin, so
+		// never commit an empty list here.
+		const currentMetadata = getCordnGroupMetadataExtension(state);
+		let nextMetadata: CordnGroupMetadata | undefined;
+		if (currentMetadata?.adminPubkeys?.some((pk) => normalizePubKey(pk) === targetPubkey)) {
+			const remainingAdmins = [
+				...new Set(currentMetadata.adminPubkeys.map((pk) => normalizePubKey(pk)))
+			].filter((pk) => pk !== targetPubkey);
+			if (remainingAdmins.length === 0) {
+				throw new Error('Cannot remove the last admin of the group');
+			}
+			nextMetadata = { ...currentMetadata, adminPubkeys: remainingAdmins };
 		}
 
 		const commitResult = await removeMemberFromGroup({
 			state,
 			removedLeafIndex,
+			nextMetadata,
 			leafNodePatch: cachedOwnLeafProofPatch(state, normalizePubKey(account.pubkey))
 		});
 
@@ -3650,6 +3731,7 @@ export async function repairChatGroup(groupId: string): Promise<ChatGroupRepairR
 		const next: StoredChatGroup = {
 			...group,
 			stateBase64: nextStateBase64,
+			stateFacts: deriveGroupStateFacts(working.state),
 			metadata:
 				toPersistedGroupMetadata(getCordnGroupMetadataExtension(working.state)) ?? group.metadata,
 			fetchCursor: lastAppliedCursor,
@@ -3735,6 +3817,7 @@ export async function recoverPoisonedChatGroup(groupId: string): Promise<boolean
 		const restoredGroup: StoredChatGroup = {
 			...group,
 			stateBase64: healthySnapshot.stateBase64,
+			stateFacts: undefined,
 			fetchCursor: healthySnapshot.cursor,
 			status: 'active',
 			poisonedAtCursor: undefined,
@@ -3745,6 +3828,7 @@ export async function recoverPoisonedChatGroup(groupId: string): Promise<boolean
 
 		// Fetch messages from snapshot epoch
 		const state = decodeStoredGroupState(restoredGroup);
+		restoredGroup.stateFacts = deriveGroupStateFacts(state);
 		const gid = groupIdDecoder.decode(state.groupContext.groupId);
 
 		try {

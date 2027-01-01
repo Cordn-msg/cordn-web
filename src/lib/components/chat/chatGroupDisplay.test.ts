@@ -6,7 +6,9 @@ import {
 	formatChatNotificationLine,
 	getChatGroupTitlePersonPubkey,
 	getGroupActivityAt,
-	getChatMessagePreviewText
+	getChatMessagePreviewText,
+	resolveWelcomeInviterLabel,
+	nextUnreadGroupId
 } from '$lib/components/chat/chatGroupDisplay';
 import { clearChatPetname, setChatPetname } from '$lib/services/chatPetnames.svelte';
 import { SYSTEM_MESSAGE_KIND } from '$lib/chat/kinds';
@@ -236,5 +238,85 @@ describe('getChatMessagePreviewText for unknown kinds', () => {
 			)
 		).toBe('Long-form article');
 		expect(getChatMessagePreviewText(message({ kind: 1014, content: '{"x":1}' }))).toBe('');
+	});
+});
+
+describe('resolveWelcomeInviterLabel', () => {
+	const CAROL = 'cc'.repeat(32);
+	const DAVE = 'dd'.repeat(32);
+	const ERIN = 'ee'.repeat(32);
+
+	it('names the single other admin from profile hints, excluding self', () => {
+		expect(
+			resolveWelcomeInviterLabel({
+				preview: { adminPubkeys: [ALICE, BOB], memberPubkeys: [ALICE, BOB] },
+				activePubkey: ALICE,
+				profileHints: { [BOB]: { name: 'Bob Profile' } }
+			})
+		).toBe('Invited by Bob Profile');
+	});
+
+	it('uses honest "one of" wording for multiple admins with >3 truncation', () => {
+		expect(
+			resolveWelcomeInviterLabel({
+				preview: { adminPubkeys: [BOB, CAROL] },
+				activePubkey: ALICE,
+				profileHints: { [BOB]: { name: 'Bob' }, [CAROL]: { name: 'Carol' } }
+			})
+		).toBe('Invited by one of Bob, Carol');
+
+		const five = [BOB, CAROL, DAVE, ERIN, 'ff'.repeat(32)];
+		const label = resolveWelcomeInviterLabel({
+			preview: { adminPubkeys: five },
+			activePubkey: ALICE,
+			profileHints: {
+				[BOB]: { name: 'B1' },
+				[CAROL]: { name: 'C2' },
+				[DAVE]: { name: 'D3' }
+			}
+		});
+		expect(label).toMatch(/^Invited by one of B1, C2, D3/);
+		expect(label).toContain('…');
+	});
+
+	it('falls back to non-self members only for small (egalitarian) groups', () => {
+		const small = resolveWelcomeInviterLabel({
+			preview: { memberPubkeys: [ALICE, BOB] },
+			activePubkey: ALICE,
+			profileHints: { [BOB]: { name: 'Bob' } }
+		});
+		expect(small).toBe('Invited by Bob');
+
+		const large = resolveWelcomeInviterLabel({
+			preview: { memberPubkeys: [ALICE, BOB, CAROL, DAVE, ERIN] },
+			activePubkey: ALICE
+		});
+		expect(large).toBeUndefined();
+	});
+
+	it('prefers a local petname over the inviter profile name and cleans up', () => {
+		setChatPetname(BOB, 'Pet Bobby');
+		try {
+			expect(
+				resolveWelcomeInviterLabel({
+					preview: { adminPubkeys: [BOB] },
+					activePubkey: ALICE,
+					profileHints: { [BOB]: { name: 'Bob Profile' } }
+				})
+			).toBe('Invited by Pet Bobby');
+		} finally {
+			clearChatPetname(BOB);
+		}
+	});
+});
+
+describe('nextUnreadGroupId', () => {
+	it('cycles in order after lastJumpedId and wraps', () => {
+		const ids = ['a', 'b', 'c'];
+		expect(nextUnreadGroupId(ids, undefined)).toBe('a');
+		expect(nextUnreadGroupId(ids, 'a')).toBe('b');
+		expect(nextUnreadGroupId(ids, 'c')).toBe('a');
+		expect(nextUnreadGroupId(ids, 'read-now')).toBe('a');
+		expect(nextUnreadGroupId([], 'a')).toBeUndefined();
 	});
 });

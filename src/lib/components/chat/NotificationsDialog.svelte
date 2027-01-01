@@ -75,7 +75,7 @@
 				.map((n) => getDirectChatTargetPubkeyFromWelcome(n.preview?.name ?? ''))
 				.filter((pk) => pk && pk !== activePubkey);
 			const welcomeMemberPubkeys = welcomeNotifications
-				.flatMap((n) => n.preview?.memberPubkeys ?? [])
+				.flatMap((n) => [...(n.preview?.memberPubkeys ?? []), ...(n.preview?.adminPubkeys ?? [])])
 				.map((pk) => normalizePubKey(pk))
 				.filter((pk) => pk && pk !== activePubkey);
 			const joinPubkeys = joinRequests

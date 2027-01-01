@@ -8,7 +8,10 @@
 		markChatGroupMentionsRead,
 		markChatGroupRead
 	} from '$lib/services/chatGroupPresence.svelte';
-	import { listChatGroupMembers, type StoredChatGroup } from '$lib/services/chatGroups.svelte';
+	import {
+		listChatGroupMemberPubkeys,
+		type StoredChatGroup
+	} from '$lib/services/chatGroups.svelte';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
 	import { normalizePubKey } from '$lib/utils';
 	import {
@@ -87,11 +90,7 @@
 
 	// Only resolve hints + recompute the title when the caller didn't pass one,
 	// so the common case (rendered inside ChatGroupListItem) doesn't double up.
-	const memberPubkeys = $derived.by(() =>
-		listChatGroupMembers(group.id)
-			.map((member) => normalizePubKey(member.stablePubkey))
-			.filter((pubkey): pubkey is string => Boolean(pubkey))
-	);
+	const memberPubkeys = $derived(listChatGroupMemberPubkeys(group.id));
 	const fallbackHints = useProfileHints(
 		() => {
 			if (title || profileHints) return [];

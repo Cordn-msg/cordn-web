@@ -47,7 +47,7 @@
 	import Unlink from '@lucide/svelte/icons/unlink';
 	import X from '@lucide/svelte/icons/x';
 
-	let tab = $state<'add' | 'link'>(page.url.searchParams.get('tab') === 'link' ? 'link' : 'add');
+	let tab = $state<'add' | 'link'>(page.url.searchParams.get('tab') === 'add' ? 'add' : 'link');
 
 	// Live config; re-read on every reactive tick so enable/disable/rotate reflect.
 	let config = $state<MultiDeviceOwnerConfig | undefined>(undefined);
@@ -476,21 +476,21 @@
 					<div class="flex space-x-1 rounded-lg bg-muted p-1">
 						<button
 							class="flex-1 rounded-md px-3 py-2 text-sm font-medium transition-colors {tab ===
-							'add'
-								? 'bg-background shadow-sm'
-								: 'hover:bg-muted-foreground/10'}"
-							onclick={() => (tab = 'add')}
-						>
-							This is my first device
-						</button>
-						<button
-							class="flex-1 rounded-md px-3 py-2 text-sm font-medium transition-colors {tab ===
 							'link'
 								? 'bg-background shadow-sm'
 								: 'hover:bg-muted-foreground/10'}"
 							onclick={() => (tab = 'link')}
 						>
 							I sync on another device
+						</button>
+						<button
+							class="flex-1 rounded-md px-3 py-2 text-sm font-medium transition-colors {tab ===
+							'add'
+								? 'bg-background shadow-sm'
+								: 'hover:bg-muted-foreground/10'}"
+							onclick={() => (tab = 'add')}
+						>
+							This is my first device
 						</button>
 					</div>
 				{/if}
@@ -582,11 +582,16 @@
 								>
 
 								<p class="text-xs text-muted-foreground">
-									Already set up on another device? Use
-									<button class="underline hover:text-foreground" onclick={() => (tab = 'link')}>
-										Link this device
+									Only start here on your first device. If another device or app already uses this
+									account and isn't linked here, use
+									<button
+										type="button"
+										class="underline hover:text-foreground"
+										onclick={() => (tab = 'link')}
+									>
+										I sync on another device
 									</button>
-									instead.
+									instead so your account doesn't split into two separate sync setups.
 								</p>
 							</Card.Content>
 						</Card.Root>

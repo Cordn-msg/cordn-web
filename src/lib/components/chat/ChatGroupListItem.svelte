@@ -1,7 +1,10 @@
 <script lang="ts">
 	import { metadataRelays } from '$lib/services/relay-pool';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
-	import { listChatGroupMembers, type StoredChatGroup } from '$lib/services/chatGroups.svelte';
+	import {
+		listChatGroupMemberPubkeys,
+		type StoredChatGroup
+	} from '$lib/services/chatGroups.svelte';
 	import {
 		formatChatMessagePreviewText,
 		getChatGroupDisplayTitle,
@@ -61,11 +64,7 @@
 	} = $props();
 
 	const isSidebar = $derived(variant === 'sidebar');
-	const memberPubkeys = $derived.by(() =>
-		listChatGroupMembers(group.id)
-			.map((member) => normalizePubKey(member.stablePubkey))
-			.filter((pubkey): pubkey is string => Boolean(pubkey))
-	);
+	const memberPubkeys = $derived(listChatGroupMemberPubkeys(group.id));
 
 	const groupProfileHints = useProfileHints(
 		() => {

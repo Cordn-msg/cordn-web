@@ -17,6 +17,7 @@ import {
 } from '$lib/services/chatRuntime';
 import { getChatCoordinator, upsertChatCoordinator } from './chatCoordinators.svelte';
 import {
+	healCoordinatorRelaysForJoin,
 	maybeRefreshCoordinatorRelaysOnOutage,
 	sweepStaleCoordinatorRelays
 } from './coordinatorRelayRefresh';
@@ -164,5 +165,51 @@ describe('maybeRefreshCoordinatorRelaysOnOutage', () => {
 		vi.spyOn(Date, 'now').mockReturnValue(T0 + 25 * HOUR);
 		await expect(maybeRefreshCoordinatorRelaysOnOutage(OTHER_COORDINATOR)).resolves.toBe(false);
 		expect(fetchAnnouncedCoordinatorRelays).not.toHaveBeenCalled();
+	});
+});
+
+describe('healCoordinatorRelaysForJoin', () => {
+	const J1 = 'c1'.repeat(32);
+	const J2 = 'c2'.repeat(32);
+	const J3 = 'c3'.repeat(32);
+	const J4 = 'c4'.repeat(32);
+
+	test('adopts a changed, verified announced set and returns true; unchanged returns false', async () => {
+		seedCoordinator(J1, OLD);
+		announce(NEW);
+		await expect(healCoordinatorRelaysForJoin(J1)).resolves.toBe(true);
+		expect(getChatCoordinator(J1)?.relays).toEqual(NEW);
+
+		seedCoordinator(J2, NEW);
+		const fetchCalls = vi.mocked(fetchAnnouncedCoordinatorRelays).mock.calls.length;
+		announce(NEW);
+		await expect(healCoordinatorRelaysForJoin(J2)).resolves.toBe(false);
+		expect(vi.mocked(fetchAnnouncedCoordinatorRelays).mock.calls.length).toBe(fetchCalls + 1);
+		expect(verifyCoordinatorRelays).toHaveBeenCalledTimes(1);
+	});
+
+	test('never adopts an announced set the coordinator does not answer on', async () => {
+		seedCoordinator(J3, OLD);
+		announce(NEW);
+		vi.mocked(verifyCoordinatorRelays).mockResolvedValueOnce(false);
+		await expect(healCoordinatorRelaysForJoin(J3)).resolves.toBe(false);
+		expect(getChatCoordinator(J3)?.relays).toEqual(OLD);
+	});
+
+	test('works for a non-member with no stored coordinator relays', async () => {
+		announce(NEW);
+		await expect(healCoordinatorRelaysForJoin(J4)).resolves.toBe(true);
+		expect(getChatCoordinator(J4)?.relays).toEqual(NEW);
+	});
+
+	test('concurrent join heals share one lookup and both see the adoption', async () => {
+		seedCoordinator('c5'.repeat(32), OLD);
+		announce(NEW);
+		const [a, b] = await Promise.all([
+			healCoordinatorRelaysForJoin('c5'.repeat(32)),
+			healCoordinatorRelaysForJoin('c5'.repeat(32))
+		]);
+		expect([a, b]).toEqual([true, true]);
+		expect(verifyCoordinatorRelays).toHaveBeenCalledTimes(1);
 	});
 });

@@ -109,6 +109,7 @@
 		getChatGroup,
 		isChatGroupRemoved,
 		isChatGroupPoisoned,
+		getChatGroupDurableMessage,
 		listChatGroupMembers,
 		listChatGroupMessages,
 		loadChatGroupMessagesAround,
@@ -568,7 +569,10 @@
 				}
 
 				const threadReference = getMessageThreadReference(message.tags);
-				const replySource = threadReference ? byEventId.get(threadReference.parentId) : undefined;
+				const replySource = threadReference
+					? (byEventId.get(threadReference.parentId) ??
+						getChatGroupDurableMessage(groupId, threadReference.parentId))
+					: undefined;
 				const replyPendingEdit = replySource ? pendingEditByTarget.get(replySource.id) : undefined;
 				const replySourceCancelled = Boolean(
 					replySource &&

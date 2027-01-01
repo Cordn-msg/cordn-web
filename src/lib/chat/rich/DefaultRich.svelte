@@ -5,7 +5,10 @@
 	import Pencil from '@lucide/svelte/icons/pencil';
 	import MessagesSquare from '@lucide/svelte/icons/messages-square';
 	import { manager } from '$lib/services/accountManager.svelte';
-	import { listChatGroupMessages } from '$lib/services/chatGroups.svelte';
+	import {
+		getChatGroupDurableMessages,
+		listChatGroupMessages
+	} from '$lib/services/chatGroups.svelte';
 	import ChatMessageMedia from '$lib/components/chat/ChatMessageMedia.svelte';
 	import { peekMessageMedia } from '$lib/services/chatMediaStorage.svelte';
 	import { buildAnnotationIndex, getMessageThreadReference } from '$lib/chat/references';
@@ -25,7 +28,14 @@
 
 	const MAX_THREAD_DEPTH = 4;
 
-	const messages = $derived(listChatGroupMessages(groupId));
+	const messages = $derived.by(() => {
+		const windowMessages = listChatGroupMessages(groupId);
+		const durable = getChatGroupDurableMessages(groupId);
+		if (durable.length === 0) return windowMessages;
+		const byId = new Map(windowMessages.map((m) => [m.id, m]));
+		for (const row of durable) if (!byId.has(row.id)) byId.set(row.id, row);
+		return [...byId.values()];
+	});
 	const subject = $derived(messages.find((message) => message.id === eventId));
 	const index = $derived(buildAnnotationIndex(messages));
 	const activePubkey = $derived.by(() => {

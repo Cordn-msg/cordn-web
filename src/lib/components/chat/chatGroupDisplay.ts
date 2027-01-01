@@ -33,6 +33,43 @@ export function getProfileDisplayName(
 	);
 }
 
+/** "Invited by X" line for a Welcome card when the preview names who could
+ *  invite (its admins, or non-self members of a small egalitarian group). */
+export function resolveWelcomeInviterLabel(input: {
+	preview?: { adminPubkeys?: string[]; memberPubkeys?: string[] };
+	activePubkey?: string;
+	profileHints?: ChatGroupProfileHints;
+}): string | undefined {
+	const self = input.activePubkey ? normalizePubKey(input.activePubkey) : '';
+	const others = (pubkeys?: string[]): string[] => [
+		...new Set(
+			(pubkeys ?? [])
+				.map((pk) => normalizePubKey(pk))
+				.filter((pk): pk is string => Boolean(pk) && pk !== self)
+		)
+	];
+	let inviters = others(input.preview?.adminPubkeys);
+	if (inviters.length === 0 && (input.preview?.memberPubkeys?.length ?? 0) <= 4) {
+		inviters = others(input.preview?.memberPubkeys);
+	}
+	if (inviters.length === 0) return undefined;
+	const names = inviters.map((pk) => getProfileDisplayName(pk, input.profileHints));
+	if (names.length === 1) return `Invited by ${names[0]}`;
+	const shown = names.slice(0, 3).join(', ');
+	return `Invited by one of ${shown}${names.length > 3 ? ', …' : ''}`;
+}
+
+/** Next unread group id in visible feed order after `lastJumpedId` (wrapping;
+ *  starts at the first when `lastJumpedId` is unset or no longer unread). */
+export function nextUnreadGroupId(
+	orderedIds: readonly string[],
+	lastJumpedId?: string
+): string | undefined {
+	if (orderedIds.length === 0) return undefined;
+	const lastIndex = lastJumpedId ? orderedIds.indexOf(lastJumpedId) : -1;
+	return orderedIds[(lastIndex + 1) % orderedIds.length];
+}
+
 /**
  * Plain-text rendering of a message body for previews and notification
  * bodies: `nostr:` mention tokens become `@Name`, mirroring how bubbles render

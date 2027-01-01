@@ -1833,7 +1833,7 @@ describe('group state facts cache', () => {
 		clientStateDecoderMock.mockClear();
 		clientStateDecoderMock.mockReturnValue([
 			{
-				groupContext: { groupId: new TextEncoder().encode('gid-1') },
+				groupContext: { groupId: new TextEncoder().encode('gid-1'), epoch: 1n },
 				groupActiveState: { kind: 'active' },
 				ratchetTree: []
 			}
@@ -1853,7 +1853,7 @@ describe('group state facts cache', () => {
 		clientStateDecoderMock.mockClear();
 		clientStateDecoderMock.mockReturnValueOnce([
 			{
-				groupContext: { groupId: new TextEncoder().encode('gid-1') },
+				groupContext: { groupId: new TextEncoder().encode('gid-1'), epoch: 1n },
 				groupActiveState: { kind: 'active' },
 				ratchetTree: []
 			}
@@ -1865,7 +1865,7 @@ describe('group state facts cache', () => {
 
 		clientStateDecoderMock.mockReturnValueOnce([
 			{
-				groupContext: { groupId: new TextEncoder().encode('gid-1') },
+				groupContext: { groupId: new TextEncoder().encode('gid-1'), epoch: 1n },
 				groupActiveState: { kind: 'removedFromGroup' },
 				ratchetTree: []
 			}
@@ -3047,5 +3047,297 @@ describe('join-request repair invite + welcome mend', () => {
 		const kept = getChatGroup(GROUP_ID)!;
 		expect(kept.stateBase64).toBe(forkB64);
 		expect(kept.fetchCursor).toBe(80);
+	});
+});
+
+describe('loadGroups isolation and stateFacts fast path', () => {
+	const OWNER = 'f1'.repeat(32);
+	const MEMBER_A = 'aa'.repeat(32);
+	const MEMBER_B = 'bb'.repeat(32);
+	let seededIds: string[] = [];
+
+	function fakeDecoded(tag: number, memberHex: string) {
+		return [
+			{
+				tag,
+				groupContext: {
+					groupId: new TextEncoder().encode(`gid-${tag}`),
+					epoch: 1n,
+					treeHash: new Uint8Array([1]),
+					confirmedTranscriptHash: new Uint8Array([2])
+				},
+				ratchetTree: [
+					{
+						nodeType: 1,
+						leaf: { credential: { identity: new TextEncoder().encode(memberHex) } }
+					}
+				],
+				groupActiveState: { kind: 'active' }
+			}
+		];
+	}
+
+	async function seedStored(
+		id: string,
+		tag: number,
+		extras: Record<string, unknown> = {}
+	): Promise<void> {
+		const { getChatStorage } = await import('$lib/storage/chatStorage');
+		const storage = await getChatStorage();
+		seededIds.push(id);
+		await storage.putGroup({
+			id,
+			ownerPubkey: OWNER,
+			coordinatorKey: 'cc'.repeat(32),
+			createdAt: 100 + tag,
+			lastCursor: 5,
+			fetchCursor: 5,
+			status: 'active',
+			stateBytes: new Uint8Array([tag]),
+			messages: [],
+			syncIssues: [],
+			snapshots: [
+				{
+					groupId: id,
+					status: 'healthy',
+					epoch: '1',
+					cursor: 5,
+					createdAt: 100,
+					stateBytes: new Uint8Array([tag])
+				}
+			],
+			...extras
+		});
+	}
+
+	afterEach(async () => {
+		const { getChatStorage } = await import('$lib/storage/chatStorage');
+		const { chatGroupsStore } = await import('./chatGroups.svelte');
+		const { getCordnGroupMetadataExtension } = await import('./chatMlsUtils');
+		const storage = await getChatStorage();
+		for (const id of seededIds) await storage.deleteGroup(id);
+		seededIds = [];
+		chatGroupsStore.groups = [];
+		clientStateDecoderMock.mockReset();
+		vi.mocked(getCordnGroupMetadataExtension).mockReset();
+	});
+
+	test('one corrupt MLS state or throwing metadata extension never blanks the account or overwrites the bad record', async () => {
+		const { reloadChatGroupsForOwner, chatGroupsStore, areChatGroupsLoaded } =
+			await import('./chatGroups.svelte');
+		const { getCordnGroupMetadataExtension } = await import('./chatMlsUtils');
+
+		clientStateDecoderMock.mockImplementation((bytes: Uint8Array) => {
+			if (bytes[0] === 0x99) throw new Error('corrupt MLS state');
+			return fakeDecoded(bytes[0], MEMBER_A);
+		});
+		vi.mocked(getCordnGroupMetadataExtension).mockImplementation((state) => {
+			const tag = (state as unknown as { tag: number }).tag;
+			if (tag === 2) throw new Error('bad metadata extension');
+			return { name: `Meta ${tag}`, adminPubkeys: [MEMBER_A] };
+		});
+
+		await seedStored('iso-ok', 1);
+		await seedStored('iso-meta-bad', 2);
+		await seedStored('iso-state-bad', 0x99);
+
+		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			await reloadChatGroupsForOwner(OWNER);
+			expect(areChatGroupsLoaded()).toBe(true);
+			const ids = chatGroupsStore.groups.map((g) => g.id).sort();
+			expect(ids).toEqual(['iso-meta-bad', 'iso-ok']);
+			expect(chatGroupsStore.groups.find((g) => g.id === 'iso-ok')?.metadata?.name).toBe('Meta 1');
+			expect(chatGroupsStore.groups.find((g) => g.id === 'iso-meta-bad')?.metadata).toBeUndefined();
+
+			const { getChatStorage } = await import('$lib/storage/chatStorage');
+			const storage = await getChatStorage();
+			const stillBad = await storage.getGroup('iso-state-bad');
+			expect(stillBad).toBeDefined();
+			expect(Array.from(stillBad!.stateBytes)).toEqual([0x99]);
+		} finally {
+			consoleSpy.mockRestore();
+		}
+	});
+
+	test('loads groups with persisted stateFacts without clientStateDecoder and persists legacy facts once', async () => {
+		const {
+			reloadChatGroupsForOwner,
+			chatGroupsStore,
+			listChatGroupMemberPubkeys,
+			isChatGroupRemoved,
+			getChatGroupGid
+		} = await import('./chatGroups.svelte');
+		const { getCordnGroupMetadataExtension } = await import('./chatMlsUtils');
+		const { getChatStorage } = await import('$lib/storage/chatStorage');
+		const storage = await getChatStorage();
+
+		clientStateDecoderMock.mockImplementation((bytes: Uint8Array) =>
+			fakeDecoded(bytes[0], MEMBER_B)
+		);
+		vi.mocked(getCordnGroupMetadataExtension).mockReturnValue({
+			name: 'Legacy Decoded',
+			adminPubkeys: [MEMBER_B]
+		});
+
+		const storedFacts = {
+			members: [{ leafIndex: 0, stablePubkey: MEMBER_A }],
+			removed: false,
+			gid: 'gid-fast',
+			epoch: '1'
+		};
+		await seedStored('fast-one', 11, {
+			metadata: { name: 'Fast Meta' },
+			stateFacts: storedFacts
+		});
+		await seedStored('legacy-two', 12);
+
+		await reloadChatGroupsForOwner(OWNER);
+		expect(clientStateDecoderMock).toHaveBeenCalledTimes(1); // only legacy-two decoded
+		const fastGroup = chatGroupsStore.groups.find((g) => g.id === 'fast-one')!;
+		expect(fastGroup.metadata?.name).toBe('Fast Meta');
+		expect(listChatGroupMemberPubkeys('fast-one')).toEqual([MEMBER_A]);
+		expect(isChatGroupRemoved(fastGroup)).toBe(false);
+		expect(getChatGroupGid(fastGroup)).toBe('gid-fast');
+		expect(clientStateDecoderMock).toHaveBeenCalledTimes(1);
+
+		// Wait for the legacy row's one-time stateFacts backfill to land in storage.
+		for (let i = 0; i < 50; i += 1) {
+			if ((await storage.getGroup('legacy-two'))?.stateFacts) break;
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		expect((await storage.getGroup('legacy-two'))?.stateFacts).toBeDefined();
+
+		// Second boot: zero MLS state decodes and zero migration writes.
+		clientStateDecoderMock.mockClear();
+		const putSpy = vi.spyOn(storage, 'putGroup');
+		try {
+			await reloadChatGroupsForOwner(OWNER);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(clientStateDecoderMock).not.toHaveBeenCalled();
+			expect(putSpy).not.toHaveBeenCalled();
+			expect(chatGroupsStore.groups).toHaveLength(2);
+			expect(listChatGroupMemberPubkeys('legacy-two')).toEqual([MEMBER_B]);
+		} finally {
+			putSpy.mockRestore();
+		}
+	});
+});
+
+describe('removeChatGroupMember admin role stripping (unit)', () => {
+	const ACTOR = 'bb'.repeat(32);
+	const TARGET_ADMIN = 'aa'.repeat(32);
+	const OTHER_ADMIN = 'dd'.repeat(32);
+	const NON_ADMIN = 'ee'.repeat(32);
+	const GROUP = 'rm-unit-group';
+
+	beforeEach(() => {
+		clientStateDecoderMock.mockReset();
+		clientStateDecoderMock.mockReturnValue([fakeUnitState()]);
+		requireActiveAccountMock.mockReset().mockReturnValue({ pubkey: ACTOR });
+		createWorkingChatGroupSessionMock.mockReset().mockReturnValue({ metadata: { name: 'Demo' } });
+		buildPersistedChatGroupMock.mockReset().mockImplementation(() => ({
+			id: GROUP,
+			coordinatorKey: 'cc'.repeat(32),
+			createdAt: 1,
+			stateBase64: 'AA==',
+			lastCursor: 0,
+			fetchCursor: 0,
+			messages: [],
+			syncIssues: [],
+			snapshots: [],
+			joinEpoch: 0n,
+			metadata: { name: 'Demo', adminPubkeys: [ACTOR, OTHER_ADMIN] }
+		}));
+		removeMemberFromGroupMock.mockReset().mockResolvedValue({
+			newState: fakeUnitState(),
+			commitMessageBase64: 'commit'
+		});
+		getCoordinatorClientMock.mockReset();
+		getCoordinatorClientMock.mockReturnValue({
+			PostGroupMessage: vi.fn().mockResolvedValue({ cursor: 5, at: 1000 })
+		});
+	});
+
+	afterEach(async () => {
+		const { getCordnGroupMetadataExtension } = await import('./chatMlsUtils');
+		vi.mocked(getCordnGroupMetadataExtension).mockReset();
+	});
+
+	function fakeUnitState() {
+		return {
+			groupContext: {
+				groupId: new Uint8Array([100]),
+				epoch: 2n,
+				treeHash: new Uint8Array([1]),
+				confirmedTranscriptHash: new Uint8Array([2])
+			},
+			ratchetTree: [],
+			groupActiveState: { kind: 'active' }
+		};
+	}
+
+	function seedGroup(adminPubkeys: string[]) {
+		return import('./chatGroups.svelte').then(({ chatGroupsStore }) => {
+			chatGroupsStore.groups = [
+				{
+					id: GROUP,
+					coordinatorKey: 'cc'.repeat(32),
+					createdAt: 1,
+					stateBase64: 'AA==',
+					lastCursor: 0,
+					fetchCursor: 0,
+					messages: [],
+					syncIssues: [],
+					snapshots: [],
+					joinEpoch: 0n,
+					metadata: { name: 'Demo', adminPubkeys }
+				}
+			] as StoredChatGroup[];
+		});
+	}
+
+	test('passes nextMetadata dropping the removed admin and keeping remaining admins', async () => {
+		const { getCordnGroupMetadataExtension } = await import('./chatMlsUtils');
+		const { removeChatGroupMember } = await import('./chatGroups.svelte');
+		vi.mocked(getCordnGroupMetadataExtension).mockReturnValue({
+			name: 'Demo',
+			adminPubkeys: [ACTOR, TARGET_ADMIN, OTHER_ADMIN]
+		});
+		await seedGroup([ACTOR, TARGET_ADMIN, OTHER_ADMIN]);
+
+		await removeChatGroupMember({ groupId: GROUP, targetStablePubkey: TARGET_ADMIN });
+
+		expect(removeMemberFromGroupMock).toHaveBeenCalledTimes(1);
+		expect(removeMemberFromGroupMock.mock.calls[0][0].nextMetadata).toEqual({
+			name: 'Demo',
+			adminPubkeys: [ACTOR, OTHER_ADMIN]
+		});
+	});
+
+	test('passes nextMetadata undefined when removing a non-admin member', async () => {
+		const { getCordnGroupMetadataExtension } = await import('./chatMlsUtils');
+		const { removeChatGroupMember } = await import('./chatGroups.svelte');
+		vi.mocked(getCordnGroupMetadataExtension).mockReturnValue({
+			name: 'Demo',
+			adminPubkeys: [ACTOR, TARGET_ADMIN]
+		});
+		await seedGroup([ACTOR, TARGET_ADMIN]);
+
+		await removeChatGroupMember({ groupId: GROUP, targetStablePubkey: NON_ADMIN });
+
+		expect(removeMemberFromGroupMock).toHaveBeenCalledTimes(1);
+		expect(removeMemberFromGroupMock.mock.calls[0][0].nextMetadata).toBeUndefined();
+	});
+
+	test('rejects non-admin removal before building any commit', async () => {
+		const { removeChatGroupMember } = await import('./chatGroups.svelte');
+		requireActiveAccountMock.mockReturnValue({ pubkey: NON_ADMIN });
+		await seedGroup([ACTOR, TARGET_ADMIN]);
+
+		await expect(
+			removeChatGroupMember({ groupId: GROUP, targetStablePubkey: TARGET_ADMIN })
+		).rejects.toMatchObject({ name: 'UnauthorizedGroupAdminActionError' });
+		expect(removeMemberFromGroupMock).not.toHaveBeenCalled();
 	});
 });

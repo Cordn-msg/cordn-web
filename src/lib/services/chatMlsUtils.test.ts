@@ -3,6 +3,7 @@ import {
 	createGroup,
 	generateKeyPackage,
 	getGroupMembers,
+	makeCustomExtension,
 	unsafeTestingAuthenticationService
 } from 'ts-mls';
 import {
@@ -12,9 +13,13 @@ import {
 	encodeWelcomeBase64,
 	findMemberLeafIndexByStablePubkey,
 	getCordnCipherSuite,
+	getCordnGroupMetadataExtension,
 	joinGroupFromWelcome,
+	makeCordnGroupMetadataExtension,
 	makeNobleEd25519Signature,
-	replaceMembersInGroup
+	removeMemberFromGroup,
+	replaceMembersInGroup,
+	updateGroupMetadataExtension
 } from './chatMlsUtils';
 
 describe('addMembersToGroup()', () => {
@@ -141,5 +146,195 @@ describe('addMembersToGroup()', () => {
 			const viaSubtle = new Uint8Array(await crypto.subtle.sign('Ed25519', kp.privateKey, message));
 			expect(await sig.verify(rawPub, message, viaSubtle)).toBe(true);
 		});
+	});
+});
+
+describe('Cordn group metadata trailing fields & atomic admin removal', () => {
+	const ADMIN_A = 'aa'.repeat(32);
+	const ADMIN_B = 'bb'.repeat(32);
+	const MEMBER_C = 'cc'.repeat(32);
+
+	function concatBytes(...parts: Uint8Array[]): Uint8Array {
+		const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+		let offset = 0;
+		for (const part of parts) {
+			out.set(part, offset);
+			offset += part.length;
+		}
+		return out;
+	}
+	function u16(value: number): Uint8Array {
+		return Uint8Array.from([(value >> 8) & 0xff, value & 0xff]);
+	}
+	function field(bytes: Uint8Array): Uint8Array {
+		return concatBytes(u16(bytes.length), bytes);
+	}
+	function hexBytes(hex: string): Uint8Array {
+		return Uint8Array.from(hex.match(/.{2}/g)!.map((pair) => Number.parseInt(pair, 16)));
+	}
+	function cordnData(state: { groupContext: { extensions: unknown[] } }): Uint8Array {
+		const ext = (
+			state.groupContext.extensions as Array<{ extensionType: number; extensionData: Uint8Array }>
+		).find((entry) => entry.extensionType === 0xc04d)!;
+		return ext.extensionData;
+	}
+	function encodeExpected(meta: Parameters<typeof makeCordnGroupMetadataExtension>[0]): Uint8Array {
+		const adminBytes = new Uint8Array(
+			(meta.adminPubkeys ?? []).flatMap((hex) => [...hexBytes(hex)])
+		);
+		const enc = new TextEncoder();
+		return concatBytes(
+			u16(1),
+			field(enc.encode(meta.name)),
+			field(enc.encode(meta.description ?? '')),
+			field(adminBytes),
+			field(enc.encode(meta.icon ?? '')),
+			field(enc.encode(meta.imageUrl ?? ''))
+		);
+	}
+
+	async function baseGroupState(trailing?: Uint8Array) {
+		const cipherSuite = await getCordnCipherSuite();
+		const creator = await generateKeyPackage({
+			credential: createCredential(ADMIN_A),
+			capabilities: createCordnMetadataCapabilities(),
+			cipherSuite
+		});
+		const meta = {
+			name: 'General',
+			description: 'Talk',
+			adminPubkeys: [ADMIN_A, ADMIN_B],
+			icon: '🌿'
+		};
+		const state = await createGroup({
+			context: { cipherSuite, authService: unsafeTestingAuthenticationService },
+			groupId: new TextEncoder().encode('metadata-tail-test'),
+			keyPackage: creator.publicPackage,
+			privateKeyPackage: creator.privatePackage,
+			extensions: [makeCordnGroupMetadataExtension(meta, trailing)]
+		});
+		const b = await generateKeyPackage({
+			credential: createCredential(ADMIN_B),
+			capabilities: createCordnMetadataCapabilities(),
+			cipherSuite
+		});
+		const c = await generateKeyPackage({
+			credential: createCredential(MEMBER_C),
+			capabilities: createCordnMetadataCapabilities(),
+			cipherSuite
+		});
+		const added = await addMembersToGroup({
+			state,
+			memberKeyPackages: [b.publicPackage, c.publicPackage]
+		});
+		return { state: added.newState, meta, b, c };
+	}
+
+	test('emits the exact 5-field wire layout and decodes unknown trailing fields safely', async () => {
+		const meta = {
+			name: 'General',
+			description: 'Talk',
+			adminPubkeys: [ADMIN_A],
+			icon: '🌿',
+			imageUrl: 'https://img.example/x.png'
+		};
+		const encoded = (
+			makeCordnGroupMetadataExtension(meta) as unknown as { extensionData: Uint8Array }
+		).extensionData;
+		expect(encoded).toEqual(encodeExpected(meta));
+
+		const tailEmpty = u16(0);
+		const tailRouting = field(Uint8Array.from([0xde, 0xad, 0xbe, 0xef]));
+		const tailMulti = concatBytes(tailRouting, u16(0));
+		const tailGarbage = Uint8Array.from([0xff]);
+
+		for (const tail of [tailEmpty, tailRouting, tailMulti, tailGarbage]) {
+			const { state } = await baseGroupState(tail);
+			const decoded = getCordnGroupMetadataExtension(state);
+			expect(decoded?.name).toBe('General');
+			expect(decoded?.description).toBe('Talk');
+			expect(decoded?.adminPubkeys).toEqual([ADMIN_A, ADMIN_B]);
+		}
+	});
+
+	test('still rejects wrong version and truncated fields', async () => {
+		const { state } = await baseGroupState();
+		const valid = cordnData(state);
+		const badVersion = new Uint8Array(valid);
+		badVersion[0] = 0;
+		badVersion[1] = 2;
+		for (const bad of [badVersion, valid.slice(0, 5), valid.slice(0, valid.length - 3)]) {
+			const broken = {
+				...state,
+				groupContext: {
+					...state.groupContext,
+					extensions: [makeCustomExtension({ extensionType: 0xc04d, extensionData: bad })]
+				}
+			};
+			expect(() => getCordnGroupMetadataExtension(broken)).toThrow();
+		}
+	});
+
+	test('metadata edits preserve a valid length-prefixed tail byte-for-byte and omit tail when none', async () => {
+		const routingTail = field(Uint8Array.from([1, 2, 3, 4, 5]));
+		const withTail = await baseGroupState(routingTail);
+		const renamed = await updateGroupMetadataExtension({
+			state: withTail.state,
+			metadata: { ...withTail.meta, name: 'Renamed', adminPubkeys: [ADMIN_A] }
+		});
+		const afterBytes = cordnData(renamed.newState);
+		const expectedCore = encodeExpected({
+			...withTail.meta,
+			name: 'Renamed',
+			adminPubkeys: [ADMIN_A]
+		});
+		expect(afterBytes).toEqual(concatBytes(expectedCore, routingTail));
+
+		const secondEdit = await updateGroupMetadataExtension({
+			state: renamed.newState,
+			metadata: { ...withTail.meta, name: 'Renamed twice' }
+		});
+		expect(cordnData(secondEdit.newState)).toEqual(
+			concatBytes(encodeExpected({ ...withTail.meta, name: 'Renamed twice' }), routingTail)
+		);
+
+		const noTail = await baseGroupState();
+		const noTailEdit = await updateGroupMetadataExtension({
+			state: noTail.state,
+			metadata: { name: 'No tail rename' }
+		});
+		expect(cordnData(noTailEdit.newState)).toEqual(encodeExpected({ name: 'No tail rename' }));
+
+		const garbageTail = await baseGroupState(Uint8Array.from([0xff]));
+		const garbageEdit = await updateGroupMetadataExtension({
+			state: garbageTail.state,
+			metadata: { name: 'Clean edit' }
+		});
+		expect(cordnData(garbageEdit.newState)).toEqual(encodeExpected({ name: 'Clean edit' }));
+	});
+
+	test('removeMemberFromGroup commits metadata admin removal in the same single-epoch Commit', async () => {
+		const { state, meta } = await baseGroupState(field(Uint8Array.from([9, 9])));
+		const bLeaf = findMemberLeafIndexByStablePubkey(state, ADMIN_B);
+		const result = await removeMemberFromGroup({
+			state,
+			removedLeafIndex: bLeaf,
+			nextMetadata: { ...meta, adminPubkeys: [ADMIN_A] }
+		});
+
+		expect(result.newState.groupContext.epoch).toBe(state.groupContext.epoch + 1n);
+		expect(findMemberLeafIndexByStablePubkey(result.newState, ADMIN_B)).toBe(-1);
+		expect(findMemberLeafIndexByStablePubkey(result.newState, MEMBER_C)).toBeGreaterThanOrEqual(0);
+		expect(getCordnGroupMetadataExtension(result.newState)?.adminPubkeys).toEqual([ADMIN_A]);
+		expect(cordnData(result.newState).slice(-4)).toEqual(field(Uint8Array.from([9, 9])).slice(0));
+
+		const plainRemove = await removeMemberFromGroup({
+			state,
+			removedLeafIndex: findMemberLeafIndexByStablePubkey(state, MEMBER_C)
+		});
+		expect(getCordnGroupMetadataExtension(plainRemove.newState)?.adminPubkeys).toEqual([
+			ADMIN_A,
+			ADMIN_B
+		]);
 	});
 });

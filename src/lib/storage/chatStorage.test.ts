@@ -91,3 +91,36 @@ describe('getGroupMessagesPage', () => {
 		await storage.deleteGroup('page-modes');
 	});
 });
+
+describe('getGroupMessagesByIds', () => {
+	it('returns matching ids sorted by cursor, deduped, scoped to the group, and cloned', async () => {
+		const storage = await getChatStorage();
+		await storage.putGroup({
+			...makeGroup('byids-a', [1, 2, 3]),
+			messages: [
+				{ ...makeMessage(1), id: 'shared', tags: [['a']] },
+				{ ...makeMessage(2), id: 'only-a' },
+				{ ...makeMessage(3), id: 'third' }
+			]
+		});
+		await storage.putGroup({
+			...makeGroup('byids-b', [1]),
+			messages: [{ ...makeMessage(1), id: 'shared', content: 'other group' }]
+		});
+
+		const rows = await storage.getGroupMessagesByIds('byids-a', [
+			'third',
+			'only-a',
+			'third',
+			'missing'
+		]);
+		expect(rows.map((row) => row.id)).toEqual(['only-a', 'third']);
+		rows[0].tags.push(['mutated']);
+		expect((await storage.getGroupMessagesByIds('byids-a', ['shared']))[0].tags).toEqual([['a']]);
+		expect((await storage.getGroupMessagesByIds('byids-a', ['shared']))[0].id).toBe('shared');
+		expect(await storage.getGroupMessagesByIds('byids-a', [])).toEqual([]);
+
+		await storage.deleteGroup('byids-a');
+		await storage.deleteGroup('byids-b');
+	});
+});

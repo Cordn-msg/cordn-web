@@ -495,3 +495,32 @@ export function buildAnnotationIndex(messages: StoredChatMessage[]): AnnotationI
 
 	return { byEventId, reactionMap, editMap, deletedIds, pinSet };
 }
+
+/** Single-target edit/delete overlay using the exact predicates and rules of
+ *  `buildAnnotationIndex` — for one-off surfaces like the chat-list preview
+ *  line that need only one message's effective state without a full fold. */
+export function resolveMessageOverlay(
+	target: StoredChatMessage,
+	messages: readonly StoredChatMessage[]
+): { deleted: boolean; edit?: StoredChatMessage } {
+	let deleted = false;
+	let edit: StoredChatMessage | undefined;
+	for (const message of messages) {
+		if (message.kind !== ChatKinds.Deletion && message.kind !== ChatKinds.Edit) continue;
+		const deleteRef = getMessageDeleteReference(message.kind, message.tags);
+		if (
+			deleteRef &&
+			deleteRef.targetId === target.id &&
+			deleteRef.targetKind === target.kind &&
+			samePubKey(target.sender, message.sender)
+		) {
+			deleted = true;
+			continue;
+		}
+		const editRef = getMessageEditReference(message.kind, message.content, message.tags);
+		if (!editRef || editRef.targetId !== target.id) continue;
+		if (!samePubKey(target.sender, message.sender)) continue;
+		if (!edit || message.createdAt > edit.createdAt) edit = message;
+	}
+	return { deleted, edit: deleted ? undefined : edit };
+}

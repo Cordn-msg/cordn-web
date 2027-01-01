@@ -7,6 +7,7 @@ import {
 	type StoredChatGroup
 } from '$lib/services/chatGroups.svelte';
 import { SYSTEM_MESSAGE_KIND, isShownMessage, isStreamHiddenKind } from '$lib/chat/kinds';
+import { resolveMessageOverlay } from '$lib/chat/references';
 import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
 import { chatMessageReferencesPubkey } from '$lib/services/chatMentions';
 import { getChatMessagePreviewText } from '$lib/components/chat/chatGroupDisplay';
@@ -364,7 +365,12 @@ function getChatGroupMessageSummary(
 		// Silent messages are neither the preview nor unread (the ledger skips
 		// them too).
 		if (!isShownMessage(message)) continue;
-		if (!latestMessage || message.cursor > latestMessage.cursor) {
+		// Preview follows the newest primary row (not reactions/edits/pins/deletes,
+		// which never render as bubbles); unread counting below still counts all shown rows.
+		if (
+			!isStreamHiddenKind(message.kind) &&
+			(!latestMessage || message.cursor > latestMessage.cursor)
+		) {
 			latestMessage = message;
 		}
 		if (countUnread && message.cursor > lastReadCursor && message.kind !== SYSTEM_MESSAGE_KIND) {
@@ -385,7 +391,21 @@ function getChatGroupMessageSummary(
 		}
 	}
 
-	const preview = latestMessage ? getChatMessagePreviewText(latestMessage) : '';
+	const overlay = latestMessage ? resolveMessageOverlay(latestMessage, messages ?? []) : undefined;
+	const preview = overlay?.deleted
+		? 'Message deleted'
+		: latestMessage
+			? getChatMessagePreviewText(
+					overlay?.edit
+						? {
+								...latestMessage,
+								content: overlay.edit.content,
+								tags: overlay.edit.tags,
+								mediaKeyBase64: overlay.edit.mediaKeyBase64
+							}
+						: latestMessage
+				)
+			: '';
 	const summary: MessageSummary = {
 		messages,
 		ledger,

@@ -17,6 +17,7 @@ import {
 	type CordnGroupMetadata
 } from '$lib/services/chatMlsUtils';
 import { verifyLeafAccountIdentityProof } from '$lib/services/chatAccountIdentityProof';
+import { deriveGroupStateFacts, type GroupStateFacts } from '$lib/services/chatAdminPolicy';
 import { normalizePubKey } from '$lib/utils';
 import type { StoredChatGroup } from '$lib/services/chatGroups.svelte';
 import type { WelcomeNotificationEntry } from '$lib/services/chatWelcomeNotifications.svelte';
@@ -108,6 +109,7 @@ export function buildStoredChatGroup(params: {
 	createdAt?: number;
 	stateBase64: string;
 	metadata?: GroupMetadataInput;
+	stateFacts?: GroupStateFacts;
 	joinedWithKeyPackageRef?: string;
 	joinEpoch?: bigint;
 }): StoredChatGroup {
@@ -117,6 +119,7 @@ export function buildStoredChatGroup(params: {
 		coordinatorKey: params.coordinatorKey,
 		createdAt: params.createdAt ?? Date.now(),
 		stateBase64: params.stateBase64,
+		stateFacts: params.stateFacts,
 		lastCursor: 0,
 		fetchCursor: 0,
 		messages: [],
@@ -151,6 +154,7 @@ export async function acceptWelcomeToGroup(params: {
 		coordinatorKey: params.welcome.coordinatorKey,
 		stateBase64: params.encodeState(state),
 		metadata,
+		stateFacts: deriveGroupStateFacts(state),
 		joinedWithKeyPackageRef: params.welcome.kpRef,
 		joinEpoch: epoch
 	});

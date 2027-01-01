@@ -58,7 +58,7 @@ import {
 import { createWorkingChatGroupSession } from '$lib/services/chatGroupSessions.svelte';
 import { appendHealthySnapshot } from '$lib/services/chatGroupSnapshots';
 import { errorMessage, normalizePubKey } from '$lib/utils';
-import { listGroupMembers } from '$lib/services/chatAdminPolicy';
+import { deriveGroupStateFacts, listGroupMembers } from '$lib/services/chatAdminPolicy';
 import { notifyDocSyncRoutesChanged } from '$lib/services/docSyncEvents';
 import { base64ToBytes, clientStateDecoder, type ClientState } from 'ts-mls';
 import {
@@ -3394,6 +3394,7 @@ async function seedGroup(doc: GroupDocument, ownerPubkey: string, address?: stri
 			}
 		],
 		metadata: groupMetadata(doc),
+		stateFacts: seededState ? deriveGroupStateFacts(seededState) : undefined,
 		joinEpoch: 0n,
 		status: 'active'
 	};
@@ -3480,6 +3481,7 @@ export async function fastForwardGroup(
 			{
 				...existing,
 				stateBase64: doc.clientState,
+				stateFacts: deriveGroupStateFacts(decoded),
 				metadata: groupMetadata(doc),
 				coordinatorKey: doc.coordinator,
 				fetchCursor: doc.cursor,

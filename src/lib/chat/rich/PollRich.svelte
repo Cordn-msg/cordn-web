@@ -6,7 +6,10 @@
 	import MessageParts from '$lib/chat/inline/MessageParts.svelte';
 	import type { RichBodyProps } from '$lib/chat/registry';
 	import ProfileCard from '$lib/components/ProfileCard.svelte';
-	import { listChatGroupMessages } from '$lib/services/chatGroups.svelte';
+	import {
+		getChatGroupDurableMessages,
+		listChatGroupMessages
+	} from '$lib/services/chatGroups.svelte';
 	import { pollNow, retainPollNow } from '$lib/chat/pollNow.svelte';
 	import { manager } from '$lib/services/accountManager.svelte';
 	import { formatUnixTimestamp, normalizePubKey } from '$lib/utils';
@@ -27,7 +30,14 @@
 	});
 
 	let now = $derived(pollNow());
-	const storedMessages = $derived(listChatGroupMessages(groupId));
+	const storedMessages = $derived.by(() => {
+		const windowMessages = listChatGroupMessages(groupId);
+		const durable = getChatGroupDurableMessages(groupId);
+		if (durable.length === 0) return windowMessages;
+		const byId = new Map(windowMessages.map((m) => [m.id, m]));
+		for (const row of durable) if (!byId.has(row.id)) byId.set(row.id, row);
+		return [...byId.values()];
+	});
 	// Reactions ride the same annotation index DefaultRich uses — a poll's
 	// reactions fold onto its event id exactly like a text message's.
 	const annotationIndex = $derived(buildAnnotationIndex(storedMessages));

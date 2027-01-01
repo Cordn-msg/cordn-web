@@ -14,11 +14,13 @@ import {
 import type { cordnClient } from '$lib/services/coordinatorClient';
 import type { CordnGroupMetadata } from '$lib/services/chatMlsUtils';
 import { noteStateFingerprint } from '$lib/services/multiDevice';
+import { deriveGroupStateFacts, type GroupStateFacts } from '$lib/services/chatAdminPolicy';
 
 export interface PersistedChatGroupLike {
 	id: string;
 	stateBase64: string;
 	metadata?: CordnGroupMetadata;
+	stateFacts?: GroupStateFacts;
 	lastCursor: number;
 	fetchCursor: number;
 	messages: StoredChatMessage[];
@@ -168,6 +170,7 @@ export function buildPersistedChatGroup<TGroup extends PersistedChatGroupLike>(p
 	return {
 		...params.group,
 		stateBase64: params.encodeState(params.workingGroup.state),
+		stateFacts: deriveGroupStateFacts(params.workingGroup.state),
 		metadata: params.metadata ?? params.workingGroup.metadata ?? params.group.metadata,
 		lastCursor: params.workingGroup.lastCursor,
 		fetchCursor: params.workingGroup.fetchCursor,

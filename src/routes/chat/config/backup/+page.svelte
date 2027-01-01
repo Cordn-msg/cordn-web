@@ -472,6 +472,24 @@
 	</div>
 </div>
 
+{#snippet stillInUseNote()}
+	<div class="mt-2 rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+		<p>
+			If the app this backup came from is still running with this account and isn't linked as a
+			device, running both can break chats. If it's still active, cancel and link instead.
+		</p>
+		<Button
+			variant="outline"
+			size="sm"
+			class="mt-2 w-full"
+			href={resolve('/chat/config/multi-device')}
+			onclick={() => (confirmOpen = false)}
+		>
+			Open Multi-device linking
+		</Button>
+	</div>
+{/snippet}
+
 <Dialog.Root bind:open={confirmOpen}>
 	<Dialog.Content class="sm:max-w-[425px]">
 		{#if crossAccount}
@@ -483,6 +501,7 @@
 					account. Your current account is preserved — switch back anytime from the account menu.
 				</Dialog.Description>
 			</Dialog.Header>
+			{@render stillInUseNote()}
 			<div class="flex justify-end gap-2 pt-4">
 				<Button variant="outline" onclick={() => (confirmOpen = false)}>Cancel</Button>
 				<Button variant="destructive" disabled={importing} onclick={() => runImport(true)}>
@@ -498,6 +517,7 @@
 					they are.
 				</Dialog.Description>
 			</Dialog.Header>
+			{@render stillInUseNote()}
 			<div class="flex justify-end gap-2 pt-4">
 				<Button variant="outline" onclick={() => (confirmOpen = false)}>Cancel</Button>
 				<Button disabled={importing} onclick={() => runImport(false)}>Restore</Button>

@@ -44,6 +44,7 @@ const OUTAGE_REFRESH_MIN_INTERVAL_MS = 15 * 60 * 1000;
 
 /** One refresh at a time per coordinator (never a cross-coordinator lock). */
 const refreshInFlight = new Set<string>();
+const joinHealInFlight = new Map<string, Promise<boolean>>();
 
 function sameRelaySet(a: readonly string[], b: readonly string[]): boolean {
 	const setA = new Set(a);
@@ -59,17 +60,20 @@ function sameRelaySet(a: readonly string[], b: readonly string[]): boolean {
  */
 async function refreshCoordinatorRelays(
 	coordinatorKey: string,
-	reason: 'stale' | 'outage'
+	reason: 'stale' | 'outage' | 'join'
 ): Promise<boolean> {
 	const normalized = normalizePubKey(coordinatorKey);
 	if (refreshInFlight.has(normalized)) return false;
 	const stored = getChatCoordinator(normalized);
-	// No stored relays = already auto-resolving per client construction
-	// (SDK hints → discovery → fallback); nothing to heal here.
-	if (!stored?.relays.length) return false;
-	// Opportunistic only: hidden-tab refetches and mid-suspension client swaps
-	// are noise, matching the visible-only rules of the failure recorders.
-	if (browser && typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+	// A join-heal is a user-initiated attempt to reach a moved coordinator, so it
+	// also runs for coordinators without stored relays and in hidden tabs.
+	if (reason !== 'join' && !stored?.relays.length) return false;
+	if (
+		reason !== 'join' &&
+		browser &&
+		typeof document !== 'undefined' &&
+		document.visibilityState !== 'visible'
+	) {
 		return false;
 	}
 	refreshInFlight.add(normalized);
@@ -78,7 +82,7 @@ async function refreshCoordinatorRelays(
 		// No announcement (self-hosted static config): our set is all there is.
 		if (!announced.length) return false;
 		// Unchanged announcement: a working set is never swapped.
-		if (sameRelaySet(announced, stored.relays)) return false;
+		if (stored?.relays.length && sameRelaySet(announced, stored.relays)) return false;
 		// Changed: adopt only a set the coordinator actually answered a full MCP
 		// connect on, exactly as announced. On any failure the current set is kept.
 		if (!(await verifyCoordinatorRelays(normalized, announced))) return false;
@@ -134,6 +138,27 @@ export async function sweepStaleCoordinatorRelays(): Promise<void> {
  * coordinator. Resolves `true` when relays were adopted — the caller may then
  * clear ITS OWN coordinator's backoff and re-tick. Never rejects.
  */
+/** User-initiated join/join-poll relay heal: share one in-flight promise per
+ *  coordinator so every concurrent joiner learns whether a new verified set was
+ *  adopted (and should retry once on it). Never rejects. */
+export function healCoordinatorRelaysForJoin(coordinatorKey: string): Promise<boolean> {
+	try {
+		const normalized = normalizePubKey(coordinatorKey);
+		if (!normalized) return Promise.resolve(false);
+		const existing = joinHealInFlight.get(normalized);
+		if (existing) return existing;
+		const run = refreshCoordinatorRelays(normalized, 'join')
+			.catch(() => false)
+			.finally(() => {
+				joinHealInFlight.delete(normalized);
+			});
+		joinHealInFlight.set(normalized, run);
+		return run;
+	} catch {
+		return Promise.resolve(false);
+	}
+}
+
 export function maybeRefreshCoordinatorRelaysOnOutage(coordinatorKey: string): Promise<boolean> {
 	try {
 		const normalized = normalizePubKey(coordinatorKey);
