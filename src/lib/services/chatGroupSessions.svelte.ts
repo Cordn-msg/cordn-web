@@ -12,9 +12,13 @@ import {
 	reconcilePendingEpochOperations
 } from '$lib/services/chatGroupProtocol';
 import type { cordnClient } from '$lib/services/coordinatorClient';
-import type { CordnGroupMetadata } from '$lib/services/chatMlsUtils';
+import {
+	getCordnGroupMetadataExtension,
+	type CordnGroupMetadata
+} from '$lib/services/chatMlsUtils';
 import { noteStateFingerprint } from '$lib/services/multiDevice';
 import { deriveGroupStateFacts, type GroupStateFacts } from '$lib/services/chatAdminPolicy';
+import type { GroupMetadataInput } from '$lib/services/chatGroupLifecycle.svelte';
 
 export interface PersistedChatGroupLike {
 	id: string;
@@ -161,6 +165,23 @@ export async function syncChatGroupMessages(params: {
 	};
 }
 
+/** Presentation metadata read from this exact state's extension, never a stale session copy. */
+function stateMetadataInput(state: ClientState): GroupMetadataInput | undefined {
+	try {
+		const metadata = getCordnGroupMetadataExtension(state);
+		if (!metadata) return undefined;
+		return {
+			name: metadata.name,
+			description: metadata.description,
+			icon: metadata.icon,
+			imageUrl: metadata.imageUrl,
+			adminPubkeys: metadata.adminPubkeys
+		};
+	} catch {
+		return undefined;
+	}
+}
+
 export function buildPersistedChatGroup<TGroup extends PersistedChatGroupLike>(params: {
 	group: TGroup;
 	workingGroup: WorkingChatGroupSession;
@@ -171,7 +192,11 @@ export function buildPersistedChatGroup<TGroup extends PersistedChatGroupLike>(p
 		...params.group,
 		stateBase64: params.encodeState(params.workingGroup.state),
 		stateFacts: deriveGroupStateFacts(params.workingGroup.state),
-		metadata: params.metadata ?? params.workingGroup.metadata ?? params.group.metadata,
+		metadata:
+			stateMetadataInput(params.workingGroup.state) ??
+			params.metadata ??
+			params.workingGroup.metadata ??
+			params.group.metadata,
 		lastCursor: params.workingGroup.lastCursor,
 		fetchCursor: params.workingGroup.fetchCursor,
 		messages: params.workingGroup.messages,

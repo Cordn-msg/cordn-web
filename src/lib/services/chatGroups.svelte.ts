@@ -555,9 +555,8 @@ function toStoredGroupData(
 	// See ownCommitRegression.test.ts ("bug 3").
 	const stateEntry = groupStateEntries.get(group.id);
 	const stateFacts =
-		stateEntry && stateEntry.stateBase64 === group.stateBase64
-			? stateEntry.facts
-			: group.stateFacts;
+		group.stateFacts ??
+		(stateEntry?.stateBase64 === group.stateBase64 ? stateEntry.facts : undefined);
 	return $state.snapshot({
 		id: group.id,
 		ownerPubkey: group.ownerPubkey,
@@ -747,10 +746,11 @@ async function loadGroups(ownerPubkey?: string) {
 	// Group ids can be shared across accounts; a stale signature would let
 	// ensureChatGroupWindow skip a read this owner still needs.
 	ensuredWindowSignatures.clear();
-	// Same reason for the by-id memo: rows found for another owner must not be
-	// merged into this one's window.
+	// Same reason for the by-id side map: rows found for another owner must never
+	// render as this owner's quotes or permalinks.
 	durableIdLookups.clear();
 	durableIdLookupsInFlight.clear();
+	durableIdLookupEpoch += 1;
 	const storage = await getChatStorage();
 	const normalizedOwner = ownerPubkey ? normalizePubKey(ownerPubkey) : undefined;
 

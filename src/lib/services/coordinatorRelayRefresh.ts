@@ -138,6 +138,25 @@ export async function sweepStaleCoordinatorRelays(): Promise<void> {
  * coordinator. Resolves `true` when relays were adopted — the caller may then
  * clear ITS OWN coordinator's backoff and re-tick. Never rejects.
  */
+export function maybeRefreshCoordinatorRelaysOnOutage(coordinatorKey: string): Promise<boolean> {
+	try {
+		const normalized = normalizePubKey(coordinatorKey);
+		const stored = getChatCoordinator(normalized);
+		if (!stored?.relays.length) return Promise.resolve(false);
+		const resolvedAt = stored.relaysResolvedAt ?? 0;
+		if (Date.now() - resolvedAt < OUTAGE_REFRESH_MIN_INTERVAL_MS) return Promise.resolve(false);
+		// Boundary catch: even a stamp write failing (localStorage quota) must not
+		// leak a rejection into the watch ladder.
+		return refreshCoordinatorRelays(normalized, 'outage').catch(() => false);
+	} catch (error) {
+		console.debug('[coordinator] outage relay refresh failed', {
+			coordinatorKey,
+			detail: errorMessage(error)
+		});
+		return Promise.resolve(false);
+	}
+}
+
 /** User-initiated join/join-poll relay heal: share one in-flight promise per
  *  coordinator so every concurrent joiner learns whether a new verified set was
  *  adopted (and should retry once on it). Never rejects. */
@@ -155,25 +174,6 @@ export function healCoordinatorRelaysForJoin(coordinatorKey: string): Promise<bo
 		joinHealInFlight.set(normalized, run);
 		return run;
 	} catch {
-		return Promise.resolve(false);
-	}
-}
-
-export function maybeRefreshCoordinatorRelaysOnOutage(coordinatorKey: string): Promise<boolean> {
-	try {
-		const normalized = normalizePubKey(coordinatorKey);
-		const stored = getChatCoordinator(normalized);
-		if (!stored?.relays.length) return Promise.resolve(false);
-		const resolvedAt = stored.relaysResolvedAt ?? 0;
-		if (Date.now() - resolvedAt < OUTAGE_REFRESH_MIN_INTERVAL_MS) return Promise.resolve(false);
-		// Boundary catch: even a stamp write failing (localStorage quota) must not
-		// leak a rejection into the watch ladder.
-		return refreshCoordinatorRelays(normalized, 'outage').catch(() => false);
-	} catch (error) {
-		console.debug('[coordinator] outage relay refresh failed', {
-			coordinatorKey,
-			detail: errorMessage(error)
-		});
 		return Promise.resolve(false);
 	}
 }

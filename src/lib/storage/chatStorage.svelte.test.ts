@@ -388,4 +388,55 @@ describe('IndexedDbChatStorage v9 id index, write-skip and stored facts', () => 
 			await storage.deleteGroup(id);
 		}
 	});
+
+	test('putGroup keeps metadata/stateFacts paired with retained stateBytes on stale writes', async () => {
+		const storage = await getChatStorage();
+		const id = `stalefacts-${crypto.randomUUID()}`;
+		const freshFacts = {
+			members: [{ leafIndex: 0, stablePubkey: 'aa'.repeat(32) }],
+			removed: false,
+			gid: 'gid-fresh',
+			epoch: '5'
+		};
+		const staleFacts = { ...freshFacts, gid: 'gid-stale', epoch: '3' };
+		const fresh = {
+			...makeGroup(id, [1, 2, 3]),
+			stateBytes: new Uint8Array([9, 9, 9]),
+			fetchCursor: 3,
+			metadata: { name: 'Fresh', description: 'new' },
+			stateFacts: freshFacts
+		};
+		await storage.putGroup(fresh);
+		try {
+			await storage.putGroup({
+				...fresh,
+				stateBytes: new Uint8Array([4, 4, 4]),
+				fetchCursor: 1,
+				metadata: { name: 'Stale', description: 'old' },
+				stateFacts: staleFacts
+			});
+			const retained = (await storage.getGroup(id))!;
+			expect(Array.from(retained.stateBytes)).toEqual([9, 9, 9]);
+			expect(retained.metadata).toEqual({ name: 'Fresh', description: 'new' });
+			expect(retained.stateFacts).toEqual(freshFacts);
+			expect(retained.fetchCursor).toBe(3);
+
+			// Explicit rebase writes state and facts together at the lower cursor.
+			await storage.putGroup({
+				...fresh,
+				stateBytes: new Uint8Array([4, 4, 4]),
+				fetchCursor: 1,
+				metadata: { name: 'Rebased', description: 're' },
+				stateFacts: staleFacts,
+				rebaseStateCursor: true
+			});
+			const rebased = (await storage.getGroup(id))!;
+			expect(Array.from(rebased.stateBytes)).toEqual([4, 4, 4]);
+			expect(rebased.metadata).toEqual({ name: 'Rebased', description: 're' });
+			expect(rebased.stateFacts).toEqual(staleFacts);
+			expect(rebased.fetchCursor).toBe(1);
+		} finally {
+			await storage.deleteGroup(id);
+		}
+	});
 });

@@ -1091,6 +1091,10 @@ class IndexedDbChatStorage implements ChatStorage {
 				const existingFetchCursor = existing?.fetchCursor ?? 0;
 				const rebaseStateCursor = group.rebaseStateCursor === true;
 				const isReactivatedGroup = group.status === 'active' && group.removedAtCursor === undefined;
+				// metadata/stateFacts must follow the exact same cursor gate as stateBytes:
+				// a stale put skipped by stateStore must never overwrite facts describing
+				// a newer retained MLS state.
+				const canAdvanceState = rebaseStateCursor || group.fetchCursor >= existingFetchCursor;
 				groupStore.put({
 					...cloneGroupRecord(group),
 					lastCursor: rebaseStateCursor
@@ -1104,9 +1108,11 @@ class IndexedDbChatStorage implements ChatStorage {
 						? undefined
 						: existing?.removedAtCursor !== undefined && group.removedAtCursor !== undefined
 							? Math.max(existing.removedAtCursor, group.removedAtCursor)
-							: (existing?.removedAtCursor ?? group.removedAtCursor)
+							: (existing?.removedAtCursor ?? group.removedAtCursor),
+					metadata: canAdvanceState ? group.metadata : existing?.metadata,
+					stateFacts: canAdvanceState ? group.stateFacts : existing?.stateFacts
 				});
-				if (rebaseStateCursor || group.fetchCursor >= existingFetchCursor) {
+				if (canAdvanceState) {
 					const existingBytes = getExistingState.result?.stateBytes;
 					if (
 						rebaseStateCursor ||

@@ -401,7 +401,7 @@ function getChatGroupMessageSummary(
 								...latestMessage,
 								content: overlay.edit.content,
 								tags: overlay.edit.tags,
-								mediaKeyBase64: overlay.edit.mediaKeyBase64
+								mediaKeyBase64: overlay.edit.mediaKeyBase64 ?? latestMessage.mediaKeyBase64
 							}
 						: latestMessage
 				)
