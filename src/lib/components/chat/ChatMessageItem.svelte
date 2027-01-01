@@ -19,6 +19,7 @@
 	import CustomEmoji from './CustomEmoji.svelte';
 	import EmojiPicker from './EmojiPicker.svelte';
 	import { emojiMapFromTags, type EmojiDisplay } from '$lib/chat/emoji';
+	import { findClientInfo } from '$lib/chat/clientTag';
 	import { useProfile } from '$lib/services/useProfile.svelte';
 	import { ensureProfileLoaded } from '$lib/queries/chatProfileQueries';
 	import * as Marker from '$lib/components/ui/marker/index.js';
@@ -174,6 +175,9 @@
 	const shouldMountInteractionControls = $derived(
 		!selectionMode &&
 			(interactionControlsActive || reactionMenuOpen || actionsMenuOpen || reactionEmojiPickerOpen)
+	);
+	const actionsMenuClientLabel = $derived(
+		actionsMenuOpen && !message.deleted ? (findClientInfo(message.tags)?.label ?? null) : null
 	);
 	const replySwipeDirection = $derived(isOwn ? -1 : 1);
 	const replySwipeProgress = $derived(Math.min(Math.abs(swipeOffset) / SWIPE_REPLY_THRESHOLD, 1));
@@ -835,6 +839,13 @@
 												<span>Message info</span>
 											</DropdownMenuItem>
 										</div>
+										<!-- Same placement as Staircase: above the action items so it
+										     is visible without scrolling a long menu. -->
+										{#if actionsMenuClientLabel}
+											<div class="truncate px-2.5 py-1 text-xs text-muted-foreground">
+												Sent with {actionsMenuClientLabel}
+											</div>
+										{/if}
 										{#if !message.deleted}
 											<DropdownMenuItem onSelect={handleCopyMessage} class="gap-2">
 												<Copy class="size-4" />

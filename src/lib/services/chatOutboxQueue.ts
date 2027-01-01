@@ -26,6 +26,8 @@ import {
 } from './chatOutbox.svelte';
 import { getChatGroupResumePromise } from './chatGroupWatchStatus.svelte';
 import { ChatKinds } from '$lib/chat/kinds';
+import { stampClientTag } from '$lib/chat/clientTag';
+import { currentClientTag } from '$lib/services/chatComposerSettings.svelte';
 import {
 	createEditMessageTags,
 	type ChatMessageReplyTarget,
@@ -63,7 +65,9 @@ export { OUTBOX_ID_PREFIX };
  * ingestion's event-id dedupe.
  *
  * Scope: text/reply/mention sends and edits. Media (upload-first), reactions,
- * deletes, and pins keep their direct fail-fast paths.
+ * deletes, and pins keep their direct fail-fast paths. The optional `client` tag
+ * is stamped into `tags` at enqueue time, so a queued message goes out as it was
+ * queued (matching Staircase's outbox convention).
  */
 
 const OUTBOX_ID_PREFIX = 'outbox:';
@@ -261,7 +265,7 @@ export function enqueueTextMessage(input: {
 		groupId: input.groupId,
 		ownerPubkey,
 		content: input.content,
-		tags: input.tags ?? [],
+		tags: stampClientTag(input.tags ?? [], currentClientTag()),
 		replyTo: input.replyTo,
 		kind: input.kind,
 		createdAt: Date.now(),
@@ -290,7 +294,7 @@ export function enqueueEditMessage(input: {
 		groupId: input.groupId,
 		ownerPubkey,
 		content: input.content,
-		tags: createEditMessageTags(input.target, input.tags),
+		tags: stampClientTag(createEditMessageTags(input.target, input.tags), currentClientTag()),
 		kind: ChatKinds.Edit,
 		createdAt: Date.now(),
 		state: 'queued',
@@ -378,6 +382,7 @@ async function attemptEntry(entry: StoredChatOutboxRecord): Promise<AttemptOutco
 			mediaKeyBase64: emojiMedia.mediaKeyBase64,
 			replyTo: entry.replyTo,
 			kind: entry.kind,
+			clientTagApplied: true,
 			// Frozen at enqueue: every retry re-seals against the group's CURRENT
 			// MLS state (epoch changes stay a no-op) but derives the SAME event id,
 			// so whichever attempt lands is confirmed by id everywhere — no more
