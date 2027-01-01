@@ -11,6 +11,8 @@
 		setCollapseLongMessages,
 		getRenderNostrEmbeds,
 		setRenderNostrEmbeds,
+		getSendClientTag,
+		setSendClientTag,
 		type EnterKeyMode
 	} from '$lib/services/chatComposerSettings.svelte';
 	import { Switch } from '$lib/components/ui/switch';
@@ -50,6 +52,8 @@
 	// Shows what 'auto' currently resolves to on this device so the default
 	// isn't a black box. Reads the reactive module state — updates live.
 	const deviceSends = $derived(enterKeySends());
+
+	const clientSemver = typeof __APP_SEMVER__ === 'string' ? __APP_SEMVER__ : '';
 
 	let callService = $state(getChatCallService());
 	let callServiceError = $state('');
@@ -156,6 +160,19 @@
 					</p>
 				</div>
 				<Switch checked={getRenderNostrEmbeds()} onCheckedChange={setRenderNostrEmbeds} />
+			</div>
+
+			<div class="flex items-center justify-between gap-4 rounded-2xl border border-border p-4">
+				<div class="min-w-0">
+					<p class="font-medium">Say which app sent my messages</p>
+					<p class="mt-0.5 text-sm text-muted-foreground">
+						Add a client tag ({clientSemver ? `cordn-web ${clientSemver}` : 'cordn-web'}) inside
+						messages you send from now on, so people in your chats can see which app and version
+						sent them. Only group members can read it inside the encrypted message — never
+						coordinators. Messages already sent or queued stay as they are.
+					</p>
+				</div>
+				<Switch checked={getSendClientTag()} onCheckedChange={setSendClientTag} />
 			</div>
 
 			<div class="space-y-2 rounded-2xl border border-border p-4">

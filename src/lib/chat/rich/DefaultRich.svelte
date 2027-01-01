@@ -19,6 +19,7 @@
 	import type { RichBodyProps } from '$lib/chat/registry';
 	import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
 	import { ChatKinds } from '$lib/chat/kinds';
+	import { findClientInfo } from '$lib/chat/clientTag';
 
 	let { groupId, eventId, onNavigate, onJumpToMessage }: RichBodyProps = $props();
 
@@ -78,6 +79,7 @@
 	const displayContent = $derived(subject ? displayText(subject) : '');
 	const isOwn = $derived(subject ? normalizePubKey(subject.sender) === activePubkey : false);
 	const hasMedia = $derived(subject ? Boolean(peekMessageMedia(subject.tags ?? [])) : false);
+	const clientLabel = $derived(subject ? findClientInfo(subject.tags)?.label : null);
 	const rawSubject = $derived.by(() =>
 		subject?.kind === ChatKinds.Call
 			? {
@@ -342,6 +344,12 @@
 								Delivery
 							</p>
 							<p>{isOwn ? 'Sent' : 'Received'}</p>
+						</div>
+						<div class="space-y-1">
+							<p class="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+								Client
+							</p>
+							<p>{clientLabel ?? 'Not stated'}</p>
 						</div>
 					</div>
 

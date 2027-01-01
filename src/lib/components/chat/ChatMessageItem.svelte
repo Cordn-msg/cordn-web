@@ -19,6 +19,7 @@
 	import CustomEmoji from './CustomEmoji.svelte';
 	import EmojiPicker from './EmojiPicker.svelte';
 	import { emojiMapFromTags, type EmojiDisplay } from '$lib/chat/emoji';
+	import { findClientInfo } from '$lib/chat/clientTag';
 	import { useProfile } from '$lib/services/useProfile.svelte';
 	import { ensureProfileLoaded } from '$lib/queries/chatProfileQueries';
 	import * as Marker from '$lib/components/ui/marker/index.js';
@@ -174,6 +175,11 @@
 	const shouldMountInteractionControls = $derived(
 		!selectionMode &&
 			(interactionControlsActive || reactionMenuOpen || actionsMenuOpen || reactionEmojiPickerOpen)
+	);
+	const actionsMenuClientLabel = $derived(
+		actionsMenuOpen && !message.deleted && !message.systemKind
+			? (findClientInfo(message.tags)?.label ?? null)
+			: null
 	);
 	const replySwipeDirection = $derived(isOwn ? -1 : 1);
 	const replySwipeProgress = $derived(Math.min(Math.abs(swipeOffset) / SWIPE_REPLY_THRESHOLD, 1));
@@ -906,6 +912,13 @@
 												<Trash2 class="size-4" />
 												<span>Cancel event</span>
 											</DropdownMenuItem>
+										{/if}
+										{#if actionsMenuClientLabel}
+											<div
+												class="mt-1 truncate border-t border-border/70 px-2.5 pt-2 pb-1 text-xs text-muted-foreground"
+											>
+												Sent with {actionsMenuClientLabel}
+											</div>
 										{/if}
 									</DropdownMenuContent>
 								</DropdownMenuRoot>

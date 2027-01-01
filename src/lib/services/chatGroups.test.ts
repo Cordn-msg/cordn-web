@@ -1638,6 +1638,63 @@ describe('wedged-send convergence heal (staleMark + empty catch-up fetch)', () =
 			unopenableCount: 2
 		});
 	});
+
+	test('sendChatGroupMessage stamps client tag inside sealed event unless opted out or pre-stamped', async () => {
+		const { chatGroupsStore, sendChatGroupMessage } = await import('./chatGroups.svelte');
+		const { setSendClientTag } = await import('./chatComposerSettings.svelte');
+		const chatGroupMessages = await import('./chatGroupMessages.svelte');
+		chatGroupsStore.groups = [seedHeldGroup()] as never;
+		await armSendMocks({ fetch: vi.fn().mockResolvedValue({ messages: [] }) });
+		// Pass the built event through so sealed results reflect the tags handed to MLS.
+		vi.mocked(chatGroupMessages.createUnsignedCordnMessageEvent).mockImplementation(
+			(params) =>
+				({
+					id: 'evt-1',
+					pubkey: params.pubkey,
+					content: params.content,
+					kind: params.kind ?? 9,
+					created_at: params.createdAt ?? 1,
+					tags: params.tags ?? []
+				}) as never
+		);
+		vi.mocked(chatGroupMessages.createApplicationMessageBase64).mockImplementation(
+			async (params: { event: unknown }) =>
+				({
+					opaqueMessageBase64: 'opaque',
+					event: params.event,
+					newState: {}
+				}) as never
+		);
+
+		try {
+			setSendClientTag(true);
+			const tagged = await sendChatGroupMessage({
+				groupId: 'held',
+				content: 'hi',
+				tags: [['client', 'other', '1']]
+			});
+			expect(tagged.tags.filter((t) => t[0] === 'client')).toEqual([
+				['client', 'cordn-web', expect.any(String)]
+			]);
+
+			setSendClientTag(false);
+			const untagged = await sendChatGroupMessage({ groupId: 'held', content: 'hi' });
+			expect(untagged.tags.some((t) => t[0] === 'client')).toBe(false);
+
+			// Outbox replay keeps what was stamped at enqueue even after opting out.
+			const queuedTags = [['client', 'cordn-web', '0.0.1-test']];
+			const replayed = await sendChatGroupMessage({
+				groupId: 'held',
+				content: 'hi',
+				tags: queuedTags,
+				kind: 9,
+				clientTagApplied: true
+			});
+			expect(replayed.tags).toEqual(queuedTags);
+		} finally {
+			setSendClientTag(true);
+		}
+	});
 });
 
 describe('store history proxying', () => {

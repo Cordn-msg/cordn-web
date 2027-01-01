@@ -86,6 +86,8 @@ import {
 import type { PollDraft } from '$lib/chat/polls';
 import { isCalendarSendKind } from '$lib/chat/calendar';
 import { ChatKinds } from '$lib/chat/kinds';
+import { stampClientTag } from '$lib/chat/clientTag';
+import { currentClientTag } from '$lib/services/chatComposerSettings.svelte';
 import {
 	createGroupPendingEpochStore,
 	dropPendingAddMemberForTarget,
@@ -3137,6 +3139,9 @@ export async function sendChatGroupMessage(input: {
 	voteTo?: { target: MessageTarget; optionIds: string[] };
 	/** Explicit kind for outbox replays of an already-resolved intent. */
 	kind?: number;
+	/** Outbox entries stamp their `client` tag at enqueue time so a queued message
+	 *  keeps the client version and preference it was queued with. */
+	clientTagApplied?: boolean;
 	/** Pre-derived media key (base64) for messages carrying an imeta tag.
 	 *  sendChatMediaMessage derives once at the encryption epoch and threads it
 	 *  through so the stashed key matches the ciphertext even if the group state
@@ -3185,7 +3190,9 @@ export async function sendChatGroupMessage(input: {
 		// shortcode as text: the outbox retries and re-seals under the new epoch.
 		// An attachment (imeta) is the message there, so its caption emoji still
 		// drop out — sendChatMediaMessage reports those.
-		let tags = outboundShape.tags;
+		let tags = input.clientTagApplied
+			? outboundShape.tags
+			: stampClientTag(outboundShape.tags, currentClientTag());
 		if (input.mediaKeyBase64 && tags.some((tag) => tag[0] === EMOJI_MEDIA_TAG)) {
 			const currentKey = bytesToBase64(await deriveMediaKey(state));
 			if (input.mediaKeyBase64 !== currentKey && !tags.some((tag) => tag[0] === 'imeta')) {

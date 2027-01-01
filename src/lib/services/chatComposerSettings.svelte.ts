@@ -1,4 +1,5 @@
 import { browser } from '$app/environment';
+import { cordnClientTag } from '$lib/chat/clientTag';
 
 /**
  * Enter-key behavior preference for the chat composer.
@@ -112,4 +113,23 @@ export function getRenderNostrEmbeds(): boolean {
 
 export function setRenderNostrEmbeds(value: boolean): void {
 	renderNostrEmbedsSetting.set(value);
+}
+
+/** Whether messages sent from this device carry the `client` tag naming cordn-web
+ *  and its version inside the encrypted MLS envelope (Staircase's "Say which app
+ *  sent my messages" convention). Default on; opt-out per device. */
+const sendClientTagSetting = persistedChatBool('cordn.sendClientTag');
+
+export function getSendClientTag(): boolean {
+	return sendClientTagSetting.get();
+}
+
+export function setSendClientTag(value: boolean): void {
+	sendClientTagSetting.set(value);
+}
+
+/** The `client` tag to stamp on a send now, or null while opted out. */
+export function currentClientTag(): string[] | null {
+	if (!getSendClientTag()) return null;
+	return cordnClientTag(typeof __APP_SEMVER__ === 'string' ? __APP_SEMVER__ : undefined);
 }

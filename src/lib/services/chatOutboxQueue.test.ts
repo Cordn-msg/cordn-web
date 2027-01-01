@@ -85,7 +85,8 @@ async function freshModules() {
 	return {
 		queue: await import('./chatOutboxQueue'),
 		storage: await import('$lib/storage/chatStorage'),
-		projection: await import('./chatOutbox.svelte')
+		projection: await import('./chatOutbox.svelte'),
+		settings: await import('./chatComposerSettings.svelte')
 	};
 }
 
@@ -637,5 +638,82 @@ describe('offline outbox queue', () => {
 		queue.discardOutboxEntry(again.id);
 		expect(projection.getPendingEdits('g1')).toHaveLength(0);
 		expect(await listEntries(storage)).toHaveLength(0);
+	});
+});
+
+describe('outbox client tag (stamped at enqueue, sent as queued)', () => {
+	test('default on stamps one client tag per queued item and passes clientTagApplied to send', async () => {
+		const { queue, settings } = await freshModules();
+		settings.setSendClientTag(true);
+
+		queue.enqueueTextMessage({
+			groupId: 'g1',
+			content: 'tagged',
+			replyTo: { id: 'p1', pubkey: 'cc'.repeat(32), kind: 9, content: 'parent', tags: [] }
+		});
+		queue.enqueueEditMessage({
+			groupId: 'g1',
+			target: { id: 'evt-target', pubkey: mocks.pubkey, kind: 9 },
+			content: 'edited',
+			tags: []
+		});
+		// Persisted intent already carries the client tag before any attempt.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(settings.getSendClientTag()).toBe(true);
+		await settleDrain(queue);
+
+		const calls = mocks.sendMock.mock.calls.map(
+			(call) => call[0] as { kind?: number; tags: string[][]; clientTagApplied?: boolean }
+		);
+		expect(calls.length).toBeGreaterThanOrEqual(2);
+		for (const sent of calls) {
+			expect(sent.clientTagApplied).toBe(true);
+			expect(sent.tags.filter((t) => t[0] === 'client')).toHaveLength(1);
+			expect(sent.tags.find((t) => t[0] === 'client')).toEqual([
+				'client',
+				'cordn-web',
+				expect.any(String)
+			]);
+		}
+	});
+
+	test('opt-out sends untagged intents; toggling the switch after enqueue does not retag queued entries', async () => {
+		const { queue, storage, settings } = await freshModules();
+
+		// Off when queued → stays untagged even if switched back on before drain.
+		settings.setSendClientTag(false);
+		queue.enqueueTextMessage({ groupId: 'g1', content: 'off-queued' });
+		await settleDrain(queue);
+		let sent = mocks.sendMock.mock.calls.map((c) => (c[0] as { tags: string[][] }).tags);
+		expect(sent).toHaveLength(1);
+		expect(sent[0]?.some((t) => t[0] === 'client')).toBe(false);
+
+		// Enqueue offline-style (rejected attempt) while ON, then turn OFF before retry.
+		mocks.sendMock.mockRejectedValue(new TypeError('fetch failed'));
+		settings.setSendClientTag(true);
+		queue.enqueueTextMessage({ groupId: 'g1', content: 'on-queued' });
+		await settleDrain(queue);
+
+		const entries = await listEntries(storage);
+		expect(entries).toHaveLength(1);
+		expect(entries[0]?.tags.find((t) => t[0] === 'client')).toEqual([
+			'client',
+			'cordn-web',
+			expect.any(String)
+		]);
+
+		settings.setSendClientTag(false);
+		mocks.sendMock.mockImplementation(
+			async (input: { onSealed?: (id: string) => Promise<void> }) => {
+				if (input.onSealed) await input.onSealed('evt-after-toggle');
+				return { cursor: 2, at: Date.now() };
+			}
+		);
+		mocks.sendMock.mockClear();
+		await queue.retryOutboxEntry(`outbox:${entries[0]!.seq}`);
+		await settleDrain(queue);
+
+		sent = mocks.sendMock.mock.calls.map((c) => (c[0] as { tags: string[][] }).tags);
+		expect(sent.some((tags) => tags.some((t) => t[0] === 'client'))).toBe(true);
 	});
 });
