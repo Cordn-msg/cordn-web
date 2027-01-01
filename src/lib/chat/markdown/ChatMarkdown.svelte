@@ -60,7 +60,7 @@
 				</ul>
 			{/if}
 		{:else if block.type === 'code'}
-			{@const wrapped = wrappedCodeBlocks[index] === true}
+			{@const wrapped = wrappedCodeBlocks[index] !== false}
 			<div
 				class={cn(
 					'max-w-full min-w-0 overflow-hidden rounded-lg',

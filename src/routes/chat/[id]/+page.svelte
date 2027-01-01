@@ -15,7 +15,11 @@
 		upsertChatCoordinator
 	} from '$lib/services/chatCoordinators.svelte';
 	import { getChatGroup } from '$lib/services/chatGroups.svelte';
-	import { ensureLastResortPublished } from '$lib/services/chatKeyPackages.svelte';
+	import {
+		ensureLastResortPublished,
+		KeyPackageProofDeclinedError
+	} from '$lib/services/chatKeyPackages.svelte';
+	import { healCoordinatorRelaysForJoin } from '$lib/services/coordinatorRelayRefresh';
 	import { promptForeignLastResort } from '$lib/services/lastResortConflict.svelte';
 	import {
 		hasJoinRequestBeenSent,
@@ -110,7 +114,10 @@
 			return [
 				...new Set(
 					relatedWelcomes
-						.flatMap((w) => w.preview?.memberPubkeys ?? [])
+						.flatMap((w) => [
+							...(w.preview?.memberPubkeys ?? []),
+							...(w.preview?.adminPubkeys ?? [])
+						])
 						.map((pk) => normalizePubKey(pk))
 						.filter((pk) => pk && pk !== activePubkey)
 				)
@@ -126,6 +133,11 @@
 		refreshingWelcomes = true;
 		try {
 			await refreshCoordinatorWelcomeNotificationsAction(coordinatorKey);
+		} catch {
+			// Coordinator may have moved relay sets since the link was opened.
+			if (await healCoordinatorRelaysForJoin(coordinatorKey)) {
+				await refreshCoordinatorWelcomeNotificationsAction(coordinatorKey).catch(() => {});
+			}
 		} finally {
 			refreshingWelcomes = false;
 		}
@@ -168,6 +180,7 @@
 		const targetGid = groupId;
 		const targetCoordinator = coordinatorKey;
 		const targetMetadata = shareMetadata;
+		const requesterPubkey = normalizePubKey($activeAccount.pubkey);
 
 		requesting = true;
 		requestError = '';
@@ -180,7 +193,7 @@
 			return;
 		}
 
-		try {
+		const attemptJoin = async () => {
 			// Ensure a last-resort is published to this coordinator, reusing existing
 			// material instead of minting (and evicting) a new one. If another device
 			// already published one we don't hold, surface that as a multi-device
@@ -204,6 +217,33 @@
 			// Check right away as well as on the poll: an admin can answer in seconds.
 			if (targetGid === locator.gid) {
 				void refreshCoordinatorWelcomeNotificationsAction(targetCoordinator).catch(() => {});
+			}
+		};
+
+		try {
+			try {
+				await attemptJoin();
+			} catch (error) {
+				// Never re-prompt a declined proof or retry after leaving the group / account.
+				if (
+					error instanceof KeyPackageProofDeclinedError ||
+					(error as { name?: string } | null)?.name === 'AbortError'
+				) {
+					throw error;
+				}
+				// The link's stored relay set can be stale because the coordinator moved
+				// hosts. Retry once ONLY after adopting a verified new announced set (never
+				// replay an ambiguous failed StoreJoinRequest on an unchanged relay set).
+				const healed = await healCoordinatorRelaysForJoin(targetCoordinator);
+				if (
+					!healed ||
+					targetGid !== locator.gid ||
+					!$activeAccount ||
+					normalizePubKey($activeAccount.pubkey) !== requesterPubkey
+				) {
+					throw error;
+				}
+				await attemptJoin();
 			}
 		} catch (error) {
 			if (targetGid === locator.gid) {

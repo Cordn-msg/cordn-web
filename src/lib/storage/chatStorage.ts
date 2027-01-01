@@ -7,6 +7,8 @@ import type {
 import { traceChat } from '$lib/services/chatTrace';
 import type { PendingEpochOperation } from '$lib/services/chatGroupProtocol';
 import type { ChatMessageReplyTarget } from '$lib/chat/references';
+import type { GroupMetadataInput } from '$lib/services/chatGroupLifecycle.svelte';
+import type { GroupStateFacts } from '$lib/services/chatAdminPolicy';
 
 export type ChatStorageBackend = 'indexeddb' | 'memory';
 
@@ -91,6 +93,12 @@ export interface StoredChatGroupRecord {
 	 *  finalization no longer strands a Welcome; the in-memory Map in
 	 *  chatGroups.svelte.ts is rehydrated/cleared per owner in loadGroups(). */
 	pendingEpochOperations?: PendingEpochOperation[];
+	/** State-derived list metadata and facts, stored on the group record so list
+	 *  load/watchable-set derivation needs no MLS state decode. Written in the
+	 *  same putGroup transaction as stateBytes; stateFacts presence marks them
+	 *  as derived from that exact stateBytes. */
+	metadata?: GroupMetadataInput;
+	stateFacts?: GroupStateFacts;
 }
 
 export interface StoredChatGroupStateRecord {
@@ -248,6 +256,9 @@ export interface ChatStorage {
 	 *  on-demand read behind kind-specific views (the group calendar) whose
 	 *  content is older than the reactive window; never a live scan. */
 	getGroupMessagesByKinds(groupId: string, kinds: readonly number[]): Promise<StoredChatMessage[]>;
+	/** Point lookup by event id via the `groupIdId` index, ascending by cursor,
+	 *  deduped — inline quote / permalink lookups without scanning history. */
+	getGroupMessagesByIds(groupId: string, ids: readonly string[]): Promise<StoredChatMessage[]>;
 	/** Which of these cursors already have durable message rows — windowed
 	 *  ingest dedupe (docs/long-history.md decision 7). */
 	getPersistedMessageCursors(groupId: string, cursors: number[]): Promise<Set<number>>;
@@ -276,7 +287,7 @@ export interface ChatStorage {
 }
 
 const DATABASE_NAME = 'cordn-web';
-const DATABASE_VERSION = 8;
+const DATABASE_VERSION = 9;
 const GROUP_STORE = 'groups';
 const GROUP_STATE_STORE = 'groupStates';
 const MESSAGE_STORE = 'messages';
@@ -332,6 +343,33 @@ function cloneSnapshot(snapshot: StoredChatGroupStateSnapshot): StoredChatGroupS
 		...snapshot,
 		stateBytes: cloneBytes(snapshot.stateBytes)
 	};
+}
+
+function sameStateBytes(a: Uint8Array, b: Uint8Array): boolean {
+	if (a.length !== b.length) return false;
+	for (let index = 0; index < a.length; index += 1) {
+		if (a[index] !== b[index]) return false;
+	}
+	return true;
+}
+
+/** Snapshots are immutable per descriptor tuple; equal descriptors mean equal bytes. */
+function sameSnapshotDescriptors(
+	a: StoredChatGroupStateSnapshot[] | undefined,
+	b: StoredChatGroupStateSnapshot[]
+): boolean {
+	if (!a || a.length !== b.length) return false;
+	return a.every((left, index) => {
+		const right = b[index];
+		return (
+			left.status === right.status &&
+			left.epoch === right.epoch &&
+			left.cursor === right.cursor &&
+			left.createdAt === right.createdAt &&
+			left.triggerCursor === right.triggerCursor &&
+			left.triggerMessageId === right.triggerMessageId
+		);
+	});
 }
 
 function cloneGroup(group: StoredChatGroupData): StoredChatGroupData {
@@ -483,6 +521,19 @@ class MemoryChatStorage implements ChatStorage {
 		const wanted = new Set(kinds);
 		return group.messages
 			.filter((message) => wanted.has(message.kind))
+			.sort((a, b) => a.cursor - b.cursor)
+			.map(cloneMessage);
+	}
+
+	async getGroupMessagesByIds(
+		groupId: string,
+		ids: readonly string[]
+	): Promise<StoredChatMessage[]> {
+		const group = this.groups.get(groupId);
+		if (!group || ids.length === 0) return [];
+		const wanted = new Set(ids);
+		return group.messages
+			.filter((message) => wanted.has(message.id))
 			.sort((a, b) => a.cursor - b.cursor)
 			.map(cloneMessage);
 	}
@@ -664,13 +715,17 @@ class IndexedDbChatStorage implements ChatStorage {
 				if (!db.objectStoreNames.contains(MESSAGE_STORE)) {
 					const store = db.createObjectStore(MESSAGE_STORE, { keyPath: ['groupId', 'cursor'] });
 					store.createIndex('groupId', 'groupId', { unique: false });
-					store.createIndex('groupIdKind', ['groupId', 'kind'], { unique: false });
-				} else if (request.transaction) {
+				}
+				if (request.transaction) {
+					const store = request.transaction.objectStore(MESSAGE_STORE);
 					// v8: kind-scoped reads (the group calendar) without walking a
 					// group's whole history. Creating the index backfills existing rows.
-					const store = request.transaction.objectStore(MESSAGE_STORE);
 					if (!store.indexNames.contains('groupIdKind')) {
 						store.createIndex('groupIdKind', ['groupId', 'kind'], { unique: false });
+					}
+					// v9: point lookups of quote parents / permalinks by event id.
+					if (!store.indexNames.contains('groupIdId')) {
+						store.createIndex('groupIdId', ['groupId', 'id'], { unique: false });
 					}
 				}
 				if (!db.objectStoreNames.contains(SYNC_ISSUE_STORE)) {
@@ -896,6 +951,41 @@ class IndexedDbChatStorage implements ChatStorage {
 		return rows.sort((a, b) => a.cursor - b.cursor);
 	}
 
+	async getGroupMessagesByIds(
+		groupId: string,
+		ids: readonly string[]
+	): Promise<StoredChatMessage[]> {
+		if (ids.length === 0) return [];
+		traceChat('idb getGroupMessagesByIds', { groupId, requested: ids.length });
+		const db = this.requireDatabase();
+		return new Promise<StoredChatMessage[]>((resolve, reject) => {
+			const transaction = db.transaction([MESSAGE_STORE], 'readonly');
+			const index = transaction.objectStore(MESSAGE_STORE).index('groupIdId');
+			const found = new Map<string, StoredChatMessageRecord>();
+			transaction.onerror = () =>
+				reject(transaction.error ?? new Error('IndexedDB transaction failed'));
+			// oncomplete fires after every request's onsuccess has run.
+			transaction.oncomplete = () => {
+				const rows = [...found.values()]
+					.sort((a, b) => a.cursor - b.cursor)
+					.map(({ groupId: storedGroupId, ...message }) => {
+						void storedGroupId;
+						return cloneMessage(message);
+					});
+				resolve(rows);
+			};
+			for (const id of new Set(ids)) {
+				const request = index.getAll(IDBKeyRange.only([groupId, id]));
+				request.onerror = () => reject(request.error ?? new Error('IndexedDB request failed'));
+				request.onsuccess = () => {
+					for (const record of request.result as StoredChatMessageRecord[]) {
+						found.set(record.id, record);
+					}
+				};
+			}
+		});
+	}
+
 	async listMessageLedgerRows(groupId: string): Promise<StoredMessageLedgerRow[]> {
 		const rows = await this.runTransaction<StoredMessageLedgerRow[]>(
 			MESSAGE_LEDGER_STORE,
@@ -990,13 +1080,21 @@ class IndexedDbChatStorage implements ChatStorage {
 			const getExistingGroup = groupStore.get(group.id) as IDBRequest<
 				StoredChatGroupRecord | undefined
 			>;
-			getExistingGroup.onerror = () =>
-				reject(getExistingGroup.error ?? new Error('IndexedDB request failed'));
-			getExistingGroup.onsuccess = () => {
+			const getExistingState = stateStore.get(group.id) as IDBRequest<
+				StoredChatGroupStateRecord | undefined
+			>;
+			const getExistingSnapshots = snapshotStore.get(group.id) as IDBRequest<
+				StoredChatGroupSnapshotRecord | undefined
+			>;
+			const writeGroup = () => {
 				const existing = getExistingGroup.result;
 				const existingFetchCursor = existing?.fetchCursor ?? 0;
 				const rebaseStateCursor = group.rebaseStateCursor === true;
 				const isReactivatedGroup = group.status === 'active' && group.removedAtCursor === undefined;
+				// metadata/stateFacts must follow the exact same cursor gate as stateBytes:
+				// a stale put skipped by stateStore must never overwrite facts describing
+				// a newer retained MLS state.
+				const canAdvanceState = rebaseStateCursor || group.fetchCursor >= existingFetchCursor;
 				groupStore.put({
 					...cloneGroupRecord(group),
 					lastCursor: rebaseStateCursor
@@ -1010,17 +1108,28 @@ class IndexedDbChatStorage implements ChatStorage {
 						? undefined
 						: existing?.removedAtCursor !== undefined && group.removedAtCursor !== undefined
 							? Math.max(existing.removedAtCursor, group.removedAtCursor)
-							: (existing?.removedAtCursor ?? group.removedAtCursor)
+							: (existing?.removedAtCursor ?? group.removedAtCursor),
+					metadata: canAdvanceState ? group.metadata : existing?.metadata,
+					stateFacts: canAdvanceState ? group.stateFacts : existing?.stateFacts
 				});
-				if (rebaseStateCursor || group.fetchCursor >= existingFetchCursor) {
-					stateStore.put({ groupId: group.id, stateBytes: cloneBytes(group.stateBytes) });
+				if (canAdvanceState) {
+					const existingBytes = getExistingState.result?.stateBytes;
+					if (
+						rebaseStateCursor ||
+						!existingBytes ||
+						!sameStateBytes(existingBytes, group.stateBytes)
+					) {
+						stateStore.put({ groupId: group.id, stateBytes: cloneBytes(group.stateBytes) });
+					}
 				}
 				if (group.snapshots && group.snapshots.length > 0) {
-					snapshotStore.put({
-						groupId: group.id,
-						snapshots: group.snapshots.map(cloneSnapshot)
-					});
-				} else {
+					if (!sameSnapshotDescriptors(getExistingSnapshots.result?.snapshots, group.snapshots)) {
+						snapshotStore.put({
+							groupId: group.id,
+							snapshots: group.snapshots.map(cloneSnapshot)
+						});
+					}
+				} else if (getExistingSnapshots.result) {
 					snapshotStore.delete(group.id);
 				}
 				// Reconcile against the messages actually in storage: write only cursors
@@ -1056,6 +1165,14 @@ class IndexedDbChatStorage implements ChatStorage {
 					}
 				}
 			};
+			let readsLeft = 3;
+			const onRead = () => {
+				if (--readsLeft === 0) writeGroup();
+			};
+			for (const read of [getExistingGroup, getExistingState, getExistingSnapshots]) {
+				read.onerror = () => reject(read.error ?? new Error('IndexedDB request failed'));
+				read.onsuccess = onRead;
+			}
 			// Keyed by [groupId, cursor, detail]: plain put never removes rows whose
 			// detail changed or that were cleared in memory — they resurrect on the
 			// next load. Mirror exactly by deleting stale keys in this transaction.

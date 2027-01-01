@@ -4,13 +4,18 @@ import type { StoredChatMessage } from '$lib/services/chatGroupMessages.svelte';
 import type { StoredChatGroup } from './chatGroups.svelte';
 
 const getGroupMessagesPage = vi.fn();
+const getGroupMessagesByIds = vi.fn();
 
 vi.mock('$app/environment', () => ({ browser: false }));
 
 // Only what these cases touch: the group page read this module performs, plus
 // the key-package list the module loads alongside it at startup.
 vi.mock('$lib/storage/chatStorage', () => ({
-	getChatStorage: async () => ({ getGroupMessagesPage, listKeyPackages: async () => [] })
+	getChatStorage: async () => ({
+		getGroupMessagesPage,
+		getGroupMessagesByIds,
+		listKeyPackages: async () => []
+	})
 }));
 
 // Warm the heavy module graph at file scope: vi.mock is hoisted above this, so
@@ -89,29 +94,93 @@ describe('ensureChatGroupWindow', () => {
 });
 
 describe('loadChatGroupMessagesById', () => {
-	it('pulls a message the window lacks into it, once', async () => {
-		const { chatGroupsStore, loadChatGroupMessagesById } = await seed('g5', [1, 2], [1, 2, 3]);
+	it('resolves below-window ids into the side map via getGroupMessagesByIds, never merging into the window', async () => {
+		const {
+			chatGroupsStore,
+			loadChatGroupMessagesById,
+			getChatGroupDurableMessage,
+			getChatGroupDurableMessages
+		} = await import('./chatGroups.svelte');
+		await seed('side-g1', [5, 6], [5, 6]);
+		getGroupMessagesByIds.mockResolvedValueOnce(rows([3]));
 
-		await loadChatGroupMessagesById('g5', ['ev-3']);
+		const groupsRef = chatGroupsStore.groups;
+		const groupRef = chatGroupsStore.groups[0];
+		const messagesRef = groupRef.messages;
+		const pageReadsBefore = getGroupMessagesPage.mock.calls.length;
+		const idReadsBefore = getGroupMessagesByIds.mock.calls.length;
 
-		expect(chatGroupsStore.groups[0].messages.map((message) => message.cursor)).toEqual([1, 2, 3]);
+		await loadChatGroupMessagesById('side-g1', ['ev-3']);
 
-		// The id is remembered: asking again (a quote still unresolved on screen)
-		// must not scan storage again.
-		const reads = getGroupMessagesPage.mock.calls.length;
-		await loadChatGroupMessagesById('g5', ['ev-3']);
-		expect(getGroupMessagesPage.mock.calls.length).toBe(reads);
+		expect(getGroupMessagesByIds.mock.calls.length).toBe(idReadsBefore + 1);
+		expect(getGroupMessagesByIds).toHaveBeenLastCalledWith('side-g1', ['ev-3']);
+		expect(getGroupMessagesPage.mock.calls.length).toBe(pageReadsBefore);
+		// Window, group object, and store array references all unchanged:
+		// summary cache and virtualizer layout are not invalidated by quote lookups.
+		expect(chatGroupsStore.groups).toBe(groupsRef);
+		expect(chatGroupsStore.groups[0]).toBe(groupRef);
+		expect(chatGroupsStore.groups[0].messages).toBe(messagesRef);
+		expect(chatGroupsStore.groups[0].messages.map((m) => m.cursor)).toEqual([5, 6]);
+		expect(getChatGroupDurableMessage('side-g1', 'ev-3')?.id).toBe('ev-3');
+		expect(getChatGroupDurableMessages('side-g1').map((m) => m.id)).toEqual(['ev-3']);
+
+		// Remembered: a second ask for the same id never hits storage again.
+		await loadChatGroupMessagesById('side-g1', ['ev-3']);
+		expect(getGroupMessagesByIds.mock.calls.length).toBe(idReadsBefore + 1);
 	});
 
-	it('leaves the window untouched for an id storage does not have, and does not rescan', async () => {
-		const { chatGroupsStore, loadChatGroupMessagesById } = await seed('g6', [1, 2], [1, 2]);
-		const groups = chatGroupsStore.groups;
+	it('leaves side map and window untouched for unknown ids and does not rescan them', async () => {
+		const { chatGroupsStore, loadChatGroupMessagesById, getChatGroupDurableMessage } =
+			await import('./chatGroups.svelte');
+		await seed('side-g2', [1, 2], [1, 2]);
+		getGroupMessagesByIds.mockResolvedValueOnce([]);
 
-		await loadChatGroupMessagesById('g6', ['ev-404']);
+		const groupsRef = chatGroupsStore.groups;
+		await loadChatGroupMessagesById('side-g2', ['ev-404']);
+		expect(chatGroupsStore.groups).toBe(groupsRef);
+		expect(getChatGroupDurableMessage('side-g2', 'ev-404')).toBeUndefined();
 
-		expect(chatGroupsStore.groups).toBe(groups);
-		const reads = getGroupMessagesPage.mock.calls.length;
-		await loadChatGroupMessagesById('g6', ['ev-404']);
-		expect(getGroupMessagesPage.mock.calls.length).toBe(reads);
+		const idReads = getGroupMessagesByIds.mock.calls.length;
+		await loadChatGroupMessagesById('side-g2', ['ev-404']);
+		expect(getGroupMessagesByIds.mock.calls.length).toBe(idReads);
+	});
+
+	it('retries an id whose storage read threw (only confirmed results are remembered)', async () => {
+		const { loadChatGroupMessagesById, getChatGroupDurableMessage } =
+			await import('./chatGroups.svelte');
+		await seed('side-g3', [5], [5]);
+		getGroupMessagesByIds
+			.mockRejectedValueOnce(new Error('idb busy'))
+			.mockResolvedValueOnce(rows([1]));
+
+		await expect(loadChatGroupMessagesById('side-g3', ['ev-1'])).rejects.toThrow('idb busy');
+		expect(getChatGroupDurableMessage('side-g3', 'ev-1')).toBeUndefined();
+
+		await loadChatGroupMessagesById('side-g3', ['ev-1']);
+		expect(getChatGroupDurableMessage('side-g3', 'ev-1')?.id).toBe('ev-1');
+	});
+
+	it('concurrent callers never issue duplicate lookups for an already-asked id', async () => {
+		const { loadChatGroupMessagesById, getChatGroupDurableMessages } =
+			await import('./chatGroups.svelte');
+		await seed('side-g4', [5], [5]);
+		getGroupMessagesByIds.mockImplementation(async (_groupId: string, ids: string[]) =>
+			rows([1, 2]).filter((row) => ids.includes(row.id))
+		);
+
+		await Promise.all([
+			loadChatGroupMessagesById('side-g4', ['ev-1']),
+			loadChatGroupMessagesById('side-g4', ['ev-1', 'ev-2'])
+		]);
+
+		const requested = getGroupMessagesByIds.mock.calls
+			.filter((call) => call[0] === 'side-g4')
+			.flatMap((call) => call[1] as string[]);
+		expect(requested.filter((id) => id === 'ev-1')).toHaveLength(1);
+		expect(
+			getChatGroupDurableMessages('side-g4')
+				.map((m) => m.id)
+				.sort()
+		).toEqual(['ev-1', 'ev-2']);
 	});
 });

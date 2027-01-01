@@ -62,6 +62,25 @@ export function listGroupMembers(
 	return members;
 }
 
+export interface GroupStateFacts {
+	members: Array<{ leafIndex: number; stablePubkey: string }>;
+	removed: boolean;
+	gid: string;
+	epoch: string;
+}
+
+const groupIdTextDecoder = new TextDecoder();
+
+/** Tiny list/boot facts derived from an already-decoded MLS state. */
+export function deriveGroupStateFacts(state: ClientState): GroupStateFacts {
+	return {
+		members: listGroupMembers(state),
+		removed: state.groupActiveState?.kind === 'removedFromGroup',
+		gid: groupIdTextDecoder.decode(state.groupContext.groupId),
+		epoch: state.groupContext.epoch.toString()
+	};
+}
+
 export function getGroupAdminPubkeys(metadata?: CordnGroupMetadata): string[] {
 	return (metadata?.adminPubkeys ?? [])
 		.map(safeNormalizePubKey)

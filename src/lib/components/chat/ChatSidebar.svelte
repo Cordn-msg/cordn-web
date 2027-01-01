@@ -20,7 +20,7 @@
 		getChatGroupSummary,
 		markAllChatGroupsRead
 	} from '$lib/services/chatGroupPresence.svelte';
-	import { listChatGroupMembers, listChatGroups } from '$lib/services/chatGroups.svelte';
+	import { listChatGroupMemberPubkeys, listChatGroups } from '$lib/services/chatGroups.svelte';
 	import {
 		listPendingJoinRequests,
 		removeSentJoinRequest
@@ -87,9 +87,7 @@
 			return [
 				...new Set(
 					chats.flatMap((chat) =>
-						listChatGroupMembers(chat.id)
-							.map((member) => normalizePubKey(member.stablePubkey))
-							.filter((pubkey): pubkey is string => Boolean(pubkey) && pubkey !== activePubkey)
+						listChatGroupMemberPubkeys(chat.id).filter((pubkey) => pubkey !== activePubkey)
 					)
 				)
 			];

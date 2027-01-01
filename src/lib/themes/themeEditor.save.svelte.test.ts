@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
 import EditorHost from './editorHost.svelte';
 import { initAppearance, appearance, getThemeById } from './appearance.svelte';
@@ -12,7 +12,11 @@ describe('ThemeEditor save flow', () => {
 	it('saving applies and persists the fork; cancel restores the active theme', async () => {
 		localStorage.clear();
 		document.getElementById('cordn-theme')?.remove();
+		// Storage tests share this origin and leave the cordn-web IndexedDB behind,
+		// which initAppearance's one-time migration treats as a pre-theming install.
+		vi.stubGlobal('indexedDB', { databases: async () => [] });
 		await initAppearance();
+		vi.unstubAllGlobals();
 		expect(appearance.activeThemeId).toBe('soft');
 
 		const target = document.createElement('div');

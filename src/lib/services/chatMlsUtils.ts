@@ -344,12 +344,7 @@ function decodeCordnGroupMetadata(bytes: Uint8Array): CordnGroupMetadata {
 	offset = afterAdminPubkeys;
 	const [iconBytes, afterIcon] = decodeField(bytes, offset);
 	offset = afterIcon;
-	const [imageUrlBytes, afterImageUrl] = decodeField(bytes, offset);
-	offset = afterImageUrl;
-
-	if (offset !== bytes.length) {
-		throw new Error('Invalid Cordn metadata: trailing bytes detected');
-	}
+	const [imageUrlBytes] = decodeField(bytes, offset);
 
 	const name = decoder.decode(nameBytes).trim();
 	const description = decoder.decode(descriptionBytes).trim();
@@ -366,13 +361,59 @@ function decodeCordnGroupMetadata(bytes: Uint8Array): CordnGroupMetadata {
 	};
 }
 
+function extractGroupMetadataTail(bytes: Uint8Array | undefined): Uint8Array | undefined {
+	if (!bytes || bytes.length <= 2) return undefined;
+	try {
+		decodeUint16(bytes, 0);
+		let offset = 2;
+		for (let index = 0; index < 5; index += 1) {
+			offset = decodeField(bytes, offset)[1];
+		}
+		if (offset >= bytes.length) return undefined;
+		// Spec/01 allows unknown trailing fields; only round-trip a tail that starts
+		// with a complete uint16-length-prefixed field (e.g. empty routing slot or
+		// coordinator_routing), matching Staircase's trailingFields rule.
+		const firstFieldLength = decodeUint16(bytes, offset);
+		if (offset + 2 + firstFieldLength > bytes.length) return undefined;
+		return bytes.slice(offset);
+	} catch {
+		return undefined;
+	}
+}
+
 export function makeCordnGroupMetadataExtension(
-	metadata: CordnGroupMetadata
+	metadata: CordnGroupMetadata,
+	trailing?: Uint8Array
 ): GroupContextExtension {
+	const encoded = encodeCordnGroupMetadata(metadata);
+	const extensionData =
+		trailing && trailing.length > 0
+			? (() => {
+					const combined = new Uint8Array(encoded.length + trailing.length);
+					combined.set(encoded, 0);
+					combined.set(trailing, encoded.length);
+					return combined;
+				})()
+			: encoded;
 	return makeCustomExtension({
 		extensionType: CORDN_GROUP_METADATA_EXTENSION_TYPE,
-		extensionData: encodeCordnGroupMetadata(metadata)
+		extensionData
 	});
+}
+
+function cordnMetadataExtensionList(
+	state: ClientState,
+	metadata: CordnGroupMetadata
+): GroupContextExtension[] {
+	const existing = state.groupContext.extensions.find(
+		(extension) => extension.extensionType === CORDN_GROUP_METADATA_EXTENSION_TYPE
+	) as CustomExtension | undefined;
+	return [
+		...state.groupContext.extensions.filter(
+			(extension) => extension.extensionType !== CORDN_GROUP_METADATA_EXTENSION_TYPE
+		),
+		makeCordnGroupMetadataExtension(metadata, extractGroupMetadataTail(existing?.extensionData))
+	];
 }
 
 export function getCordnGroupMetadataFromExtensions(
@@ -634,24 +675,37 @@ export class SelfRemovalNotSupportedError extends Error {
 export async function removeMemberFromGroup(params: {
 	state: ClientState;
 	removedLeafIndex: number;
+	/** Updated Cordn metadata committed atomically in the same Commit (e.g. dropping a removed admin). */
+	nextMetadata?: CordnGroupMetadata;
 	leafNodePatch?: LeafNodeProofPatch;
 }): Promise<{
 	newState: ClientState;
 	commitMessageBase64: string;
 }> {
 	const cipherSuite = await getCordnCipherSuite();
+	const extraProposals = [
+		...(params.nextMetadata
+			? [
+					{
+						proposalType: defaultProposalTypes.group_context_extensions,
+						groupContextExtensions: {
+							extensions: cordnMetadataExtensionList(params.state, params.nextMetadata)
+						}
+					}
+				]
+			: []),
+		{
+			proposalType: defaultProposalTypes.remove,
+			remove: {
+				removed: params.removedLeafIndex
+			}
+		}
+	];
 	const result = await createCommit({
 		context: { cipherSuite, authService: unsafeTestingAuthenticationService },
 		state: params.state,
 		ratchetTreeExtension: true,
-		extraProposals: [
-			{
-				proposalType: defaultProposalTypes.remove,
-				remove: {
-					removed: params.removedLeafIndex
-				}
-			}
-		],
+		extraProposals,
 		leafNodePatch: params.leafNodePatch
 	});
 
@@ -705,12 +759,7 @@ export async function updateGroupMetadataExtension(params: {
 	commitMessageBase64: string;
 }> {
 	const cipherSuite = await getCordnCipherSuite();
-	const extensions = [
-		...params.state.groupContext.extensions.filter(
-			(extension) => extension.extensionType !== CORDN_GROUP_METADATA_EXTENSION_TYPE
-		),
-		makeCordnGroupMetadataExtension(params.metadata)
-	];
+	const extensions = cordnMetadataExtensionList(params.state, params.metadata);
 	const result = await createCommit({
 		context: { cipherSuite, authService: unsafeTestingAuthenticationService },
 		state: params.state,

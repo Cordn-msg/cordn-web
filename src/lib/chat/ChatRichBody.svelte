@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { richBodies, defaultRichBody, type RichBodyProps } from '$lib/chat/registry';
 	import {
+		getChatGroupDurableMessage,
 		listChatGroupMessages,
 		loadChatGroupMessagesById
 	} from '$lib/services/chatGroups.svelte';
@@ -9,7 +10,8 @@
 	let { groupId, eventId, onNavigate, onJumpToMessage }: RichBodyProps = $props();
 
 	const subject = $derived(
-		listChatGroupMessages(groupId).find((message) => message.id === eventId)
+		listChatGroupMessages(groupId).find((message) => message.id === eventId) ??
+			getChatGroupDurableMessage(groupId, eventId)
 	);
 	// Addressable calendar events resolve through the projection, not the
 	// windowed store: a permalink to an event older than the loaded window (or

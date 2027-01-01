@@ -8,6 +8,7 @@ import {
 	getMessagePinReference,
 	getMessageReactionReference,
 	getMessageThreadReference,
+	resolveMessageOverlay,
 	resolveOutboundMessage
 } from './references';
 import { buildMediaTag, MEDIA_VERSION } from '$lib/services/chatMediaCipher';
@@ -355,5 +356,98 @@ describe('buildAnnotationIndex', () => {
 		// Later unpin by a different member wins (no author check).
 		const afterUnpin = buildAnnotationIndex([original, pinByB, unpinByC]);
 		expect(afterUnpin.pinSet.get('orig')?.op).toBe('remove');
+	});
+});
+
+describe('resolveMessageOverlay', () => {
+	test('agrees with buildAnnotationIndex on authorship, kind tag and delete precedence', () => {
+		const author = 'ab'.repeat(32);
+		const other = 'cd'.repeat(32);
+		const target = msg({
+			id: 'm1',
+			kind: 9,
+			sender: author,
+			content: 'original',
+			createdAt: 10,
+			cursor: 1
+		});
+		const rows = [
+			target,
+			msg({
+				id: 'e1',
+				kind: ChatKinds.Edit,
+				sender: author,
+				content: 'first edit',
+				createdAt: 20,
+				cursor: 2,
+				tags: [['e', 'm1']]
+			}),
+			msg({
+				id: 'e-forge',
+				kind: ChatKinds.Edit,
+				sender: other,
+				content: 'forged edit',
+				createdAt: 25,
+				cursor: 3,
+				tags: [['e', 'm1']]
+			}),
+			msg({
+				id: 'e2',
+				kind: ChatKinds.Edit,
+				sender: author,
+				content: 'second edit',
+				createdAt: 30,
+				cursor: 4,
+				tags: [['e', 'm1']]
+			}),
+			msg({
+				id: 'd-wrong-k',
+				kind: ChatKinds.Deletion,
+				sender: author,
+				createdAt: 35,
+				cursor: 5,
+				tags: [
+					['e', 'm1'],
+					['k', String(ChatKinds.Reaction)]
+				]
+			}),
+			msg({
+				id: 'd-other-sender',
+				kind: ChatKinds.Deletion,
+				sender: other,
+				createdAt: 36,
+				cursor: 6,
+				tags: [
+					['e', 'm1'],
+					['k', '9']
+				]
+			})
+		];
+
+		for (let end = 1; end <= rows.length; end += 1) {
+			const slice = rows.slice(0, end);
+			const index = buildAnnotationIndex(slice);
+			const overlay = resolveMessageOverlay(target, slice);
+			expect(overlay.deleted).toBe(index.deletedIds.has('m1'));
+			expect(overlay.edit?.id).toBe(index.editMap.get('m1')?.id);
+		}
+
+		const withDelete = [
+			...rows,
+			msg({
+				id: 'd-real',
+				kind: ChatKinds.Deletion,
+				sender: author,
+				createdAt: 40,
+				cursor: 7,
+				tags: [
+					['e', 'm1'],
+					['k', '9']
+				]
+			})
+		];
+		expect(resolveMessageOverlay(target, withDelete).deleted).toBe(true);
+		expect(resolveMessageOverlay(target, withDelete).edit).toBeUndefined();
+		expect(buildAnnotationIndex(withDelete).deletedIds.has('m1')).toBe(true);
 	});
 });

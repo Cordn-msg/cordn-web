@@ -22,7 +22,7 @@
 	import { Spinner } from '$lib/components/ui/spinner';
 	import { resolve } from '$app/paths';
 	import { createVirtualizer } from '@tanstack/svelte-virtual';
-	import { onMount, tick, untrack } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { activeAccount } from '$lib/services/accountManager.svelte';
 	import { DEFAULT_CHAT_COORDINATOR_PUBKEY } from '$lib/constants/chat';
 	import { migrationBannerStore } from '$lib/services/migrationBanner.svelte';
@@ -36,8 +36,9 @@
 		getChatGroupSummary,
 		markAllChatGroupsRead
 	} from '$lib/services/chatGroupPresence.svelte';
-	import { getGroupActivityAt } from '$lib/components/chat/chatGroupDisplay';
+	import { getGroupActivityAt, nextUnreadGroupId } from '$lib/components/chat/chatGroupDisplay';
 	import { isChatGroupPinned } from '$lib/services/chatGroupPins.svelte';
+	import { isChatGroupMuted } from '$lib/services/chatGroupMutes.svelte';
 	import {
 		chatFolderMatchesGroup,
 		getChatFolderSelection,
@@ -50,6 +51,7 @@
 	import { refreshChatFeedAction } from '$lib/services/chatUiActions.svelte';
 	import { appUpdateStore, reloadForUpdate } from '$lib/services/appUpdate.svelte';
 	import CheckCheck from '@lucide/svelte/icons/check-check';
+	import ArrowDown from '@lucide/svelte/icons/arrow-down';
 	import BookOpen from '@lucide/svelte/icons/book-open';
 	import LinkIcon from '@lucide/svelte/icons/link';
 	import UserRoundPlus from '@lucide/svelte/icons/user-round-plus';
@@ -132,6 +134,12 @@
 			return summary.unreadCount > 0 || summary.unreadReferenceCount > 0;
 		})
 	);
+	// Unmuted unread group ids in the current feed/folder order for jump-to-next.
+	const unreadJumpIds = $derived(
+		feedRows.flatMap((row) =>
+			row.kind === 'group' && row.unread && !isChatGroupMuted(row.group.id) ? [row.group.id] : []
+		)
+	);
 	const hasAccount = $derived.by(() => Boolean($activeAccount));
 	// Web-only storage disclaimer: browser storage is the source of truth on web,
 	// so warn once (dismiss is permanent — the fact is about the browser, not the
@@ -177,6 +185,27 @@
 	});
 
 	const feedVirtualItems = $derived($feedVirtualizer.getVirtualItems());
+
+	let lastJumpedGroupId = $state<string | undefined>(undefined);
+	let jumpHighlightedGroupId = $state<string | undefined>(undefined);
+	let jumpHighlightTimer: ReturnType<typeof setTimeout> | undefined;
+	onDestroy(() => {
+		if (jumpHighlightTimer) clearTimeout(jumpHighlightTimer);
+	});
+
+	function handleJumpToNextUnread() {
+		const gid = nextUnreadGroupId(unreadJumpIds, lastJumpedGroupId);
+		if (!gid) return;
+		lastJumpedGroupId = gid;
+		const index = feedRows.findIndex((row) => row.kind === 'group' && row.group.id === gid);
+		if (index === -1) return;
+		$feedVirtualizer.scrollToIndex(index, { align: 'start' });
+		jumpHighlightedGroupId = gid;
+		if (jumpHighlightTimer) clearTimeout(jumpHighlightTimer);
+		jumpHighlightTimer = setTimeout(() => {
+			if (jumpHighlightedGroupId === gid) jumpHighlightedGroupId = undefined;
+		}, 1500);
+	}
 	/** getTotalSize() already excludes the scroll margin (verified in virtual-core 3.20). */
 	const feedHeight = $derived($feedVirtualizer.getTotalSize());
 
@@ -354,6 +383,19 @@
 			{#if hasAccount}
 				<h1 class="text-lg font-semibold tracking-tight">Chats</h1>
 				<div class="ml-auto flex items-center gap-2">
+					{#if unreadJumpIds.length > 0}
+						<Button
+							type="button"
+							variant="ghost"
+							size="icon"
+							class="h-9 w-9 shrink-0 rounded-lg"
+							aria-label={`Go to next unread chat (${unreadJumpIds.length} unread)`}
+							title={`Go to next unread chat (${unreadJumpIds.length} unread)`}
+							onclick={handleJumpToNextUnread}
+						>
+							<ArrowDown class="size-4" />
+						</Button>
+					{/if}
 					{#if hasUnreadChats}
 						<Button
 							type="button"
@@ -508,7 +550,7 @@
 								<div
 									use:measureFeedRow
 									data-index={virtualItem.index}
-									class={`absolute top-0 left-0 w-full${virtualItem.index === feedRows.length - 1 ? '' : ' pb-3'}`}
+									class={`absolute top-0 left-0 w-full rounded-2xl${virtualItem.index === feedRows.length - 1 ? '' : ' pb-3'}${row.kind === 'group' && jumpHighlightedGroupId === row.group.id ? ' ring-2 ring-primary' : ''}`}
 									style={`transform: translateY(${virtualItem.start - feedOffset}px);`}
 								>
 									{#if row.kind === 'news'}
