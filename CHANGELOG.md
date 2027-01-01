@@ -1,5 +1,103 @@
 # Changelog
 
+## 0.9.0 — 2027-01-01
+
+### Features
+
+- **chat:** prelaunch interop, storage perf and list UX batch
+- **chat:** tag messages with client and version, with settings opt-out
+- **key-packages:** rotate unfit last-resorts at proven 30/60/90-day lifetimes
+- **chat:** flag live group health on coordinator pages and wrap long labels
+- **chat:** show group distribution and key package coverage per coordinator
+- **chat:** sync pinned groups across devices via folder doc
+- **chat:** compact floating reaction picker
+- **chat:** float reaction picker over selected message
+- **recovery:** repair in one step and clean up stale sync docs
+- **sync:** sync chat folders, mutes, auto-approve, and greetings
+- **sync:** add tip doc transport, read marks, emoji packs, and signer-locked backups
+- phase 1 quick wins and safety hardening
+- **chat:** greet new members with a per-group opt-in message
+- **chat:** add multi-message selection and refresh composer
+- **profile:** mark NIP-24 bot accounts beside their names
+- **chat:** paginate coordinator reads and search key packages by name
+- **chat:** group the key package directory by person
+
+### Fixes
+
+- **chat:** keep cached state facts and metadata aligned with state bytes
+- **mls:** accept legacy Marmot proof wording in member confirmation
+- **mls:** enforce credential continuity, refuse external commits, and harden proofs
+- **chat:** retire timeline-answered join requests during fetch
+- **chat:** dedupe join-request repairs and heal replaced or removed devices
+- **chat:** verify MLS leaf sender and add account identity proof icons
+- **chat:** report failed snapshot checks honestly in catch-up toast
+- **chat:** dedupe stored sync issues and align recovery feedback
+- **chat:** settle stale drop issues so Recover messages clears false missing banners
+- **chat:** page remaining group history fetches and converge equal-epoch repairs
+- **multi-device:** heal legacy fork records and bound fork window fetches
+- **multi-device:** converge behind sibling groups and stop coordinator breaker loops
+- **recovery:** align stop-publishing, repair and retention with Staircase
+- **chat:** keep a failed history page load from stranding the scroll flight
+- **chat:** load the page around a focus cursor that sits below the window
+- **chat:** open at the real first unread when the backlog is deeper than the window
+- **chat:** revoke an evicted attachment URL one eviction later
+- **chat:** paint cached attachments on remount and evict media least-recently-used
+- **ui:** paint avatars as soon as the browser has pixels
+- **chat:** keep spacing beside the highlighted composer plus button
+- **chat:** stop feed covering footer and re-sort row identity
+- **native:** reset meta cache on logout and bound icon fetches
+- **native:** reconcile group metadata against the native cache instead of localStorage
+- **ui:** keep avatar fallback painted until the visible img loads
+- **perf:** make native meta pushes retryable, dedupe shared-pool probes, observe feed header
+- **perf:** eliminate startup IDB storm, profile-subscription DOM leak, and no-op multi-device republishes
+- **chat:** resolve quotes and permalinks from storage, not just the window
+- **chat:** tighten the silent-kind follow-ups
+- **chat:** re-derive unread ledgers written under older rules
+- **chat:** keep silent kinds out of message search
+- **chat:** show only known kinds, keep other clients' events silent
+- **chat:** heal stranded unopenable history instead of alarming
+- **chat:** classify media previews by MIME type
+- **chat:** harden people search and trim dead key-package shapes
+
+### Performance
+
+- **chat-home:** virtualize the chat feed
+- **coordinator:** share relay sockets between an account's coordinators on the same relays
+- **native:** stop re-rasterizing and re-pushing unchanged group metadata on every cold start
+
+### Docs
+
+- **news:** add release notes for faster chats, admin and linking fixes, and chat polish
+- **news:** add release note for sender checks and account key badge
+- **news:** update repair and recovery release notes
+- **news:** announce repair and recovery improvements
+- **news:** announce synced folders and mutes
+- **news:** announce linked-device read and emoji sync and signer-locked backups
+- **news:** announce phase 1 chat and notification improvements
+- **news:** note the deferred media URL revocation
+- **news:** announce avatar and photo paint fixes
+- **news:** announce the performance and avatar fixes
+- **news:** announce bot profile marks
+- **news:** announce the dependency refresh
+- **news:** announce quiet control events
+- **news:** announce healable stranded history
+- **news:** announce video preview label fix
+- **news:** announce people search and leaner key-package directory
+
+### Refactor
+
+- **chat:** tidy client tag menu placement and member proof check
+- drop d tag from account identity proof tags
+- **chat:** make account proof upkeep lazy, cached and idle-gated
+
+### Chore
+
+- **deps:** upgrade applesauce to v7 with contextvm and nostr-tools
+
+### Other
+
+- **themes:** isolate theme editor boot from shared IndexedDB state
+
 ## 0.8.0 — 2026-11-24
 
 ### Features
