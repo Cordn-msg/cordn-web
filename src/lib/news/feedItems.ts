@@ -854,11 +854,32 @@ const newsReleases: NewsRelease[] = [
 		body: '- 🐛 Group commits can no longer change which account a member’s key belongs to or let someone join themselves from outside the group without an invitation. Refused commits are skipped cleanly and never stop the rest of your chat from syncing.\n- 🔄 Instead of a small key on confirmed accounts, names in a group’s member list and on message headers now show a small amber warning icon (**Key not confirmed**) when a current member’s group key is not yet confirmed for their Nostr account. Confirmed members have no icon, and unconfirmed members can still join, be invited, and write messages as usual.\n- 🔄 Cordn now confirms new key packages and group creator keys with your signer before creating them. If you decline, nothing is created — automatic background attempts pause for the session and any button tries again when you click it.\n- 🔄 Shared last-resort key packages now always carry that confirmation and last 60 days by default (30, 60 or 90 days in **Settings → Key packages**). Cordn swaps out an older unproved or half-expired shared key package on its next pass and keeps linked devices on the same one; packages already used for an invite still work until they expire.'
 	},
 	{
-		id: 'cordn-news-2027-01-01-interop-faster-lists-and-smaller-ux',
+		id: 'cordn-news-2027-01-01-faster-chats-and-lighter-storage',
 		createdAt: Date.UTC(2027, 0, 1),
 		version: 1,
-		title: 'Better cross-client groups, faster chats and everyday polish',
-		body: '- 🐛 Group settings written by other Cordn clients with extra fields now open and keep those fields intact when you edit names, icons or admins. If one stored group’s local data is damaged, your other chats still load instead of leaving the whole list empty.\n- 🐛 Removing an admin now removes their admin role in the same update, so re-inviting them later doesn’t quietly make them an admin again. Repairing a member’s connection still keeps their role.\n- ✨ Invitation cards now say who invited you (or who could have invited you) when the invitation names them, and a new arrow button on Chats jumps straight to the next unread, unmuted chat in your list.\n- 🔄 Chat list previews now show the latest real message rather than a bare reaction, pin or vote — showing edited text and “Message deleted” when appropriate. Code blocks wrap long lines by default, and toasts appear at the top so they never cover the message box.\n- 🔄 Chats open faster on accounts with many groups, and Cordn no longer rewrites saved group states on every incoming message or scans whole chat histories just to show an older quoted reply or permalink.\n- 🔄 Multi-device linking now puts **“I sync on another device”** first, and restoring a backup warns against running two unlinked apps on the same account. Joining a group by link also checks for updated coordinator relays if the first attempt fails.'
+		title: 'Faster chats to open, and less work on every message',
+		body: '- 🔄 Opening Cordn on an account with many groups is faster: chat names, icons and member lists now come straight from what Cordn saved last time instead of unpacking every group’s encryption state on launch.\n- 🔄 Receiving messages no longer rewrites a group’s saved encryption state and recovery snapshots to storage on every batch — Cordn only writes them when they actually change, cutting disk churn in busy chats.\n- 🔄 Quoted replies and links to specific older messages now look up just those messages in storage instead of paging backwards through chat history. Finding an older quote no longer pulls old rows into your open conversation or shifts what you are reading.\n- 🐛 If one group’s locally saved data is damaged or unreadable, the rest of your chats still load normally instead of leaving the whole chat list empty.'
+	},
+	{
+		id: 'cordn-news-2027-01-01-admin-removal-and-group-compat',
+		createdAt: Date.UTC(2027, 0, 1),
+		version: 1,
+		title: 'Cleaner admin changes, and groups from other Cordn apps open reliably',
+		body: '- 🐛 Removing an admin now removes their admin role in the very same group update, instead of leaving the role behind. Re-inviting them later no longer quietly makes them an admin again, and repairing a current admin’s broken connection still keeps their role.\n- 🔄 Once an admin is removed, they immediately lose admin powers such as approving join requests or editing group settings.\n- 🐛 Groups that carry extra settings fields added by other Cordn apps now open cleanly, and editing the name, description, icon or admin list here keeps those extra fields intact for everyone else in the group.'
+	},
+	{
+		id: 'cordn-news-2027-01-01-inviter-previews-and-unread-jump',
+		createdAt: Date.UTC(2027, 0, 1),
+		version: 1,
+		title: 'Who invited you, smarter previews and a jump to unread',
+		body: '- ✨ Group invitations now say **Invited by …** with the inviter’s name — using your petname for them when you have set one — or **Invited by one of …** when several admins could have sent it.\n- ✨ A **Go to next unread chat** button (↓) appears beside mark-all-read in the Chats header when you have unread, unmuted chats. Each tap moves to the next one in the order shown on screen, briefly highlights it, and wraps around — without marking anything as read. If a folder is selected, it stays inside that folder.\n- 🔄 Chat list previews now show the latest real message — text, photo or file label, poll or system notice — instead of stopping on a reaction, pin, vote or edit/delete notice. Edited messages preview their new text, and a deleted latest message shows **Message deleted**.\n- 🔄 Code blocks wrap long lines by default so wide commands no longer run off the screen (use **No wrap** / **Wrap** above a block to switch). Pop-up toasts now appear at the top of the screen instead of covering the message box.'
+	},
+	{
+		id: 'cordn-news-2027-01-01-linking-safety-and-join-heal',
+		createdAt: Date.UTC(2027, 0, 1),
+		version: 1,
+		title: 'Safer device linking and backup restores, and steadier group joins',
+		body: '- 🔄 **Settings → Multi-device sync** now opens on **“I sync on another device”** first and puts **“This is my first device”** second, with a clear warning under **Share from this device** not to start there if another device or app already uses your account.\n- 🐛 Restoring a backup now warns that running two unlinked copies of your account at the same time can break chats, and offers a **Link a device instead** shortcut straight to multi-device settings.\n- 🐛 If joining a group from an invite link fails because its coordinator has moved to new relays, Cordn looks up the announced relay list, checks it actually answers there, and tries your join request once more on that verified set. **Check for invitations** on the join screen does the same.'
 	}
 ];
 
