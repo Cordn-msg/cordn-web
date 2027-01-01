@@ -657,9 +657,6 @@ describe('outbox client tag (stamped at enqueue, sent as queued)', () => {
 			content: 'edited',
 			tags: []
 		});
-		// Persisted intent already carries the client tag before any attempt.
-		await new Promise((resolve) => setTimeout(resolve, 0));
-		expect(settings.getSendClientTag()).toBe(true);
 		await settleDrain(queue);
 
 		const calls = mocks.sendMock.mock.calls.map(

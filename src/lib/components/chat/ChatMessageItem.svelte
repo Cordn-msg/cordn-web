@@ -177,9 +177,7 @@
 			(interactionControlsActive || reactionMenuOpen || actionsMenuOpen || reactionEmojiPickerOpen)
 	);
 	const actionsMenuClientLabel = $derived(
-		actionsMenuOpen && !message.deleted && !message.systemKind
-			? (findClientInfo(message.tags)?.label ?? null)
-			: null
+		actionsMenuOpen && !message.deleted ? (findClientInfo(message.tags)?.label ?? null) : null
 	);
 	const replySwipeDirection = $derived(isOwn ? -1 : 1);
 	const replySwipeProgress = $derived(Math.min(Math.abs(swipeOffset) / SWIPE_REPLY_THRESHOLD, 1));
@@ -841,6 +839,13 @@
 												<span>Message info</span>
 											</DropdownMenuItem>
 										</div>
+										<!-- Same placement as Staircase: above the action items so it
+										     is visible without scrolling a long menu. -->
+										{#if actionsMenuClientLabel}
+											<div class="truncate px-2.5 py-1 text-xs text-muted-foreground">
+												Sent with {actionsMenuClientLabel}
+											</div>
+										{/if}
 										{#if !message.deleted}
 											<DropdownMenuItem onSelect={handleCopyMessage} class="gap-2">
 												<Copy class="size-4" />
@@ -912,13 +917,6 @@
 												<Trash2 class="size-4" />
 												<span>Cancel event</span>
 											</DropdownMenuItem>
-										{/if}
-										{#if actionsMenuClientLabel}
-											<div
-												class="mt-1 truncate border-t border-border/70 px-2.5 pt-2 pb-1 text-xs text-muted-foreground"
-											>
-												Sent with {actionsMenuClientLabel}
-											</div>
 										{/if}
 									</DropdownMenuContent>
 								</DropdownMenuRoot>

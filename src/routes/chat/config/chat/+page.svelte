@@ -172,7 +172,11 @@
 						coordinators. Messages already sent or queued stay as they are.
 					</p>
 				</div>
-				<Switch checked={getSendClientTag()} onCheckedChange={setSendClientTag} />
+				<Switch
+					checked={getSendClientTag()}
+					onCheckedChange={setSendClientTag}
+					aria-label="Say which app sent my messages"
+				/>
 			</div>
 
 			<div class="space-y-2 rounded-2xl border border-border p-4">

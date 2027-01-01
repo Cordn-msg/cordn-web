@@ -340,6 +340,7 @@ describe('member tree proof wording convergence', () => {
 		]);
 		expect(getConfirmedAccountPubkeys(state).has(accountHex)).toBe(true);
 		expect(getUnconfirmedAccountPubkeys(state).has(accountHex)).toBe(false);
+		expect(verifyAccountIdentityProofBytes(accountHex, mlsSigKey, legacyProof)).toBe(false);
 
 		// Mixed forms Staircase does not sign are not accepted either.
 		const mixedProofs = [

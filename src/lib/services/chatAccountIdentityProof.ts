@@ -226,11 +226,11 @@ export function verifyLeafAccountIdentityProof(
 
 /** Member display only: current wording or Staircase 0.1.63/0.1.64's Marmot wording. */
 function isMemberLeafConfirmed(identity: string, leaf: LeafNode): boolean {
-	if (verifyLeafAccountIdentityProof(identity, leaf.signaturePublicKey, leaf.extensions))
-		return true;
 	const proof = accountProofOfLeaf(leaf.extensions);
+	if (!proof) return false;
 	return (
-		proof !== null && verifyAccountProofWording(identity, leaf.signaturePublicKey, proof, true)
+		verifyAccountIdentityProofBytes(identity, leaf.signaturePublicKey, proof) ||
+		verifyAccountProofWording(identity, leaf.signaturePublicKey, proof, true)
 	);
 }
 
