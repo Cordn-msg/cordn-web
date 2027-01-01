@@ -127,7 +127,7 @@ describe('leaf dictionary encoding', () => {
 			verifyLeafAccountIdentityProof(accountHex.toUpperCase(), mlsSigKey, leafExtensions)
 		).toBe(true);
 
-		// Legacy Marmot wording is NOT accepted under the single-string rule.
+		// Strict single-wording verifier (own proofs / key packages) does not accept Marmot content.
 		const legacyTemplate = {
 			kind: 450,
 			created_at: 1_800_000_000,
@@ -278,6 +278,123 @@ describe('getConfirmedAccountPubkeys', () => {
 		expect(getUnconfirmedAccountPubkeys(afterRemoval).has(accountHex)).toBe(false);
 		expect(getConfirmedAccountPubkeys(afterRemoval).has(accountHex)).toBe(false);
 		expect(getUnconfirmedAccountPubkeys(afterRemoval).has(otherHex)).toBe(true);
+	});
+});
+
+describe('member tree proof wording convergence', () => {
+	function stateWithLeaves(
+		leaves: Array<{ pubkey: string; sigKey: Uint8Array; extensions: LeafNodeExtension[] }>
+	): ClientState {
+		const ratchetTree: unknown[] = [];
+		for (const l of leaves) {
+			ratchetTree.push(undefined, {
+				nodeType: nodeTypes.leaf,
+				leaf: {
+					credential: { credentialType: 1, identity: new TextEncoder().encode(l.pubkey) },
+					signaturePublicKey: l.sigKey,
+					extensions: l.extensions
+				}
+			});
+		}
+		return { ratchetTree } as unknown as ClientState;
+	}
+
+	async function signedLeafProof(
+		legacy: boolean,
+		key: Uint8Array = mlsSigKey,
+		dTagOverride?: string
+	): Promise<Uint8Array> {
+		const ev = finalizeEvent(
+			{
+				kind: 450,
+				created_at: 1_764_000_000,
+				tags: [
+					...(legacy
+						? [['d', dTagOverride ?? 'marmot.account-identity-proof.v2']]
+						: dTagOverride !== undefined
+							? [['d', dTagOverride]]
+							: []),
+					...accountProofTags(key)
+				],
+				content: legacy
+					? 'Authorize this MLS leaf key for my Marmot account'
+					: 'Authorize this MLS leaf key for my account'
+			},
+			secretKey
+		);
+		return encodeAccountProof(accountHex, ev.created_at, hexOfToBytes(ev.sig));
+	}
+
+	test('member confirmation accepts current or full Marmot legacy wording, never mixed forms', async () => {
+		const current = buildProofLeafExtensions(await signedLeafProof(false), []);
+		const legacyProof = await signedLeafProof(true);
+		const legacy = buildProofLeafExtensions(legacyProof, []);
+
+		// Strict current-wording helpers stay strict (own upkeep still converges to current).
+		expect(verifyAccountIdentityProofBytes(accountHex, mlsSigKey, legacyProof)).toBe(false);
+		expect(verifyLeafAccountIdentityProof(accountHex, mlsSigKey, legacy)).toBe(false);
+
+		const state = stateWithLeaves([
+			{ pubkey: accountHex, sigKey: mlsSigKey, extensions: legacy },
+			{ pubkey: otherHex, sigKey: new Uint8Array(32).fill(3), extensions: current }
+		]);
+		expect(getConfirmedAccountPubkeys(state).has(accountHex)).toBe(true);
+		expect(getUnconfirmedAccountPubkeys(state).has(accountHex)).toBe(false);
+
+		// Mixed forms Staircase does not sign are not accepted either.
+		const mixedProofs = [
+			await signedLeafProof(false, mlsSigKey, 'marmot.account-identity-proof.v2'), // d tag + current content (pre-release)
+			await signedLeafProof(true, mlsSigKey, 'other') // wrong d tag
+		];
+		for (const mixed of mixedProofs) {
+			const mixedState = stateWithLeaves([
+				{ pubkey: accountHex, sigKey: mlsSigKey, extensions: buildProofLeafExtensions(mixed, []) }
+			]);
+			expect(getConfirmedAccountPubkeys(mixedState).has(accountHex)).toBe(false);
+			expect(getUnconfirmedAccountPubkeys(mixedState).has(accountHex)).toBe(true);
+		}
+
+		// Legacy content without the d tag is also not the legacy wording.
+		const noDTagMarmot = finalizeEvent(
+			{
+				kind: 450,
+				created_at: 1_764_000_000,
+				tags: accountProofTags(mlsSigKey),
+				content: 'Authorize this MLS leaf key for my Marmot account'
+			},
+			secretKey
+		);
+		const noDTagExt = buildProofLeafExtensions(
+			encodeAccountProof(accountHex, noDTagMarmot.created_at, hexOfToBytes(noDTagMarmot.sig)),
+			[]
+		);
+		expect(
+			getUnconfirmedAccountPubkeys(
+				stateWithLeaves([{ pubkey: accountHex, sigKey: mlsSigKey, extensions: noDTagExt }])
+			).has(accountHex)
+		).toBe(true);
+	});
+
+	test('all leaves must be proved: current + legacy passes, legacy + unproved leaf warns', async () => {
+		const legacy = buildProofLeafExtensions(await signedLeafProof(true), []);
+		const secondKey = new Uint8Array(32).fill(4);
+		const secondLegacy = buildProofLeafExtensions(await signedLeafProof(true, secondKey), []);
+		const bothGood = stateWithLeaves([
+			{
+				pubkey: accountHex,
+				sigKey: mlsSigKey,
+				extensions: buildProofLeafExtensions(await signedLeafProof(false), [])
+			},
+			{ pubkey: accountHex, sigKey: secondKey, extensions: secondLegacy }
+		]);
+		expect(getConfirmedAccountPubkeys(bothGood).has(accountHex)).toBe(true);
+
+		const partlyProved = stateWithLeaves([
+			{ pubkey: accountHex, sigKey: mlsSigKey, extensions: legacy },
+			{ pubkey: accountHex, sigKey: secondKey, extensions: [] }
+		]);
+		expect(getConfirmedAccountPubkeys(partlyProved).has(accountHex)).toBe(false);
+		expect(getUnconfirmedAccountPubkeys(partlyProved).has(accountHex)).toBe(true);
 	});
 });
 

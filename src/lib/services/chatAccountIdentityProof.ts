@@ -21,6 +21,8 @@ const ACCOUNT_IDENTITY_PROOF_COMPONENT_ID = 0x8009;
 const APP_COMPONENTS_COMPONENT_ID = 0x0001;
 const ACCOUNT_PROOF_KIND = 450;
 const ACCOUNT_PROOF_CONTENT = 'Authorize this MLS leaf key for my account';
+const LEGACY_ACCOUNT_PROOF_D_TAG = 'marmot.account-identity-proof.v2';
+const LEGACY_ACCOUNT_PROOF_CONTENT = 'Authorize this MLS leaf key for my Marmot account';
 export const ACCOUNT_PROOF_BYTE_LENGTH = 104;
 const MAX_CREATED_AT = 9_007_199_254_740_991n;
 const HEX_64 = /^[0-9a-f]{64}$/;
@@ -161,14 +163,15 @@ export function accountProofOfLeaf(
 	);
 }
 
-export function verifyAccountIdentityProofBytes(
+function verifyAccountProofWording(
 	identityHex: string,
 	mlsSignatureKey: Uint8Array,
-	proof: Uint8Array
+	proof: Uint8Array,
+	legacy: boolean
 ): boolean {
 	const account = identityHex.trim().toLowerCase();
 	if (!HEX_64.test(account)) return false;
-	const cacheKey = `${account}:${bytesToHex(mlsSignatureKey)}:${bytesToHex(proof)}`;
+	const cacheKey = `${legacy ? 'legacy:' : ''}${account}:${bytesToHex(mlsSignatureKey)}:${bytesToHex(proof)}`;
 	const cached = verdictCache.get(cacheKey);
 	if (cached !== undefined) return cached;
 
@@ -180,8 +183,10 @@ export function verifyAccountIdentityProofBytes(
 				pubkey: account,
 				created_at: decoded.createdAt,
 				kind: ACCOUNT_PROOF_KIND,
-				tags: accountProofTags(mlsSignatureKey),
-				content: ACCOUNT_PROOF_CONTENT
+				tags: legacy
+					? [['d', LEGACY_ACCOUNT_PROOF_D_TAG], ...accountProofTags(mlsSignatureKey)]
+					: accountProofTags(mlsSignatureKey),
+				content: legacy ? LEGACY_ACCOUNT_PROOF_CONTENT : ACCOUNT_PROOF_CONTENT
 			};
 			// Fresh literal: nostr-tools memoizes verifyEvent on a symbol of the object.
 			result = verifyEvent({
@@ -202,6 +207,14 @@ export function verifyAccountIdentityProofBytes(
 	return result;
 }
 
+export function verifyAccountIdentityProofBytes(
+	identityHex: string,
+	mlsSignatureKey: Uint8Array,
+	proof: Uint8Array
+): boolean {
+	return verifyAccountProofWording(identityHex, mlsSignatureKey, proof, false);
+}
+
 export function verifyLeafAccountIdentityProof(
 	identityHex: string,
 	mlsSignatureKey: Uint8Array,
@@ -209,6 +222,16 @@ export function verifyLeafAccountIdentityProof(
 ): boolean {
 	const proof = accountProofOfLeaf(leafExtensions);
 	return proof !== null && verifyAccountIdentityProofBytes(identityHex, mlsSignatureKey, proof);
+}
+
+/** Member display only: current wording or Staircase 0.1.63/0.1.64's Marmot wording. */
+function isMemberLeafConfirmed(identity: string, leaf: LeafNode): boolean {
+	if (verifyLeafAccountIdentityProof(identity, leaf.signaturePublicKey, leaf.extensions))
+		return true;
+	const proof = accountProofOfLeaf(leaf.extensions);
+	return (
+		proof !== null && verifyAccountProofWording(identity, leaf.signaturePublicKey, proof, true)
+	);
 }
 
 function sameTags(actual: unknown, expected: string[][]): boolean {
@@ -373,7 +396,7 @@ function summarizeAccountProofs(state: ClientState): AccountProofTreeSummary {
 		if (!leaf?.credential || !('identity' in leaf.credential)) continue;
 		const identity = utf8.decode(leaf.credential.identity).trim().toLowerCase();
 		if (!HEX_64.test(identity)) continue;
-		const ok = verifyLeafAccountIdentityProof(identity, leaf.signaturePublicKey, leaf.extensions);
+		const ok = isMemberLeafConfirmed(identity, leaf);
 		leafOk.set(identity, leafOk.has(identity) ? Boolean(leafOk.get(identity)) && ok : ok);
 	}
 
@@ -389,8 +412,9 @@ function summarizeAccountProofs(state: ClientState): AccountProofTreeSummary {
 }
 
 /**
- * Pubkeys whose EVERY current tree leaf carries a valid account proof.
- * Informational only — never gates membership, messaging or invites.
+ * Pubkeys whose EVERY current tree leaf carries a valid account proof (current
+ * or legacy Marmot wording). Informational only — never gates membership,
+ * messaging or invites.
  */
 export function getConfirmedAccountPubkeys(state: ClientState): ReadonlySet<string> {
 	return summarizeAccountProofs(state).confirmed;
