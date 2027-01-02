@@ -21,8 +21,9 @@ semver is too coarse: a hotfix rebuild or a CI auto-deploy keeps the same semver
 bundle, and only the per-build SHA detects that. Both are written to
 [`static/version.json`](../static/version.json) by [`scripts/write-version.mjs`](../scripts/write-version.mjs)
 (shared logic in [`scripts/version.mjs`](../scripts/version.mjs)). For builds, `prebuild` writes that
-file and `vite.config.ts` stamps the exact same values into the bundle (writing it itself if
-`vite build` runs directly). For `pnpm dev`, `predev` refreshes `static/version.json` and Vite stamps
+file and `vite.config.ts` also writes it fresh via `writeVersionJson()` and stamps `define` from that
+exact payload (so direct `vite build` cannot stamp a stale marker either). For `pnpm dev`, `predev`
+refreshes `static/version.json` and Vite stamps
 fresh `package.json` + git values directly — never a leftover build file — and deploy polling is
 skipped in dev. The SHA is also your debug identity — a bug report against a SHA pins one exact commit.
 

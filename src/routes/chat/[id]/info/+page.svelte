@@ -1284,8 +1284,8 @@
 									<Card.Title>Sync diagnostics</Card.Title>
 									<Card.Description>
 										Sync state, cursors, coordinator health and sanitized error details for bug
-										reports. Never includes message text, group names or keys; group and member IDs
-										are shortened.
+										reports. Never includes message text, group names or member IDs; group and owner
+										IDs are shortened.
 									</Card.Description>
 								</Card.Header>
 								<Card.Content class="space-y-4">
@@ -1324,6 +1324,9 @@
 										</Button>
 									</div>
 									{#if diagnosticsPreview !== null}
+										<p class="text-xs text-muted-foreground">
+											Preview snapshot — Copy and Export always use fresh data.
+										</p>
 										<pre
 											class="max-h-64 overflow-auto rounded-xl border border-border bg-muted/40 p-3 font-mono text-xs break-all whitespace-pre-wrap">{diagnosticsPreview}</pre>
 									{/if}

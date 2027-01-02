@@ -11,8 +11,9 @@ import { isNativePlatform } from '$lib/services/nativeBridge';
  * Vite `define` (`__APP_VERSION__`, see `vite.config.ts`) and matched against
  * the deployed `static/version.json` (written by `scripts/write-version.mjs`).
  *
- * Detection runs on load and then every 10 minutes. On a mismatch the sticky
- * `AppUpdateBanner` prompts the user to reload. Reload is always manual.
+ * Detection runs on load and then every 10 minutes on production web (skipped on
+ * native and in dev). On a mismatch the sticky `AppUpdateBanner` prompts the user
+ * to reload. Reload is always manual.
  *
  * A one-shot post-update toast complements the banner: the banner prompts a
  * reload while a tab is open across a deploy, while the toast confirms the

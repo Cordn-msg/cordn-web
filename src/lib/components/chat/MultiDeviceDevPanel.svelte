@@ -12,6 +12,7 @@
 		buildMultiDeviceDiagnostics,
 		formatMultiDeviceDiagnosticsText
 	} from '$lib/services/multiDeviceDiagnostics';
+	import { readDiagnosticCrashes } from '$lib/services/groupDiagnostics';
 	import type {
 		MultiDeviceOwnerConfig,
 		ReconcileCounts,
@@ -129,20 +130,6 @@
 		if (bundleBusy) return;
 		bundleBusy = true;
 		try {
-			let crashes: Array<{
-				t?: number;
-				kind?: string;
-				message?: string;
-				stack?: string;
-				version?: string;
-				url?: string;
-			}> = [];
-			try {
-				const parsed: unknown = JSON.parse(localStorage.getItem('cordn.diagnostics') ?? '[]');
-				if (Array.isArray(parsed)) crashes = parsed.filter((e) => e && typeof e === 'object');
-			} catch {
-				crashes = [];
-			}
 			const report = buildMultiDeviceDiagnostics({
 				generatedAt: new Date().toISOString(),
 				app: {
@@ -154,7 +141,7 @@
 				activity,
 				relayRows,
 				blobRows,
-				crashes
+				crashes: readDiagnosticCrashes()
 			});
 			if (mode === 'copy') {
 				await copyText(formatMultiDeviceDiagnosticsText(report));

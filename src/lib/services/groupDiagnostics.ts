@@ -62,14 +62,7 @@ export interface GroupDiagnosticsInput {
 	syncIssues: StoredChatSyncIssue[];
 	unrecoveredDropCount: number;
 	outbox: StoredChatOutboxRecord[];
-	crashes?: Array<{
-		t?: number;
-		kind?: string;
-		message?: string;
-		stack?: string;
-		version?: string;
-		url?: string;
-	}>;
+	crashes?: DiagnosticCrashInput[];
 	session?: GroupDiagnosticsSessionInput;
 }
 
@@ -368,6 +361,20 @@ export interface DiagnosticCrashInput {
 	url?: string;
 }
 
+/** Reads the localStorage `cordn.diagnostics` ring buffer, tolerating corrupt JSON or non-array data. */
+export function readDiagnosticCrashes(): DiagnosticCrashInput[] {
+	try {
+		if (typeof localStorage === 'undefined') return [];
+		const parsed: unknown = JSON.parse(localStorage.getItem('cordn.diagnostics') ?? '[]');
+		if (!Array.isArray(parsed)) return [];
+		return parsed.filter(
+			(entry): entry is DiagnosticCrashInput => !!entry && typeof entry === 'object'
+		);
+	} catch {
+		return [];
+	}
+}
+
 /** Projects crash ring-buffer entries to pathname-only URLs and capped stacks. */
 export function projectDiagnosticCrashes(
 	crashes: DiagnosticCrashInput[],
@@ -513,25 +520,7 @@ export async function collectGroupSyncDiagnostics(
 		outbox = [];
 	}
 
-	let crashes: Array<{
-		t?: number;
-		kind?: string;
-		message?: string;
-		stack?: string;
-		version?: string;
-		url?: string;
-	}> = [];
-	try {
-		const parsed: unknown = JSON.parse(localStorage.getItem('cordn.diagnostics') ?? '[]');
-		if (Array.isArray(parsed)) {
-			crashes = parsed.filter(
-				(entry): entry is NonNullable<typeof crashes>[number] =>
-					!!entry && typeof entry === 'object'
-			);
-		}
-	} catch {
-		crashes = [];
-	}
+	const crashes = readDiagnosticCrashes();
 
 	return buildGroupSyncDiagnostics({
 		generatedAt: new Date().toISOString(),
