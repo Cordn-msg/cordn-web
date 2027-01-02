@@ -7,7 +7,11 @@
 	 */
 	import { Button } from '$lib/components/ui/button';
 	import { Spinner } from '$lib/components/ui/spinner';
-	import { copyText, openExternal } from '$lib/services/nativeShims';
+	import { copyText, isNativePlatform, openExternal, saveBlob } from '$lib/services/nativeShims';
+	import {
+		buildMultiDeviceDiagnostics,
+		formatMultiDeviceDiagnosticsText
+	} from '$lib/services/multiDeviceDiagnostics';
 	import type {
 		MultiDeviceOwnerConfig,
 		ReconcileCounts,
@@ -23,6 +27,7 @@
 	import Radio from '@lucide/svelte/icons/radio';
 	import HardDriveDownload from '@lucide/svelte/icons/hard-drive-download';
 	import Copy from '@lucide/svelte/icons/copy';
+	import Download from '@lucide/svelte/icons/download';
 	import ExternalLink from '@lucide/svelte/icons/external-link';
 	import ChevronRight from '@lucide/svelte/icons/chevron-right';
 	import { toast } from 'svelte-sonner';
@@ -35,6 +40,7 @@
 	let blobRows = $state<BlobProbe[] | null>(null);
 	let relayRunning = $state(false);
 	let blobRunning = $state(false);
+	let bundleBusy = $state(false);
 	// ponytail: single-open expand — inspect one transition at a time. Click
 	// another row to switch, click the same to collapse.
 	let expandedKey = $state<string | null>(null);
@@ -119,6 +125,56 @@
 		}
 	}
 
+	async function runFullDiagnostics(mode: 'copy' | 'export'): Promise<void> {
+		if (bundleBusy) return;
+		bundleBusy = true;
+		try {
+			let crashes: Array<{
+				t?: number;
+				kind?: string;
+				message?: string;
+				stack?: string;
+				version?: string;
+				url?: string;
+			}> = [];
+			try {
+				const parsed: unknown = JSON.parse(localStorage.getItem('cordn.diagnostics') ?? '[]');
+				if (Array.isArray(parsed)) crashes = parsed.filter((e) => e && typeof e === 'object');
+			} catch {
+				crashes = [];
+			}
+			const report = buildMultiDeviceDiagnostics({
+				generatedAt: new Date().toISOString(),
+				app: {
+					semver: typeof __APP_SEMVER__ === 'string' ? __APP_SEMVER__ : null,
+					version: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : null,
+					native: isNativePlatform()
+				},
+				config,
+				activity,
+				relayRows,
+				blobRows,
+				crashes
+			});
+			if (mode === 'copy') {
+				await copyText(formatMultiDeviceDiagnosticsText(report));
+				toast.success('Full multi-device report copied');
+			} else {
+				const stamp = new Date().toISOString().slice(0, 19).replace('T', '-').replaceAll(':', '-');
+				const filename = `cordn-md-diagnostics-${config.ownerPubkey.slice(0, 8)}-${stamp}.json`;
+				const saved = await saveBlob(JSON.stringify(report, null, 2), filename, 'application/json');
+				if (saved) toast.success('Multi-device report exported');
+				else toast.error('Report was not saved');
+			}
+		} catch {
+			toast.error(
+				mode === 'copy' ? 'Could not copy report — try Export JSON' : 'Could not export report'
+			);
+		} finally {
+			bundleBusy = false;
+		}
+	}
+
 	/** Open the blob's GET URL in a new tab for server-side inspection. */
 	function openOnServer(address: string): void {
 		void openExternal(inspectUrl(address));
@@ -174,6 +230,30 @@
 </script>
 
 <div class="space-y-4 rounded-lg border border-dashed border-border bg-muted/20 p-4">
+	<div class="flex flex-wrap items-center gap-2 border-b border-border pb-3">
+		<Button
+			variant="outline"
+			size="sm"
+			onclick={() => runFullDiagnostics('copy')}
+			disabled={bundleBusy}
+		>
+			<Copy class="mr-1.5 size-3.5" />
+			Copy full report
+		</Button>
+		<Button
+			variant="outline"
+			size="sm"
+			onclick={() => runFullDiagnostics('export')}
+			disabled={bundleBusy}
+		>
+			<Download class="mr-1.5 size-3.5" />
+			Export JSON
+		</Button>
+		<span class="text-[11px] text-muted-foreground">
+			Tip, history, servers, full activity & probe data (no keys)
+		</span>
+	</div>
+
 	<!-- Current persisted tip: pure projection of config.lastSeenTip. -->
 	<div class="space-y-2">
 		<h4 class="text-xs font-semibold tracking-wide text-muted-foreground uppercase">Local tip</h4>

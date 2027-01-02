@@ -306,13 +306,13 @@ export interface MultiDeviceOwnerConfig {
 	 */
 	publishedGroupEpochs?: Record<string, string>;
 	/**
-	 * Dev-mode tip transition log (newest first, capped at 20). One entry per
+	 * Dev-mode tip transition log (newest first, capped at 50). One entry per
 	 * tip move that actually changed ≥1 address — recorded in `setLastSeenTip`,
 	 * the single chokepoint both read and write paths route through. Pure
 	 * visibility; never read by sync logic.
 	 */
 	tipHistory?: TipTransition[];
-	/** Device-local user-readable sync diagnostics (newest first, capped at 100).
+	/** Device-local user-readable sync diagnostics (newest first, capped at 300).
 	 * Never included in a document or tip. */
 	activityLog?: MultiDeviceActivityEntry[];
 	/**
@@ -1764,7 +1764,7 @@ function setLastSeenTip(
 			metaChanged,
 			metaAddress: pointer.metaAddress
 		};
-		config.tipHistory = [entry, ...(config.tipHistory ?? [])].slice(0, 20);
+		config.tipHistory = [entry, ...(config.tipHistory ?? [])].slice(0, 50);
 	}
 	config.lastSeenTip = { groups: pointer.groups, metaAddress: pointer.metaAddress };
 	config.lastSeenTipEventId = eventId;
