@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.1 — 2027-01-02
+
+### Features
+
+- **diagnostics:** export group and multi-device sync reports and fix Advanced placement
+
+### Fixes
+
+- **diagnostics:** final consistency pass on reports and version marker
+- **version:** stop dev from reading stale build version markers
+
 ## 0.9.0 — 2027-01-01
 
 ### Features
