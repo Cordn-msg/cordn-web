@@ -4,7 +4,7 @@ export interface MultiDeviceActivityEntry {
 	text: string;
 }
 
-export const MULTI_DEVICE_ACTIVITY_CAP = 100;
+export const MULTI_DEVICE_ACTIVITY_CAP = 300;
 
 /** Live per-owner projection; persisted copies remain on each owner config. */
 export const multiDeviceActivity = $state<Record<string, MultiDeviceActivityEntry[]>>({});

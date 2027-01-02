@@ -62,6 +62,14 @@
 		setGreetText
 	} from '$lib/services/chatGreet.svelte';
 	import { normalizePubKey } from '$lib/utils';
+	import { copyText, saveBlob } from '$lib/services/nativeShims';
+	import { toast } from 'svelte-sonner';
+	import {
+		collectGroupSyncDiagnostics,
+		formatGroupSyncDiagnosticsText
+	} from '$lib/services/groupDiagnostics';
+	import Copy from '@lucide/svelte/icons/copy';
+	import Download from '@lucide/svelte/icons/download';
 	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
 	import ChevronDown from '@lucide/svelte/icons/chevron-down';
 	import Pencil from '@lucide/svelte/icons/pencil';
@@ -153,6 +161,8 @@
 	let editingGreeting = $state<string | null>(null);
 	let showGroupId = $state(false);
 	let flushingIssues = $state(false);
+	let diagnosticsBusy = $state(false);
+	let diagnosticsPreview = $state<string | null>(null);
 
 	const currentEpoch = $derived.by(() => {
 		if (!group) return null;
@@ -183,6 +193,66 @@
 			clearChatGroupSyncIssues(group.id);
 		} finally {
 			flushingIssues = false;
+		}
+	}
+
+	function buildDiagnosticsReport() {
+		const targetId = group?.id;
+		if (!targetId) throw new Error('Group is not loaded');
+		return collectGroupSyncDiagnostics(targetId, {
+			catchUp: catchUpResult,
+			repair: repairResult,
+			recovery: recoveryResult,
+			repairRequested,
+			multiDeviceActive: multiDeviceSyncOn
+		});
+	}
+
+	async function toggleDiagnosticsPreview() {
+		if (diagnosticsPreview !== null) {
+			diagnosticsPreview = null;
+			return;
+		}
+		diagnosticsBusy = true;
+		try {
+			diagnosticsPreview = formatGroupSyncDiagnosticsText(await buildDiagnosticsReport());
+		} catch {
+			toast.error('Could not build diagnostics');
+		} finally {
+			diagnosticsBusy = false;
+		}
+	}
+
+	async function handleCopyDiagnostics() {
+		if (!group || diagnosticsBusy) return;
+		diagnosticsBusy = true;
+		try {
+			const text = formatGroupSyncDiagnosticsText(await buildDiagnosticsReport());
+			await copyText(text);
+			diagnosticsPreview = text;
+			toast.success('Sync diagnostics copied');
+		} catch {
+			toast.error('Could not copy — try Export JSON');
+		} finally {
+			diagnosticsBusy = false;
+		}
+	}
+
+	async function handleExportDiagnostics() {
+		if (!group || diagnosticsBusy) return;
+		diagnosticsBusy = true;
+		try {
+			const report = await buildDiagnosticsReport();
+			const stamp = new Date().toISOString().slice(0, 19).replace('T', '-').replaceAll(':', '-');
+			const filename = `cordn-sync-diagnostics-${report.group.idPrefix}-${stamp}.json`;
+			// String, not Blob: keeps native Save-as off the base64 re-encode path.
+			const saved = await saveBlob(JSON.stringify(report, null, 2), filename, 'application/json');
+			if (saved) toast.success('Diagnostics exported');
+			else toast.error('Diagnostics were not saved');
+		} catch {
+			toast.error('Could not export diagnostics');
+		} finally {
+			diagnosticsBusy = false;
 		}
 	}
 
@@ -1152,18 +1222,22 @@
 								</Card.Content>
 							</Card.Root>
 
-							{#if issueCount > 0}
-								<Card.Root>
-									<Card.Header>
-										<Card.Title>Sync issues</Card.Title>
-										<Card.Description>
+							<Card.Root>
+								<Card.Header>
+									<Card.Title>Sync issues</Card.Title>
+									<Card.Description>
+										{#if issueCount > 0}
 											{issueCount}
 											{issueCount === 1 ? 'message' : 'messages'} could not be processed during catch-up.
 											Flushing clears these local records without recovering messages and can dismiss
 											the missing-message notice.
-										</Card.Description>
-									</Card.Header>
-									<Card.Content class="space-y-4">
+										{:else}
+											No messages have failed processing during catch-up on this device.
+										{/if}
+									</Card.Description>
+								</Card.Header>
+								<Card.Content class="space-y-4">
+									{#if issueCount > 0}
 										<div class="max-h-64 space-y-2 overflow-y-auto">
 											{#each syncIssues as issue (issue.cursor)}
 												<div class="rounded-xl border border-border p-3 text-sm">
@@ -1196,9 +1270,68 @@
 											{/if}
 											{flushingIssues ? 'Flushing…' : 'Flush sync issues'}
 										</Button>
-									</Card.Content>
-								</Card.Root>
-							{/if}
+									{:else}
+										<p class="text-xs text-muted-foreground">
+											Any messages that fail to process during catch-up will be listed here with
+											their cursor and error.
+										</p>
+									{/if}
+								</Card.Content>
+							</Card.Root>
+
+							<Card.Root>
+								<Card.Header>
+									<Card.Title>Sync diagnostics</Card.Title>
+									<Card.Description>
+										Sync state, cursors, coordinator health and sanitized error details for bug
+										reports. Never includes message text, group names or member IDs; group and owner
+										IDs are shortened.
+									</Card.Description>
+								</Card.Header>
+								<Card.Content class="space-y-4">
+									<div class="flex flex-wrap gap-2">
+										<Button
+											type="button"
+											variant="outline"
+											onclick={handleCopyDiagnostics}
+											disabled={diagnosticsBusy}
+										>
+											<Copy class="mr-2 size-4" />
+											Copy diagnostics
+										</Button>
+										<Button
+											type="button"
+											variant="outline"
+											onclick={handleExportDiagnostics}
+											disabled={diagnosticsBusy}
+										>
+											<Download class="mr-2 size-4" />
+											Export JSON
+										</Button>
+										<Button
+											type="button"
+											variant="ghost"
+											onclick={toggleDiagnosticsPreview}
+											disabled={diagnosticsBusy}
+										>
+											{#if diagnosticsPreview !== null}
+												<EyeOff class="mr-2 size-4" />
+												Hide preview
+											{:else}
+												<Eye class="mr-2 size-4" />
+												Preview
+											{/if}
+										</Button>
+									</div>
+									{#if diagnosticsPreview !== null}
+										<p class="text-xs text-muted-foreground">
+											Preview snapshot — Copy and Export always use fresh data.
+										</p>
+										<pre
+											class="max-h-64 overflow-auto rounded-xl border border-border bg-muted/40 p-3 font-mono text-xs break-all whitespace-pre-wrap">{diagnosticsPreview}</pre>
+									{/if}
+								</Card.Content>
+							</Card.Root>
 
 							<Card.Root>
 								<Card.Header>

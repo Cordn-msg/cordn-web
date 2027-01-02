@@ -596,155 +596,6 @@
 							</Card.Content>
 						</Card.Root>
 					{/if}
-
-					<!-- Advanced: relays + Blossom redundancy + (when configured) rotate.
-						 Pre-filled with sensible defaults so most users never open it. -->
-					<Collapsible.Root bind:open={advancedOpen}>
-						<Collapsible.Trigger
-							class="flex w-full items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
-						>
-							Advanced
-							<ChevronDown
-								class={`size-3.5 transition-transform ${advancedOpen ? 'rotate-180' : ''}`}
-							/>
-						</Collapsible.Trigger>
-						<Collapsible.Content>
-							<div class="mt-3 space-y-4">
-								<div class="space-y-2">
-									<Label for="md-relays">Tip relays (one per line)</Label>
-									<textarea
-										id="md-relays"
-										class="flex min-h-[80px] w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-										bind:value={relaysDraft}
-									></textarea>
-									<p class="text-xs text-muted-foreground">
-										The replaceable tip event is published here. Newly-linked devices inherit this
-										list.
-									</p>
-								</div>
-
-								<div class="space-y-2">
-									<Label>Document hosts</Label>
-									<div class="grid gap-2">
-										{#each BLOSSOM_PRESETS as server (server)}
-											<label
-												class="flex cursor-pointer items-center gap-2 rounded-md border border-border p-2 text-sm hover:bg-muted/30"
-											>
-												<input
-													type="checkbox"
-													class="size-4"
-													checked={blossomChecked.has(server)}
-													onchange={(e) => toggleBlossom(server, e.currentTarget.checked)}
-												/>
-												<span class="font-mono text-xs">{server}</span>
-												{#if server === DEFAULT_BLOSSOM_SERVERS[0]}
-													<span class="ml-auto text-xs text-muted-foreground">default</span>
-												{/if}
-											</label>
-										{/each}
-										{#each blossomCustoms as server (server)}
-											<div
-												class="flex items-center gap-2 rounded-md border border-dashed border-border p-2 text-sm"
-											>
-												<span class="font-mono text-xs">{server}</span>
-												<span class="text-xs text-muted-foreground">custom</span>
-												<button
-													type="button"
-													class="ml-auto rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-													aria-label={`Remove ${server}`}
-													onclick={() => removeBlossomCustom(server)}
-												>
-													<X class="size-3.5" />
-												</button>
-											</div>
-										{/each}
-										<div class="flex gap-2">
-											<Input
-												placeholder="https://your-blossom-server.com"
-												bind:value={blossomCustomDraft}
-												class="font-mono text-xs"
-												onkeydown={(e) => e.key === 'Enter' && addBlossomCustom()}
-											/>
-											<Button variant="outline" onclick={addBlossomCustom}>Add</Button>
-										</div>
-									</div>
-									<p class="text-xs text-muted-foreground">
-										Every change is uploaded to all selected hosts; linked devices try them in
-										order. One host is enough to sync, two or more is safer. Each extra host adds an
-										upload per change.
-									</p>
-								</div>
-
-								{#if config}
-									<Button variant="outline" onclick={handleSaveAdvanced} class="w-full">
-										Save advanced settings
-									</Button>
-
-									<div class="border-t border-border pt-4">
-										<MultiDeviceHealth {config} />
-									</div>
-
-									<div class="border-t border-border pt-4">
-										<Button variant="outline" onclick={() => (tab = 'link')} class="w-full">
-											<LinkIcon class="mr-2 size-4" />
-											Link this device instead
-										</Button>
-										<p class="mt-1 text-xs text-muted-foreground">
-											Adopt the state of another device. This replaces this device's sync setup and
-											its connection string; chats already here are kept.
-										</p>
-									</div>
-
-									<div class="border-t border-border pt-4">
-										<Button
-											variant="outline"
-											onclick={handleRotate}
-											disabled={rotating}
-											class="w-full"
-										>
-											{#if rotating}
-												<Spinner class="mr-2 size-4" />
-												Rotating…
-											{:else}
-												<RefreshCw class="mr-2 size-4" />
-												Rotate connection string
-											{/if}
-										</Button>
-										<p class="mt-1 text-xs text-muted-foreground">
-											Use rotation if this string leaked. Every previously-linked device must be
-											re-linked.
-										</p>
-									</div>
-
-									<div class="border-t border-border pt-4">
-										<Button variant="outline" onclick={handleUnlink} class="w-full">
-											<Unlink class="mr-2 size-4" />
-											Unlink this device
-										</Button>
-										<p class="mt-1 text-xs text-muted-foreground">
-											Stop syncing on this device. Your groups stay as last synced; re-link anytime
-											with a connection string. Other devices keep syncing.
-										</p>
-									</div>
-								{/if}
-
-								{#if config}
-									<div class="space-y-3 border-t border-border pt-4">
-										<div class="flex items-center gap-2">
-											<Switch bind:checked={devMode} id="md-dev-mode" />
-											<Label for="md-dev-mode">Dev mode</Label>
-											<span class="text-xs text-muted-foreground">
-												visibility into the tip, transition history, and relay/blob health
-											</span>
-										</div>
-										{#if devMode}
-											<MultiDeviceDevPanel {config} />
-										{/if}
-									</div>
-								{/if}
-							</div>
-						</Collapsible.Content>
-					</Collapsible.Root>
 				{:else}
 					<!-- "Receive ONTO here": this device adopts an existing source's state.
 						 Linking enables sync itself — no prior switch to flip. -->
@@ -758,8 +609,8 @@
 						</Card.Header>
 						<Card.Content class="space-y-4">
 							{#if hasConfig}
-								<!-- Deep links (?tab=link) and Advanced land here on a device that already
-								     syncs; the configured layout has no tab bar, so offer a way back. -->
+								<!-- Deep links (?tab=link) and Advanced's link button land here on a device
+								     that already syncs; offer a way back to the add view (Advanced stays below). -->
 								<Button variant="outline" size="sm" onclick={() => (tab = 'add')} class="w-full">
 									This device is already set up — go back
 								</Button>
@@ -855,6 +706,162 @@
 						</p>
 					</Card.Content>
 				</Card.Root>
+
+				<!-- Advanced: relays + Blossom redundancy + (when configured) health, rotate and dev
+					 tools. Outside the add/link branch so diagnostics work on either tab. -->
+				<Collapsible.Root bind:open={advancedOpen}>
+					<Collapsible.Trigger
+						class="flex w-full items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+					>
+						Advanced
+						<ChevronDown
+							class={`size-3.5 transition-transform ${advancedOpen ? 'rotate-180' : ''}`}
+						/>
+					</Collapsible.Trigger>
+					<Collapsible.Content>
+						<div class="mt-3 space-y-4">
+							{#if tab === 'add' || config}
+								<div class="space-y-2">
+									<Label for="md-relays">Tip relays (one per line)</Label>
+									<textarea
+										id="md-relays"
+										class="flex min-h-[80px] w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+										bind:value={relaysDraft}
+									></textarea>
+									<p class="text-xs text-muted-foreground">
+										The replaceable tip event is published here. Newly-linked devices inherit this
+										list.
+									</p>
+								</div>
+
+								<div class="space-y-2">
+									<Label>Document hosts</Label>
+									<div class="grid gap-2">
+										{#each BLOSSOM_PRESETS as server (server)}
+											<label
+												class="flex cursor-pointer items-center gap-2 rounded-md border border-border p-2 text-sm hover:bg-muted/30"
+											>
+												<input
+													type="checkbox"
+													class="size-4"
+													checked={blossomChecked.has(server)}
+													onchange={(e) => toggleBlossom(server, e.currentTarget.checked)}
+												/>
+												<span class="font-mono text-xs">{server}</span>
+												{#if server === DEFAULT_BLOSSOM_SERVERS[0]}
+													<span class="ml-auto text-xs text-muted-foreground">default</span>
+												{/if}
+											</label>
+										{/each}
+										{#each blossomCustoms as server (server)}
+											<div
+												class="flex items-center gap-2 rounded-md border border-dashed border-border p-2 text-sm"
+											>
+												<span class="font-mono text-xs">{server}</span>
+												<span class="text-xs text-muted-foreground">custom</span>
+												<button
+													type="button"
+													class="ml-auto rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+													aria-label={`Remove ${server}`}
+													onclick={() => removeBlossomCustom(server)}
+												>
+													<X class="size-3.5" />
+												</button>
+											</div>
+										{/each}
+										<div class="flex gap-2">
+											<Input
+												placeholder="https://your-blossom-server.com"
+												bind:value={blossomCustomDraft}
+												class="font-mono text-xs"
+												onkeydown={(e) => e.key === 'Enter' && addBlossomCustom()}
+											/>
+											<Button variant="outline" onclick={addBlossomCustom}>Add</Button>
+										</div>
+									</div>
+									<p class="text-xs text-muted-foreground">
+										Every change is uploaded to all selected hosts; linked devices try them in
+										order. One host is enough to sync, two or more is safer. Each extra host adds an
+										upload per change.
+									</p>
+								</div>
+							{:else}
+								<p class="text-xs text-muted-foreground">
+									Linking inherits tip relays and document hosts from the connection string. You can
+									change them after linking under Advanced.
+								</p>
+							{/if}
+
+							{#if config}
+								<Button variant="outline" onclick={handleSaveAdvanced} class="w-full">
+									Save advanced settings
+								</Button>
+
+								<div class="border-t border-border pt-4">
+									<MultiDeviceHealth {config} />
+								</div>
+
+								{#if tab === 'add'}
+									<div class="border-t border-border pt-4">
+										<Button variant="outline" onclick={() => (tab = 'link')} class="w-full">
+											<LinkIcon class="mr-2 size-4" />
+											Link this device instead
+										</Button>
+										<p class="mt-1 text-xs text-muted-foreground">
+											Adopt the state of another device. This replaces this device's sync setup and
+											its connection string; chats already here are kept.
+										</p>
+									</div>
+								{/if}
+
+								<div class="border-t border-border pt-4">
+									<Button
+										variant="outline"
+										onclick={handleRotate}
+										disabled={rotating}
+										class="w-full"
+									>
+										{#if rotating}
+											<Spinner class="mr-2 size-4" />
+											Rotating…
+										{:else}
+											<RefreshCw class="mr-2 size-4" />
+											Rotate connection string
+										{/if}
+									</Button>
+									<p class="mt-1 text-xs text-muted-foreground">
+										Use rotation if this string leaked. Every previously-linked device must be
+										re-linked.
+									</p>
+								</div>
+
+								<div class="border-t border-border pt-4">
+									<Button variant="outline" onclick={handleUnlink} class="w-full">
+										<Unlink class="mr-2 size-4" />
+										Unlink this device
+									</Button>
+									<p class="mt-1 text-xs text-muted-foreground">
+										Stop syncing on this device. Your groups stay as last synced; re-link anytime
+										with a connection string. Other devices keep syncing.
+									</p>
+								</div>
+
+								<div class="space-y-3 border-t border-border pt-4">
+									<div class="flex items-center gap-2">
+										<Switch bind:checked={devMode} id="md-dev-mode" />
+										<Label for="md-dev-mode">Dev mode</Label>
+										<span class="text-xs text-muted-foreground">
+											visibility into the tip, transition history, and relay/blob health
+										</span>
+									</div>
+									{#if devMode}
+										<MultiDeviceDevPanel {config} />
+									{/if}
+								</div>
+							{/if}
+						</div>
+					</Collapsible.Content>
+				</Collapsible.Root>
 
 				<div class="text-center">
 					<a href={resolve('/chat/config')} class="text-sm text-muted-foreground hover:underline">
