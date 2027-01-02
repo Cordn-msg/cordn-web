@@ -117,9 +117,10 @@ export function startAppUpdateWatcher() {
 	if (!browser) return;
 	// One-shot startup toast runs on both platforms — native fires it once after an APK update.
 	notifyAppVersionOnStartup();
-	// Polling is web-only: native assets are bundled + frozen in the APK, so the served SHA always
-	// equals the bundled SHA and the 10-min poll would never fire (the toast above already covers APK updates).
-	if (isNativePlatform()) return;
+	// Polling is web-production-only: native assets are bundled + frozen in the APK, so the served
+	// SHA always equals the bundled SHA (the toast above covers APK updates). Dev hot-reloads in
+	// place and must never raise deploy-update banners from static/version.json writes.
+	if (isNativePlatform() || import.meta.env.DEV) return;
 	void pollVersion();
 	pollTimer = setInterval(pollVersion, POLL_INTERVAL_MS);
 }
